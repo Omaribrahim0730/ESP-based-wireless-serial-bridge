@@ -1,0 +1,1 @@
+pyinstaller --onefile --noconsole --uac-admin --icon=logo.ico --name "CNG_Bridge_Controller" main_gui.py
