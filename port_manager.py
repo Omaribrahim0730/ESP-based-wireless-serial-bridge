@@ -4,6 +4,8 @@ import os
 import time
 
 COM0COM_PATH = os.path.join(os.environ.get("ProgramFiles(x86)", "C:\\Program Files (x86)"), "com0com", "setupc.exe")
+# Public error message from last run_setupc invocation
+last_error = None
 
 def run_setupc(args):
     """Executes setupc.exe and returns the output string."""
@@ -21,10 +23,20 @@ def run_setupc(args):
         )
         return result.stdout
     except subprocess.CalledProcessError as e:
-        print(f"DEBUG: com0com returned error: {e.stderr}")
+        msg = f"com0com returned error: {e.stderr}"
+        print(f"DEBUG: {msg}")
+        globals()['last_error'] = msg
         return ""
     except FileNotFoundError:
-        print(f"DEBUG: setupc.exe not found at {COM0COM_PATH}")
+        msg = f"setupc.exe not found at {COM0COM_PATH}"
+        print(f"DEBUG: {msg}")
+        globals()['last_error'] = msg
+        return ""
+    except OSError as e:
+        # Typically happens when CreateProcess requires elevation (WinError 740)
+        msg = f"setupc.exe could not be executed: {e}"
+        print(f"DEBUG: {msg}")
+        globals()['last_error'] = msg
         return ""
 
 def get_cng_details():
@@ -41,17 +53,24 @@ def get_cng_details():
     return None, None
 
 def ensure_cng_port():
+    """Ensure a CNG1 <-> real COM pair exists.
+    Returns a tuple (n, port, created_now) where 'created_now' is True if
+    this call performed the install during this invocation.
+    """
     n, port = get_cng_details()
     if n and port:
-        return n, port
+        return n, port, False
     
     # install the ports
     run_setupc(["install", "PortName=CNG1,HiddenMode=yes", "PortName=COM#"])
     
-    # ADD THIS: Give Windows 2 seconds to register the new hardware
-    time.sleep(2) 
+    # Give Windows a moment to register the new hardware
+    time.sleep(2)
     
-    return get_cng_details()
+    n2, port2 = get_cng_details()
+    if n2 and port2:
+        return n2, port2, True
+    return None, None, False
 
 def remove_cng_port(n):
     """Step 10: Removes pair by identifier."""
