@@ -7,21 +7,34 @@ import logging.handlers
 import serial.tools.list_ports
 import port_manager
 from bridge_engine import BridgeEngine
+import log_helpers
 
 
 class GUIHandler(logging.Handler):
-    """Logging handler that forwards formatted log records to the GUI log widget."""
+    """Logging handler that forwards formatted log records to the GUI log widget.
+
+    Uses record.category (from log_helpers) to filter data traffic when the GUI checkbox is off.
+    """
     def __init__(self, app):
         super().__init__()
         self.app = app
 
     def emit(self, record):
         try:
+            # Produce a small payload and enqueue it. Do NOT access tkinter vars here (thread-unsafe).
             msg = self.format(record)
             if not msg.endswith('\n'):
                 msg += '\n'
-            self.app.log_queue.put(msg)
+            payload = {
+                'msg': msg,
+                'category': getattr(record, 'category', None),
+                'level': record.levelname,
+                'raw': getattr(record, 'raw_bytes', None),
+            }
+            # Non-blocking enqueue; queue can be drained by the main thread
+            self.app.log_queue.put(payload)
         except Exception:
+            # Never let logging errors crash the application
             pass
 
 
@@ -32,7 +45,7 @@ class TuningBridgeApp:
 
     def __init__(self, root):
         self.root = root
-        self.root.title("Automotive Tuning Bridge")
+        self.root.title("Wireless UART Bridge by omar ibrahim")
         self.root.geometry("700x480")
 
         self._init_state()
@@ -44,7 +57,7 @@ class TuningBridgeApp:
         self.root.protocol("WM_DELETE_WINDOW", self.on_exit)
 
         # Note: do not auto-initialize com0com on startup. Wait for user to press Connect.
-        self.logger.info("Application started. Select port mode and press 'Connect to COM' to initialize ports.")
+        self.logger.info("Application started. press 'Connect to COM' to initialize ports.", extra={"category": log_helpers.SYS})
 
     def _init_state(self):
         """Initialize all instance variables and Tk variables."""
@@ -71,8 +84,10 @@ class TuningBridgeApp:
         self.whitelist_bytesize_vars = {str(value): tk.BooleanVar(value=True) for value in [5, 6, 7, 8, 9]}
         self.whitelist_stopbits_vars = {str(value): tk.BooleanVar(value=True) for value in [1, 2]}
 
-        # File logging state
+        # Logging state
         self.file_logging_var = tk.BooleanVar(value=False)
+        # Traffic logging is verbose; hide by default to avoid UI flooding
+        self.show_data_traffic_var = tk.BooleanVar(value=False)
         self.log_file_path = None
         self.file_handler = None
 
@@ -82,7 +97,8 @@ class TuningBridgeApp:
         self.logger = logging.getLogger('tuning_bridge')
         self.logger.setLevel(logging.DEBUG)
 
-        fmt = logging.Formatter('%(asctime)s [%(levelname)s] %(message)s', datefmt='%H:%M:%S')
+        # Use the CategoryFormatter to ensure consistent timestamp + [CATEGORY] output
+        fmt = log_helpers.CategoryFormatter('%(message)s')
 
         # Stream handler for console
         sh = logging.StreamHandler()
@@ -97,11 +113,11 @@ class TuningBridgeApp:
         self.root.after(50, self.process_log_queue)
 
         today_str = datetime.date.today().strftime('%Y-%m-%d')
-        self.logger.info(f"=== Log Session Started: {today_str} ===")
+        self.logger.info(f"=== Log Session Started: {today_str} ===", extra={"category": log_helpers.SYS})
 
     def _build_status_bar(self, root):
         """Build the app title and port status label."""
-        tk.Label(root, text="CNG/Gasoline ECU Bridge", font=("Arial", 12, "bold")).pack(pady=5)
+        tk.Label(root, text="Wireless UART Bridge", font=("Arial", 12, "bold")).pack(pady=5)
         self.port_info = tk.Label(root, text="Port: Not connected", font=("Arial", 10))
         self.port_info.pack()
 
@@ -150,6 +166,17 @@ class TuningBridgeApp:
                 self.combobox.current(0)
                 self.selected_com.set(vals[0])
 
+    def cleanup_virtual_ports(self):
+        """Run the com0com cleanup loop to clear stale virtual port mappings."""
+        try:
+            result = port_manager.cleanup_virtual_ports()
+            if result:
+                self.logger.info("Virtual port cleanup finished successfully.", extra={"category": log_helpers.PORT})
+            else:
+                self.logger.warning("Virtual port cleanup reached the 10-attempt limit.", extra={"category": log_helpers.WARN})
+        except Exception as e:
+            self.logger.error(f"Virtual port cleanup failed: {e}", extra={"category": log_helpers.ERR})
+
     def on_port_mode_change(self):
         """Enable/disable the port combobox based on port mode selection."""
         mode = self.port_mode.get()
@@ -170,7 +197,7 @@ class TuningBridgeApp:
 
         self.settings_window = tk.Toplevel(self.root)
         self.settings_window.title("Settings")
-        self.settings_window.geometry("480x550")
+        self.settings_window.geometry("480x580")
         self.settings_window.resizable(False, False)
         self.settings_window.protocol("WM_DELETE_WINDOW", self.close_settings_window)
 
@@ -193,7 +220,12 @@ class TuningBridgeApp:
         port_frame = tk.LabelFrame(parent, text="COM Port Settings")
         port_frame.pack(fill=tk.X, pady=4)
 
-        tk.Radiobutton(port_frame, text="Use virtual CNG1 (com0com)", variable=self.port_mode, value='cng', command=self.on_port_mode_change).pack(anchor='w', pady=2)
+        virtual_row = tk.Frame(port_frame)
+        virtual_row.pack(fill=tk.X, pady=2)
+        tk.Radiobutton(virtual_row, text="Use virtual CNG1 (com0com)", variable=self.port_mode, value='cng', command=self.on_port_mode_change).pack(side='left', anchor='w')
+        cleanup_btn = tk.Button(virtual_row, text="Cleanup all com0com ports", command=self.cleanup_virtual_ports)
+        cleanup_btn.pack(side='left', padx=(8, 0))
+
         tk.Radiobutton(port_frame, text="Use existing COM port", variable=self.port_mode, value='existing', command=self.on_port_mode_change).pack(anchor='w', pady=2)
 
         existing_frame = tk.Frame(port_frame)
@@ -288,6 +320,9 @@ class TuningBridgeApp:
         file_chk = tk.Checkbutton(log_frame, text="Enable file logging", variable=self.file_logging_var, command=self.toggle_file_logging)
         file_chk.pack(anchor='w', pady=2)
 
+        traffic_chk = tk.Checkbutton(log_frame, text="Show data hex traffic ([COM ➔ ESP] / [ESP ➔ COM])", variable=self.show_data_traffic_var)
+        traffic_chk.pack(anchor='w', pady=2)
+
         browse_frame = tk.Frame(log_frame)
         browse_frame.pack(fill=tk.X, pady=2)
         browse_btn = tk.Button(browse_frame, text="Browse...", command=self.browse_log_file)
@@ -373,10 +408,10 @@ class TuningBridgeApp:
         if enabled and self.log_file_path:
             if not self.file_handler:
                 fh = logging.FileHandler(self.log_file_path, mode='a')
-                fh.setFormatter(logging.Formatter('%(asctime)s [%(levelname)s] %(message)s', datefmt='%H:%M:%S'))
+                fh.setFormatter(log_helpers.CategoryFormatter('%(message)s'))
                 self.logger.addHandler(fh)
                 self.file_handler = fh
-                self.logger.info(f"File logging enabled: {self.log_file_path}")
+                self.logger.info(f"File logging enabled: {self.log_file_path}", extra={"category": log_helpers.SYS})
         elif enabled and not self.log_file_path:
             messagebox.showwarning("Log file", "Please choose a log file path before enabling file logging.")
             self.file_logging_var.set(False)
@@ -389,16 +424,31 @@ class TuningBridgeApp:
                 except Exception:
                     pass
                 self.file_handler = None
-            self.logger.info("File logging disabled")
+            self.logger.info("File logging disabled", extra={"category": log_helpers.SYS})
 
     def process_log_queue(self):
         """Drain the log queue and append messages to the log area widget."""
         try:
             while True:
                 try:
-                    msg = self.log_queue.get_nowait()
+                    item = self.log_queue.get_nowait()
                 except queue.Empty:
                     break
+
+                # Support both legacy string messages and the new payload dict
+                if isinstance(item, dict):
+                    msg = item.get('msg', '')
+                    category = item.get('category')
+                    # Filter traffic messages on the main thread using tkinter-safe access
+                    try:
+                        if category in (log_helpers.COM2ESP, log_helpers.ESP2COM) and not self.show_data_traffic_var.get():
+                            continue
+                    except Exception:
+                        # If anything goes wrong reading tk var, default to showing the message
+                        pass
+                else:
+                    msg = item
+
                 if hasattr(self, 'log_area') and tk.Text.winfo_exists(self.log_area):
                     self.log_area.config(state='normal')
                     self.log_area.insert(tk.END, msg)
@@ -521,7 +571,7 @@ class TuningBridgeApp:
         """Attempt to create/verify the CNG1 virtual port via com0com.
         Returns True on success, False on failure.
         """
-        self.logger.info("Requested: Ensure CNG1 (com0com) mapping")
+        self.logger.info("Requested: Ensure CNG1 (com0com) mapping", extra={"category": log_helpers.PORT})
         n, port, created = port_manager.ensure_cng_port()
         if not (n and port):
             self._show_cng_error()
@@ -533,18 +583,18 @@ class TuningBridgeApp:
         self.use_com0com = True
         self.connected_to_com = True
         self.connect_btn.config(text="Disconnect COM", bg="orange")
-        self.port_info.config(text=f"Connect physical device to {port} (CNG1 is used by the bridge)")
-        self.logger.info(f"System Ready. CNCB{n} mapped to {port} (created_now={created})")
+        self.port_info.config(text=f"{port} created, start the bridge to use it.")
+        self.logger.info(f"System Ready. CNCB{n} mapped to {port} (created_now={created})", extra={"category": log_helpers.PORT})
         return True
 
     def _show_cng_error(self):
         """Display the appropriate error dialog when CNG1 setup fails."""
         err = getattr(port_manager, 'last_error', None)
         if err:
-            self.logger.error(f"Could not create/verify CNG1: {err}")
+            self.logger.error(f"Could not create/verify CNG1: {err}", extra={"category": log_helpers.ERR})
             messagebox.showerror("CNG1 Error", f"Could not create/verify CNG1: {err}\n\nThis operation may require Administrator privileges.")
         else:
-            self.logger.error("Could not verify or create CNG1 port. See console for details.")
+            self.logger.error("Could not verify or create CNG1 port. Check logs for details.", extra={"category": log_helpers.ERR})
             messagebox.showerror("Error", "Could not verify or create CNG1 port. Check logs for details.")
 
     def _connect_existing_port(self):
@@ -561,7 +611,7 @@ class TuningBridgeApp:
         self.use_com0com = False
         self.connected_to_com = True
         self.connect_btn.config(text="Disconnect COM", bg="orange")
-        self.logger.info(f"Using existing COM port: {com}")
+        self.logger.info(f"Using existing COM port: {com}", extra={"category": log_helpers.PORT})
         self.port_info.config(text=f"Using existing port: {com}")
         return True
 
@@ -571,14 +621,14 @@ class TuningBridgeApp:
             self.engine.stop()
             self.engine = None
             self.btn.config(text="START BRIDGE", bg="green")
-            self.logger.info("Bridge stopped")
+            self.logger.info("Bridge stopped", extra={"category": log_helpers.SYS})
 
         if self.created_cng and self.pair_id:
             try:
                 port_manager.remove_cng_port(self.pair_id)
-                self.logger.info(f"Removed com0com pair {self.pair_id} on disconnect")
+                self.logger.info(f"Removed com0com pair {self.pair_id} on disconnect", extra={"category": log_helpers.PORT})
             except Exception as e:
-                self.logger.error(f"Failed to remove com0com pair {self.pair_id}: {e}")
+                self.logger.error(f"Failed to remove com0com pair {self.pair_id}: {e}", extra={"category": log_helpers.ERR})
             self.created_cng = False
             self.pair_id = None
 
@@ -635,14 +685,14 @@ class TuningBridgeApp:
         )
         self.engine.start()
         self.btn.config(text="STOP BRIDGE", bg="red")
-        self.logger.info("Bridge started")
+        self.logger.info("Bridge started", extra={"category": log_helpers.SYS})
 
     def _stop_bridge(self):
         """Stop the running bridge engine."""
         self.engine.stop()
         self.engine = None
         self.btn.config(text="START BRIDGE", bg="green")
-        self.logger.info("Bridge stopped")
+        self.logger.info("Bridge stopped", extra={"category": log_helpers.SYS})
 
     # =========================================================================
     # Lifecycle

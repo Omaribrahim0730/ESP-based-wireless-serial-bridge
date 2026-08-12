@@ -6,6 +6,8 @@ import serial
 import socket
 import ctypes
 from ctypes import wintypes
+import log_helpers
+from log_helpers import format_hex_snippet
 
 
 # =============================================================================
@@ -18,7 +20,8 @@ logger = logging.getLogger(__name__)
 # =============================================================================
 TCP_HOST = '192.168.4.1'
 TCP_PORT = 23
-COM_PORT = r'\\.\CNG1'
+#COM_PORT = r'\\.\CNG1'
+COM_PORT = r'\\.\CNCA0'
 
 
 # =============================================================================
@@ -141,9 +144,15 @@ class InBandParser:
         if net_payload and sock:
             try:
                 sock.sendall(net_payload)
-                self.logger.debug(f"TX: Flushed {len(net_payload)} bytes before real settings change")
+                # Log a compact hex preview for the flushed payload
+                try:
+                    preview = format_hex_snippet(net_payload)
+                except Exception:
+                    preview = ''
+                # Keep the flush log at DEBUG to avoid frequent INFO noise
+                self.logger.debug(f"Flushed {len(net_payload)} bytes before settings change: {preview}", extra={"category": log_helpers.COM2ESP, "raw_bytes": bytes(net_payload)})
             except Exception as e:
-                self.logger.error(f"TX: Socket Send Error during flush: {e}")
+                self.logger.error(f"Socket Send Error during flush: {e}", extra={"category": log_helpers.ERR})
                 raise
         return bytearray()
 
@@ -152,9 +161,11 @@ class InBandParser:
         if net_payload and sock:
             try:
                 sock.sendall(net_payload)
-                self.logger.debug(f"TX: Forwarded remaining {len(net_payload)} bytes to ESP")
+                preview = format_hex_snippet(net_payload)
+                # Keep regular forwarded-data logs at DEBUG level
+                self.logger.debug(f"Forwarded remaining {len(net_payload)} bytes to ESP: {preview}", extra={"category": log_helpers.COM2ESP, "raw_bytes": bytes(net_payload)})
             except Exception as e:
-                self.logger.error(f"TX: Socket Send Error: {e}")
+                self.logger.error(f"Socket Send Error: {e}", extra={"category": log_helpers.ERR})
                 raise
 
     # ---- Event dispatch ----
@@ -173,17 +184,18 @@ class InBandParser:
         new_baud = struct.unpack('<I', self.buffer)[0]
 
         if self.com_setting_policy == 'force':
-            self.logger.debug(f"PARSER: Force mode active; ignoring COM port baud change to {new_baud}")
+            # In force mode we ignore hardware-initiated baud changes
+            self.logger.debug(f"Force mode active; ignoring COM port baud change to {new_baud}", extra={"category": log_helpers.PORT_CFG})
             return changed
 
         if self.com_setting_policy == 'whitelist':
             low, high = self.whitelist_settings.get('baud_range', self.baud_range)
             if not (low <= new_baud <= high):
-                self.logger.info(f"PARSER: Baud {new_baud} rejected by whitelist range {low}-{high}; ignoring")
+                self.logger.info(f"Baud {new_baud} rejected by whitelist range {low}-{high}; ignoring", extra={"category": log_helpers.PORT_CFG})
                 return changed
 
         if new_baud != self.current_settings['baudrate']:
-            self.logger.info(f"PARSER: Actual Baud Change from {self.current_settings['baudrate']} to {new_baud}")
+            self.logger.info(f"Actual Baud Change from {self.current_settings['baudrate']} to {new_baud}", extra={"category": log_helpers.PORT_CFG})
             self.current_settings['baudrate'] = new_baud
             changed.add('baudrate')
 
@@ -197,7 +209,7 @@ class InBandParser:
         new_stop = self.STOPBITS_MAP.get(stop, 1)
 
         if self.com_setting_policy == 'force':
-            self.logger.debug("PARSER: Force mode active; ignoring COM port line change")
+            self.logger.debug("Force mode active; ignoring COM port line change", extra={"category": log_helpers.PORT_CFG})
             return changed
 
         if self.com_setting_policy == 'whitelist':
@@ -228,14 +240,14 @@ class InBandParser:
     def _apply_if_allowed(self, field, new_val, allowed_set, changed):
         """Update a setting if the new value is in the allowed set, otherwise log rejection."""
         if new_val not in allowed_set:
-            self.logger.info(f"PARSER: {field.capitalize()} {new_val} rejected by whitelist; ignoring")
+            self.logger.info(f"{field.capitalize()} {new_val} rejected by whitelist; ignoring", extra={"category": log_helpers.PORT_CFG})
         else:
             self._apply_setting_change(field, new_val, changed)
 
     def _apply_setting_change(self, field, new_val, changed):
         """Update a single setting if it actually changed, and record it in the changed set."""
         if new_val != self.current_settings[field]:
-            self.logger.info(f"PARSER: Actual {field.capitalize()} Change from {self.current_settings[field]} to {new_val}")
+            self.logger.info(f"Actual {field.capitalize()} Change from {self.current_settings[field]} to {new_val}", extra={"category": log_helpers.PORT_CFG})
             self.current_settings[field] = new_val
             changed.add(field)
 
@@ -289,7 +301,7 @@ class BridgeEngine:
 
     def stop(self):
         """Signal shutdown and close serial + socket connections."""
-        self.logger.info("ENGINE: Stopping Bridge")
+        self.logger.info("Stopping Bridge", extra={"category": log_helpers.SYS})
         self.shutdown_event.set()
         self._close_socket()
         self._close_serial()
@@ -298,6 +310,11 @@ class BridgeEngine:
         """Send a message to the GUI via the shared logger."""
         self.logger.info(message)
 
+    def cleanup_virtual_ports(self):
+        """Wrapper to remove stale com0com virtual port pairs using the port manager policy."""
+        import port_manager
+        return port_manager.cleanup_virtual_ports()
+
     # =========================================================================
     # Main bridge loop
     # =========================================================================
@@ -305,7 +322,7 @@ class BridgeEngine:
     def run_bridge(self):
         """Main bridge routine: open connections, set up parser, run TX/RX threads."""
         try:
-            self.logger.info("ENGINE: Initializing Bridge...")
+            self.logger.info("Initializing Bridge...", extra={"category": log_helpers.SYS})
             self._open_serial()
             self._open_socket()
             parser = self._create_parser()
@@ -317,7 +334,7 @@ class BridgeEngine:
             self._launch_threads(parser)
 
         except Exception as e:
-            self.logger.error(f"ENGINE: Main Loop Crash: {e}")
+            self.logger.error(f"Main Loop Crash: {e}", extra={"category": log_helpers.ERR})
         finally:
             self.stop()
 
@@ -374,7 +391,7 @@ class BridgeEngine:
             finally:
                 ctypes.windll.kernel32.CloseHandle(ov.hEvent)
 
-        self.logger.info("ENGINE: Setting up com0com IOCTLs")
+        self.logger.info("Setting up com0com IOCTLs", extra={"category": log_helpers.SYS})
         send_ioctl(b'\x00c0c\x00\xff\xff\xff\xff')
         initial_state = send_ioctl(b'\xffc0c\x00\x02\x07\x00\x03')
         parser.parse_and_forward(initial_state, suppress_setting_send=True)
@@ -404,7 +421,7 @@ class BridgeEngine:
         """Build and send RFC2217 suboption payloads for the changed serial settings."""
         try:
             fields_text = ', '.join(sorted(changed_fields)) if changed_fields else 'none'
-            self.logger.debug(f"RFC2217: Syncing changed settings: {fields_text}")
+            self.logger.debug(f"Syncing changed settings: {fields_text}", extra={"category": log_helpers.PORT_CFG})
             full_payload = self._build_rfc2217_payload(settings, changed_fields)
             if not full_payload:
                 return
@@ -414,7 +431,7 @@ class BridgeEngine:
                     full_payload = b'\xff\xfb\x2c' + full_payload
                     self._rfc2217_prefix_sent = True
                     self._rfc2217_response_expected = True
-                    self._rfc2217_response_deadline = time.time() + 1.0
+                    self._rfc2217_response_deadline = time.time() + 2.0
                     self._rfc2217_response_buffer = bytearray()
 
             self.sock.sendall(full_payload)
@@ -460,7 +477,7 @@ class BridgeEngine:
 
     def tx_thread(self, parser):
         """Read from serial port, parse in-band events, forward to network."""
-        self.logger.info("TX: Thread Started")
+        self.logger.info("TX thread started", extra={"category": log_helpers.SYS})
         while not self.shutdown_event.is_set():
             try:
                 if not self.ser:
@@ -470,19 +487,25 @@ class BridgeEngine:
                     time.sleep(0.001)
                     if self.ser and self.ser.in_waiting > 0:
                         data += self.ser.read(self.ser.in_waiting)
-                    self.logger.debug(f"TX: Read {len(data)} bytes from Serial: {data[:64].hex()}")
+                    # Log a single, compact record for the packet read and forward it
+                    try:
+                        preview = format_hex_snippet(data)
+                    except Exception:
+                        preview = ''
+                    # Traffic logs are noisy — keep them at DEBUG level and let the GUI toggle control visibility
+                    self.logger.debug(f"Read {len(data)} bytes from Serial: {preview} (len={len(data)})", extra={"category": log_helpers.COM2ESP, "raw_bytes": bytes(data)})
                     parser.parse_and_forward(data)
             except Exception as e:
                 if self.shutdown_event.is_set():
                     break
-                self.logger.error(f"TX: Thread Dying due to error: {e}")
+                self.logger.error(f"TX thread dying due to error: {e}", extra={"category": log_helpers.ERR})
                 break
-        self.logger.info("TX: Thread Exited")
+        self.logger.info("TX thread exited", extra={"category": log_helpers.SYS})
 
     def rx_thread(self):
         """Read from network socket, forward to serial port."""
         self.sock.settimeout(0.5)
-        self.logger.info("RX: Thread Started")
+        self.logger.info("RX thread started", extra={"category": log_helpers.SYS})
         response_buffer = bytearray()
 
         while not self.shutdown_event.is_set():
@@ -501,7 +524,7 @@ class BridgeEngine:
                     self.ser.write(chunk)
             except socket.timeout:
                 if self._rfc2217_response_expected and time.time() > self._rfc2217_response_deadline:
-                    self.logger.error("RX: ESP did not respond to RFC2217 setup within 1 second")
+                    self.logger.error("ESP did not respond to RFC2217 setup within 2 seconds", extra={"category": log_helpers.ERR})
                     if response_buffer:
                         self.ser.write(response_buffer)
                         response_buffer = bytearray()
@@ -510,7 +533,7 @@ class BridgeEngine:
             except Exception as e:
                 if self.shutdown_event.is_set():
                     break
-                self.logger.error(f"RX: Error: {e}")
+                self.logger.error(f"RX error: {e}", extra={"category": log_helpers.ERR})
                 break
 
     def _handle_rfc2217_response(self, chunk, response_buffer):
@@ -522,7 +545,7 @@ class BridgeEngine:
 
         # If the response deadline passed, treat buffered bytes as normal data.
         if now > self._rfc2217_response_deadline:
-            self.logger.error("RX: ESP did not respond to RFC2217 setup within 1 second")
+            self.logger.error("ESP did not respond to RFC2217 setup within 1 second", extra={"category": log_helpers.ERR})
             self._clear_rfc2217_expectation()
             if response_buffer:
                 self.ser.write(response_buffer)
