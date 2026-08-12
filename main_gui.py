@@ -8,6 +8,7 @@ import serial.tools.list_ports
 import port_manager
 from bridge_engine import BridgeEngine
 
+
 class GUIHandler(logging.Handler):
     """Logging handler that forwards formatted log records to the GUI log widget."""
     def __init__(self, app):
@@ -23,12 +24,30 @@ class GUIHandler(logging.Handler):
         except Exception:
             pass
 
+
 class TuningBridgeApp:
+    # =========================================================================
+    # Initialization
+    # =========================================================================
+
     def __init__(self, root):
         self.root = root
         self.root.title("Automotive Tuning Bridge")
         self.root.geometry("700x480")
 
+        self._init_state()
+        self._init_logging()
+        self._build_status_bar(root)
+        self._build_log_area(root)
+        self._build_bottom_controls(root)
+
+        self.root.protocol("WM_DELETE_WINDOW", self.on_exit)
+
+        # Note: do not auto-initialize com0com on startup. Wait for user to press Connect.
+        self.logger.info("Application started. Select port mode and press 'Connect to COM' to initialize ports.")
+
+    def _init_state(self):
+        """Initialize all instance variables and Tk variables."""
         self.pair_id = None
         self.engine = None
         self.created_cng = False
@@ -40,13 +59,14 @@ class TuningBridgeApp:
         # Selected port mode: 'cng' or 'existing'
         self.port_mode = tk.StringVar(value='cng')
         self.selected_com = tk.StringVar()
-        self.com_setting_policy = tk.StringVar(value='force')
+        self.com_setting_policy = tk.StringVar(value='whitelist')
         self.com_parity_option = tk.StringVar(value='None')
         self.com_bytesize_option = tk.StringVar(value='8')
         self.com_stopbits_option = tk.StringVar(value='1')
         self.force_baud_var = tk.StringVar(value='9600')
         self.baud_min_var = tk.StringVar(value='1200')
         self.baud_max_var = tk.StringVar(value='115200')
+        self.whitelist_default_baud_var = tk.StringVar(value='9600')
         self.whitelist_parity_vars = {option: tk.BooleanVar(value=True) for option in ['None', 'Even', 'Odd']}
         self.whitelist_bytesize_vars = {str(value): tk.BooleanVar(value=True) for value in [5, 6, 7, 8, 9]}
         self.whitelist_stopbits_vars = {str(value): tk.BooleanVar(value=True) for value in [1, 2]}
@@ -56,49 +76,60 @@ class TuningBridgeApp:
         self.log_file_path = None
         self.file_handler = None
 
-        # ---- Logging setup (centralized) ----
+    def _init_logging(self):
+        """Set up the centralized logger, console handler, and GUI handler."""
+        import datetime
         self.logger = logging.getLogger('tuning_bridge')
         self.logger.setLevel(logging.DEBUG)
+
+        fmt = logging.Formatter('%(asctime)s [%(levelname)s] %(message)s', datefmt='%H:%M:%S')
+
         # Stream handler for console
         sh = logging.StreamHandler()
-        sh.setFormatter(logging.Formatter('%(asctime)s [%(levelname)s] %(message)s'))
+        sh.setFormatter(fmt)
         self.logger.addHandler(sh)
         # GUI handler
         self.gui_handler = GUIHandler(self)
-        self.gui_handler.setFormatter(logging.Formatter('%(asctime)s [%(levelname)s] %(message)s'))
+        self.gui_handler.setFormatter(fmt)
         self.logger.addHandler(self.gui_handler)
 
         self.log_queue = queue.Queue()
         self.root.after(50, self.process_log_queue)
 
-        # ---- Top controls ----
-        control_frame = tk.Frame(root)
-        control_frame.pack(fill=tk.X, padx=6, pady=6)
+        today_str = datetime.date.today().strftime('%Y-%m-%d')
+        self.logger.info(f"=== Log Session Started: {today_str} ===")
 
-        self.connect_btn = tk.Button(control_frame, text="Connect to COM", command=self.connect_to_com)
-        self.connect_btn.pack(side='left')
-
-        # ---- App title and status ----
+    def _build_status_bar(self, root):
+        """Build the app title and port status label."""
         tk.Label(root, text="CNG/Gasoline ECU Bridge", font=("Arial", 12, "bold")).pack(pady=5)
         self.port_info = tk.Label(root, text="Port: Not connected", font=("Arial", 10))
         self.port_info.pack()
-        # Log area
+
+    def _build_log_area(self, root):
+        """Build the scrollable log text area."""
         self.log_area = scrolledtext.ScrolledText(root, height=18, state='disabled')
         self.log_area.pack(padx=10, pady=10, fill=tk.BOTH, expand=True)
 
-        # Bottom controls
+    def _build_bottom_controls(self, root):
+        """Build the bottom bar with Settings button on bottom left and action buttons centered."""
         bottom_frame = tk.Frame(root)
         bottom_frame.pack(fill=tk.X, padx=6, pady=6)
+
         self.settings_btn = tk.Button(bottom_frame, text="Settings", command=self.open_settings_window)
         self.settings_btn.pack(side='left')
-        self.btn = tk.Button(bottom_frame, text="START BRIDGE", bg="green", fg="white", command=self.toggle)
-        self.btn.pack(side='right')
 
-        self.root.protocol("WM_DELETE_WINDOW", self.on_exit)
+        center_frame = tk.Frame(bottom_frame)
+        center_frame.pack(side='left', expand=True)
 
-        # Note: do not auto-initialize com0com on startup. Wait for user to press Connect.
-        self.logger.info("Application started. Select port mode and press 'Connect to COM' to initialize ports.")
+        self.connect_btn = tk.Button(center_frame, text="Connect to COM", command=self.connect_to_com)
+        self.connect_btn.pack(side='left', padx=5)
 
+        self.btn = tk.Button(center_frame, text="START BRIDGE", bg="green", fg="white", command=self.toggle)
+        self.btn.pack(side='left', padx=5)
+
+    # =========================================================================
+    # Port helpers
+    # =========================================================================
 
     def get_com_ports(self):
         """Return a list of available COM port names (e.g., ['COM3', 'COM4'])."""
@@ -111,6 +142,7 @@ class TuningBridgeApp:
         return ports
 
     def refresh_ports(self):
+        """Refresh the COM port combobox with currently available ports."""
         vals = self.get_com_ports()
         if hasattr(self, 'combobox') and self.combobox is not None:
             self.combobox['values'] = vals
@@ -119,59 +151,46 @@ class TuningBridgeApp:
                 self.selected_com.set(vals[0])
 
     def on_port_mode_change(self):
+        """Enable/disable the port combobox based on port mode selection."""
         mode = self.port_mode.get()
         if mode == 'existing':
             self.combobox.config(state='readonly')
         else:
             self.combobox.config(state='disabled')
 
-    def browse_log_file(self):
-        path = filedialog.asksaveasfilename(defaultextension='.log', filetypes=[('Log files','*.log'), ('All files','*.*')])
-        if path:
-            self.log_file_path = path
-            self.logger.info(f"Log file set to: {path}")
-            if hasattr(self, 'log_file_label'):
-                self.log_file_label.config(text=self.log_file_path)
-            self.update_settings_window()
-
-    def toggle_file_logging(self):
-        enabled = self.file_logging_var.get()
-        if enabled and self.log_file_path:
-            if not self.file_handler:
-                fh = logging.FileHandler(self.log_file_path, mode='a')
-                fh.setFormatter(logging.Formatter('%(asctime)s [%(levelname)s] %(message)s'))
-                self.logger.addHandler(fh)
-                self.file_handler = fh
-                self.logger.info(f"File logging enabled: {self.log_file_path}")
-        elif enabled and not self.log_file_path:
-            messagebox.showwarning("Log file", "Please choose a log file path before enabling file logging.")
-            self.file_logging_var.set(False)
-        else:
-            # disable
-            if self.file_handler:
-                try:
-                    self.logger.removeHandler(self.file_handler)
-                    self.file_handler.close()
-                except Exception:
-                    pass
-                self.file_handler = None
-            self.logger.info("File logging disabled")
+    # =========================================================================
+    # Settings window
+    # =========================================================================
 
     def open_settings_window(self):
+        """Open the settings window, or bring it to front if already open."""
         if self.settings_window and tk.Toplevel.winfo_exists(self.settings_window):
             self.settings_window.lift()
             return
 
         self.settings_window = tk.Toplevel(self.root)
         self.settings_window.title("Settings")
-        self.settings_window.geometry("480x500")
+        self.settings_window.geometry("480x550")
         self.settings_window.resizable(False, False)
         self.settings_window.protocol("WM_DELETE_WINDOW", self.close_settings_window)
 
         settings_frame = tk.Frame(self.settings_window, padx=10, pady=10)
         settings_frame.pack(fill=tk.BOTH, expand=True)
 
-        port_frame = tk.LabelFrame(settings_frame, text="COM Port Settings")
+        self._build_port_settings(settings_frame)
+        self._build_policy_settings(settings_frame)
+        self._build_logging_settings(settings_frame)
+
+        close_frame = tk.Frame(settings_frame)
+        close_frame.pack(fill=tk.X, pady=10)
+        close_btn = tk.Button(close_frame, text="Close", command=self.close_settings_window)
+        close_btn.pack(side='right')
+
+        self.update_settings_window()
+
+    def _build_port_settings(self, parent):
+        """Build the COM Port Settings section of the settings window."""
+        port_frame = tk.LabelFrame(parent, text="COM Port Settings")
         port_frame.pack(fill=tk.X, pady=4)
 
         tk.Radiobutton(port_frame, text="Use virtual CNG1 (com0com)", variable=self.port_mode, value='cng', command=self.on_port_mode_change).pack(anchor='w', pady=2)
@@ -189,7 +208,9 @@ class TuningBridgeApp:
         self.port_status_label = tk.Label(port_frame, text="Current port: Not connected")
         self.port_status_label.pack(anchor='w', pady=4)
 
-        policy_frame = tk.LabelFrame(settings_frame, text="COM Port Policy")
+    def _build_policy_settings(self, parent):
+        """Build the COM Port Policy section (force / whitelist) of the settings window."""
+        policy_frame = tk.LabelFrame(parent, text="COM Port Policy")
         policy_frame.pack(fill=tk.X, pady=4)
 
         rb_force = tk.Radiobutton(policy_frame, text="Force", variable=self.com_setting_policy, value='force', command=self.update_settings_window)
@@ -197,6 +218,7 @@ class TuningBridgeApp:
         rb_whitelist = tk.Radiobutton(policy_frame, text="Whitelist", variable=self.com_setting_policy, value='whitelist', command=self.update_settings_window)
         rb_whitelist.pack(anchor='w', pady=2)
 
+        # --- Force sub-frame ---
         self.force_frame = tk.Frame(policy_frame)
         self.force_frame.pack(fill=tk.X, pady=2)
 
@@ -224,6 +246,7 @@ class TuningBridgeApp:
         self.force_baud_entry = tk.Entry(force_baud_frame, textvariable=self.force_baud_var, width=12)
         self.force_baud_entry.pack(side='left', padx=6)
 
+        # --- Whitelist sub-frame ---
         self.whitelist_frame = tk.Frame(policy_frame)
 
         parity_whitelist_frame = tk.LabelFrame(self.whitelist_frame, text="Parity whitelist")
@@ -248,12 +271,18 @@ class TuningBridgeApp:
         baud_frame.pack(fill=tk.X, pady=2)
         tk.Label(baud_frame, text="Baud range:").pack(side='left')
         self.baud_min_entry = tk.Entry(baud_frame, textvariable=self.baud_min_var, width=8)
-        self.baud_min_entry.pack(side='left', padx=(6,2))
+        self.baud_min_entry.pack(side='left', padx=(4, 2))
         tk.Label(baud_frame, text="to").pack(side='left')
         self.baud_max_entry = tk.Entry(baud_frame, textvariable=self.baud_max_var, width=8)
-        self.baud_max_entry.pack(side='left', padx=(2,6))
+        self.baud_max_entry.pack(side='left', padx=(2, 6))
 
-        log_frame = tk.LabelFrame(settings_frame, text="Logging")
+        tk.Label(baud_frame, text="Default baud:").pack(side='left', padx=(6, 2))
+        self.whitelist_default_baud_entry = tk.Entry(baud_frame, textvariable=self.whitelist_default_baud_var, width=8)
+        self.whitelist_default_baud_entry.pack(side='left', padx=(2, 4))
+
+    def _build_logging_settings(self, parent):
+        """Build the Logging section of the settings window."""
+        log_frame = tk.LabelFrame(parent, text="Logging")
         log_frame.pack(fill=tk.X, pady=4)
 
         file_chk = tk.Checkbutton(log_frame, text="Enable file logging", variable=self.file_logging_var, command=self.toggle_file_logging)
@@ -266,66 +295,153 @@ class TuningBridgeApp:
         self.log_file_label = tk.Label(browse_frame, text=self.log_file_path or "No file selected", anchor='w')
         self.log_file_label.pack(side='left', padx=8)
 
-        close_frame = tk.Frame(settings_frame)
-        close_frame.pack(fill=tk.X, pady=10)
-        close_btn = tk.Button(close_frame, text="Close", command=self.close_settings_window)
-        close_btn.pack(side='right')
-
-        self.update_settings_window()
-
     def close_settings_window(self):
+        """Destroy the settings window and clear the reference."""
         if self.settings_window:
-            self.settings_window.destroy()
+            try:
+                if tk.Toplevel.winfo_exists(self.settings_window):
+                    self.settings_window.destroy()
+            except Exception:
+                pass
             self.settings_window = None
 
     def update_settings_window(self):
-        if hasattr(self, 'port_status_label'):
-            if self.connected_to_com and self.mapped_port:
-                self.port_status_label.config(text=f"Connected: {self.mapped_port}")
-            else:
-                self.port_status_label.config(text="Current port: Not connected")
-        if hasattr(self, 'log_file_label'):
-            self.log_file_label.config(text=self.log_file_path or "No file selected")
-        if hasattr(self, 'parity_menu'):
-            self.parity_menu.set(self.com_parity_option.get())
-        if hasattr(self, 'bytesize_menu'):
-            self.bytesize_menu.set(self.com_bytesize_option.get())
-        if hasattr(self, 'stopbits_menu'):
-            self.stopbits_menu.set(self.com_stopbits_option.get())
-        if hasattr(self, 'force_baud_entry'):
-            self.force_baud_entry.delete(0, tk.END)
-            self.force_baud_entry.insert(0, self.force_baud_var.get())
-        if hasattr(self, 'baud_min_entry'):
-            self.baud_min_entry.delete(0, tk.END)
-            self.baud_min_entry.insert(0, self.baud_min_var.get())
-        if hasattr(self, 'baud_max_entry'):
-            self.baud_max_entry.delete(0, tk.END)
-            self.baud_max_entry.insert(0, self.baud_max_var.get())
+        """Sync settings window widgets with current application state."""
+        if not self.settings_window or not tk.Toplevel.winfo_exists(self.settings_window):
+            return
 
-        policy_mode = self.com_setting_policy.get()
-        if hasattr(self, 'force_frame') and hasattr(self, 'whitelist_frame'):
-            if policy_mode == 'force':
-                self.whitelist_frame.pack_forget()
-                self.force_frame.pack(fill=tk.X, pady=2)
-            else:
-                self.force_frame.pack_forget()
-                self.whitelist_frame.pack(fill=tk.X, pady=2)
+        try:
+            if hasattr(self, 'port_status_label'):
+                if self.connected_to_com and self.mapped_port:
+                    self.port_status_label.config(text=f"Connected: {self.mapped_port}")
+                else:
+                    self.port_status_label.config(text="Current port: Not connected")
+            if hasattr(self, 'log_file_label'):
+                self.log_file_label.config(text=self.log_file_path or "No file selected")
+            if hasattr(self, 'parity_menu'):
+                self.parity_menu.set(self.com_parity_option.get())
+            if hasattr(self, 'bytesize_menu'):
+                self.bytesize_menu.set(self.com_bytesize_option.get())
+            if hasattr(self, 'stopbits_menu'):
+                self.stopbits_menu.set(self.com_stopbits_option.get())
+
+            if hasattr(self, 'force_baud_entry'):
+                val = self.force_baud_var.get() or '9600'
+                self.force_baud_entry.delete(0, tk.END)
+                self.force_baud_entry.insert(0, val)
+            if hasattr(self, 'baud_min_entry'):
+                val = self.baud_min_var.get() or '1200'
+                self.baud_min_entry.delete(0, tk.END)
+                self.baud_min_entry.insert(0, val)
+            if hasattr(self, 'baud_max_entry'):
+                val = self.baud_max_var.get() or '115200'
+                self.baud_max_entry.delete(0, tk.END)
+                self.baud_max_entry.insert(0, val)
+            if hasattr(self, 'whitelist_default_baud_entry'):
+                val = self.whitelist_default_baud_var.get() or '9600'
+                self.whitelist_default_baud_entry.delete(0, tk.END)
+                self.whitelist_default_baud_entry.insert(0, val)
+
+            policy_mode = self.com_setting_policy.get()
+            if hasattr(self, 'force_frame') and hasattr(self, 'whitelist_frame'):
+                if policy_mode == 'force':
+                    self.whitelist_frame.pack_forget()
+                    self.force_frame.pack(fill=tk.X, pady=2)
+                else:
+                    self.force_frame.pack_forget()
+                    self.whitelist_frame.pack(fill=tk.X, pady=2)
+        except tk.TclError:
+            pass
+
+    # =========================================================================
+    # Logging
+    # =========================================================================
+
+    def browse_log_file(self):
+        """Prompt the user to choose a log file path."""
+        path = filedialog.asksaveasfilename(defaultextension='.log', filetypes=[('Log files', '*.log'), ('All files', '*.*')])
+        if path:
+            self.log_file_path = path
+            self.logger.info(f"Log file set to: {path}")
+            if hasattr(self, 'log_file_label'):
+                self.log_file_label.config(text=self.log_file_path)
+            self.update_settings_window()
+
+    def toggle_file_logging(self):
+        """Enable or disable file logging based on the checkbox state."""
+        enabled = self.file_logging_var.get()
+        if enabled and self.log_file_path:
+            if not self.file_handler:
+                fh = logging.FileHandler(self.log_file_path, mode='a')
+                fh.setFormatter(logging.Formatter('%(asctime)s [%(levelname)s] %(message)s', datefmt='%H:%M:%S'))
+                self.logger.addHandler(fh)
+                self.file_handler = fh
+                self.logger.info(f"File logging enabled: {self.log_file_path}")
+        elif enabled and not self.log_file_path:
+            messagebox.showwarning("Log file", "Please choose a log file path before enabling file logging.")
+            self.file_logging_var.set(False)
+        else:
+            # disable
+            if self.file_handler:
+                try:
+                    self.logger.removeHandler(self.file_handler)
+                    self.file_handler.close()
+                except Exception:
+                    pass
+                self.file_handler = None
+            self.logger.info("File logging disabled")
+
+    def process_log_queue(self):
+        """Drain the log queue and append messages to the log area widget."""
+        try:
+            while True:
+                try:
+                    msg = self.log_queue.get_nowait()
+                except queue.Empty:
+                    break
+                if hasattr(self, 'log_area') and tk.Text.winfo_exists(self.log_area):
+                    self.log_area.config(state='normal')
+                    self.log_area.insert(tk.END, msg)
+                    self.log_area.see(tk.END)
+                    self.log_area.config(state='disabled')
+        except Exception:
+            pass
+
+        try:
+            if hasattr(self, 'root') and self.root and tk.Tk.winfo_exists(self.root):
+                self.root.after(50, self.process_log_queue)
+        except Exception:
+            pass
+
+    def log(self, msg):
+        """Direct-write a message to the log area (used as callback by BridgeEngine)."""
+        try:
+            if hasattr(self, 'log_area') and self.log_area and tk.Text.winfo_exists(self.log_area):
+                self.log_area.config(state='normal')
+                self.log_area.insert(tk.END, msg)
+                self.log_area.see(tk.END)
+                self.log_area.config(state='disabled')
+        except Exception:
+            pass
+
+    # =========================================================================
+    # COM settings getters
+    # =========================================================================
 
     def _get_parity_code(self):
-        mapping = {
-            'None': 'N',
-            'Even': 'E',
-            'Odd': 'O'
-        }
+        """Convert the GUI parity selection to a serial parity code letter."""
+        mapping = {'None': 'N', 'Even': 'E', 'Odd': 'O'}
         return mapping.get(self.com_parity_option.get(), 'N')
 
     def _get_bytesize_code(self):
+        """Convert the GUI bytesize selection to an integer."""
         try:
             return int(self.com_bytesize_option.get())
         except ValueError:
             return 8
 
     def _get_stopbits_code(self):
+        """Convert the GUI stop bits selection to a numeric value."""
         try:
             val = float(self.com_stopbits_option.get())
             return 1.5 if val == 1.5 else int(val)
@@ -333,6 +449,7 @@ class TuningBridgeApp:
             return 1
 
     def _get_baud_range(self):
+        """Return the (low, high) baud range from the GUI entries."""
         try:
             low = int(self.baud_min_var.get())
             high = int(self.baud_max_var.get())
@@ -343,17 +460,22 @@ class TuningBridgeApp:
             return (1200, 115200)
 
     def _get_baud_force(self):
+        """Return the forced baud rate from the GUI entry."""
         try:
             return int(self.force_baud_var.get())
         except ValueError:
             return 9600
 
+    def _get_whitelist_default_baud(self):
+        """Return the default baud rate for whitelist mode."""
+        try:
+            return int(self.whitelist_default_baud_var.get())
+        except ValueError:
+            return 9600
+
     def _get_whitelist_parity(self):
-        mapping = {
-            'None': 'N',
-            'Even': 'E',
-            'Odd': 'O'
-        }
+        """Return the set of allowed parity codes from the whitelist checkboxes."""
+        mapping = {'None': 'N', 'Even': 'E', 'Odd': 'O'}
         return {
             mapping[key]
             for key, var in self.whitelist_parity_vars.items()
@@ -361,6 +483,7 @@ class TuningBridgeApp:
         }
 
     def _get_whitelist_bytesize(self):
+        """Return the set of allowed byte sizes from the whitelist checkboxes."""
         return {
             int(key)
             for key, var in self.whitelist_bytesize_vars.items()
@@ -368,55 +491,82 @@ class TuningBridgeApp:
         }
 
     def _get_whitelist_stopbits(self):
+        """Return the set of allowed stop bits from the whitelist checkboxes."""
         return {
             int(key)
             for key, var in self.whitelist_stopbits_vars.items()
             if var.get()
         }
 
+    # =========================================================================
+    # Connection
+    # =========================================================================
+
     def connect_to_com(self):
+        """Handle the Connect/Disconnect button click."""
         if self.connected_to_com:
             self.disconnect_com()
             return
 
         mode = self.port_mode.get()
         if mode == 'cng':
-            self.logger.info("Requested: Ensure CNG1 (com0com) mapping")
-            n, port, created = port_manager.ensure_cng_port()
-            if n and port:
-                self.pair_id = n
-                self.mapped_port = r'\\.\CNG1'
-                self.created_cng = created
-                self.use_com0com = True
-                self.connected_to_com = True
-                self.connect_btn.config(text="Disconnect COM", bg="orange")
-                self.port_info.config(text=f"Connect physical device to {port} (CNG1 is used by the bridge)")
-                self.logger.info(f"System Ready. CNCB{n} mapped to {port} (created_now={created})")
-            else:
-                err = getattr(port_manager, 'last_error', None)
-                if err:
-                    self.logger.error(f"Could not create/verify CNG1: {err}")
-                    messagebox.showerror("CNG1 Error", f"Could not create/verify CNG1: {err}\n\nThis operation may require Administrator privileges.")
-                else:
-                    self.logger.error("Could not verify or create CNG1 port. See console for details.")
-                    messagebox.showerror("Error", "Could not verify or create CNG1 port. Check logs for details.")
-                return
+            success = self._connect_cng_port()
         else:
-            com = self.selected_com.get()
-            if not com:
-                messagebox.showwarning("Select port", "Please select an existing COM port from the list.")
-                return
-            self.mapped_port = com
-            self.created_cng = False
-            self.use_com0com = False
-            self.connected_to_com = True
-            self.connect_btn.config(text="Disconnect COM", bg="orange")
-            self.logger.info(f"Using existing COM port: {com}")
-            self.port_info.config(text=f"Using existing port: {com}")
+            success = self._connect_existing_port()
 
-        self.update_settings_window()
+        if success:
+            self.update_settings_window()
+
+    def _connect_cng_port(self):
+        """Attempt to create/verify the CNG1 virtual port via com0com.
+        Returns True on success, False on failure.
+        """
+        self.logger.info("Requested: Ensure CNG1 (com0com) mapping")
+        n, port, created = port_manager.ensure_cng_port()
+        if not (n and port):
+            self._show_cng_error()
+            return False
+
+        self.pair_id = n
+        self.mapped_port = r'\\.\CNG1'
+        self.created_cng = created
+        self.use_com0com = True
+        self.connected_to_com = True
+        self.connect_btn.config(text="Disconnect COM", bg="orange")
+        self.port_info.config(text=f"Connect physical device to {port} (CNG1 is used by the bridge)")
+        self.logger.info(f"System Ready. CNCB{n} mapped to {port} (created_now={created})")
+        return True
+
+    def _show_cng_error(self):
+        """Display the appropriate error dialog when CNG1 setup fails."""
+        err = getattr(port_manager, 'last_error', None)
+        if err:
+            self.logger.error(f"Could not create/verify CNG1: {err}")
+            messagebox.showerror("CNG1 Error", f"Could not create/verify CNG1: {err}\n\nThis operation may require Administrator privileges.")
+        else:
+            self.logger.error("Could not verify or create CNG1 port. See console for details.")
+            messagebox.showerror("Error", "Could not verify or create CNG1 port. Check logs for details.")
+
+    def _connect_existing_port(self):
+        """Use a user-selected existing COM port.
+        Returns True on success, False on failure.
+        """
+        com = self.selected_com.get()
+        if not com:
+            messagebox.showwarning("Select port", "Please select an existing COM port from the list.")
+            return False
+
+        self.mapped_port = com
+        self.created_cng = False
+        self.use_com0com = False
+        self.connected_to_com = True
+        self.connect_btn.config(text="Disconnect COM", bg="orange")
+        self.logger.info(f"Using existing COM port: {com}")
+        self.port_info.config(text=f"Using existing port: {com}")
+        return True
 
     def disconnect_com(self):
+        """Stop the bridge engine and release the COM port."""
         if self.engine:
             self.engine.stop()
             self.engine = None
@@ -439,90 +589,88 @@ class TuningBridgeApp:
         self.port_info.config(text="Port: Not connected")
         self.update_settings_window()
 
-    def process_log_queue(self):
-        while True:
-            try:
-                msg = self.log_queue.get_nowait()
-            except queue.Empty:
-                break
-            self.log_area.config(state='normal')
-            self.log_area.insert(tk.END, msg)
-            self.log_area.see(tk.END)
-            self.log_area.config(state='disabled')
-        self.root.after(50, self.process_log_queue)
-
-    def log(self, msg):
-        self.log_area.config(state='normal')
-        self.log_area.insert(tk.END, msg)
-        self.log_area.see(tk.END)
-        self.log_area.config(state='disabled')
-
-    def init_hardware(self):
-        # Backwards-compatible: attempt to ensure CNG1 (used by older behavior)
-        n, port, created = port_manager.ensure_cng_port()
-        if n and port:
-            self.pair_id = n
-            self.mapped_port = port
-            self.created_cng = created
-            self.port_info.config(text=f"Mapped Port: {port} (Connect Omegas here)")
-            self.logger.info(f"System Ready. CNCB{n} mapped to {port} (created_now={created})")
-        else:
-            messagebox.showerror("Error", "Could not verify CNG1 port.")
+    # =========================================================================
+    # Bridge control
+    # =========================================================================
 
     def toggle(self):
+        """Start or stop the bridge engine."""
         if not self.engine:
-            if not self.mapped_port:
-               messagebox.showerror("No Port", "No port selected. Press 'Connect to COM' or choose an existing port first.")
-               return
-            policy = self.com_setting_policy.get()
-            force_settings = {
-               'baud': self._get_baud_force(),
-               'parity': self._get_parity_code(),
-               'bytesize': self._get_bytesize_code(),
-               'stopbits': self._get_stopbits_code(),
-            }
-            whitelist_settings = {
-               'baud_range': self._get_baud_range(),
-               'parity': self._get_whitelist_parity(),
-               'bytesize': self._get_whitelist_bytesize(),
-               'stopbits': self._get_whitelist_stopbits(),
-            }
-            self.engine = BridgeEngine(
-               self.log,
-               serial_port=self.mapped_port,
-               use_com0com=self.use_com0com,
-               com_setting_policy=policy,
-               parity_policy=self._get_parity_code(),
-               bytesize_policy=self._get_bytesize_code(),
-               stopbits_policy=self._get_stopbits_code(),
-               baud_range=self._get_baud_range(),
-               force_settings=force_settings,
-               whitelist_settings=whitelist_settings,
-               logger=self.logger
-            )
-            self.engine.start()
-            self.btn.config(text="STOP BRIDGE", bg="red")
-            self.logger.info("Bridge started")
+            self._start_bridge()
         else:
-            self.engine.stop()
-            self.engine = None
-            self.btn.config(text="START BRIDGE", bg="green")
-            self.logger.info("Bridge stopped")
+            self._stop_bridge()
+
+    def _start_bridge(self):
+        """Validate state, build settings, and start the bridge engine."""
+        if not self.mapped_port:
+            messagebox.showerror("No Port", "No port selected. Press 'Connect to COM' or choose an existing port first.")
+            return
+
+        policy = self.com_setting_policy.get()
+        force_settings = {
+            'baud': self._get_baud_force(),
+            'parity': self._get_parity_code(),
+            'bytesize': self._get_bytesize_code(),
+            'stopbits': self._get_stopbits_code(),
+        }
+        whitelist_settings = {
+            'baud_range': self._get_baud_range(),
+            'default_baud': self._get_whitelist_default_baud(),
+            'parity': self._get_whitelist_parity(),
+            'bytesize': self._get_whitelist_bytesize(),
+            'stopbits': self._get_whitelist_stopbits(),
+        }
+        self.engine = BridgeEngine(
+            self.log,
+            serial_port=self.mapped_port,
+            use_com0com=self.use_com0com,
+            com_setting_policy=policy,
+            parity_policy=self._get_parity_code(),
+            bytesize_policy=self._get_bytesize_code(),
+            stopbits_policy=self._get_stopbits_code(),
+            baud_range=self._get_baud_range(),
+            force_settings=force_settings,
+            whitelist_settings=whitelist_settings,
+            logger=self.logger
+        )
+        self.engine.start()
+        self.btn.config(text="STOP BRIDGE", bg="red")
+        self.logger.info("Bridge started")
+
+    def _stop_bridge(self):
+        """Stop the running bridge engine."""
+        self.engine.stop()
+        self.engine = None
+        self.btn.config(text="START BRIDGE", bg="green")
+        self.logger.info("Bridge stopped")
+
+    # =========================================================================
+    # Lifecycle
+    # =========================================================================
 
     def on_exit(self):
-        if self.engine:
-            self.engine.stop()
-            self.logger.info("Engine stopped on exit")
-        if self.created_cng and self.pair_id:
+        """Handle window close: stop the bridge, clean up, and destroy the window."""
+        try:
+            self.disconnect_com()
+        except Exception as e:
+            self.logger.error(f"Error during disconnect on exit: {e}")
+
+        if hasattr(self, 'settings_window') and self.settings_window:
             try:
-                port_manager.remove_cng_port(self.pair_id)
-                self.logger.info(f"Removed com0com pair {self.pair_id} on exit")
-            except Exception as e:
-                self.logger.error(f"Failed to remove com0com pair {self.pair_id}: {e}")
-        self.root.destroy()
+                if tk.Toplevel.winfo_exists(self.settings_window):
+                    self.settings_window.destroy()
+            except Exception:
+                pass
+            self.settings_window = None
+
+        try:
+            if hasattr(self, 'root') and self.root and tk.Tk.winfo_exists(self.root):
+                self.root.destroy()
+        except Exception:
+            pass
+
 
 if __name__ == "__main__":
     root = tk.Tk()
-    # THIS IS THE MISSING LINE: It connects your class to the window
-    app = TuningBridgeApp(root) 
+    app = TuningBridgeApp(root)
     root.mainloop()
