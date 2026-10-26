@@ -1,1 +1,0 @@
-pyinstaller --onefile --noconsole --uac-admin --icon=logo.ico --add-data "com0com;com0com" --name "Wireless UART bridge" main_gui.py

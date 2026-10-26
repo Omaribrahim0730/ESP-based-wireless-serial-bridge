@@ -41,12 +41,14 @@ def run_setupc(args):
     com0com_dir = os.path.dirname(COM0COM_PATH)
 
     try:
+        flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)
         result = subprocess.run(
             [COM0COM_PATH] + args,
             capture_output=True,
             text=True,
             check=True,
-            cwd=com0com_dir
+            cwd=com0com_dir,
+            creationflags=flags
         )
         return result.stdout
     except subprocess.CalledProcessError as e:
@@ -80,14 +82,26 @@ def ensure_cng_port():
     Returns a tuple (n, port, created_now) where 'created_now' is True if
     this call performed the install during this invocation.
     """
-    n, port = get_cng_details()
-    if n and port:
-        return n, port, False
+    output = run_setupc(["list"])
+    idx_match = re.search(r"CNCA(\d+)(.+PortName=CNG1.*)", output, re.IGNORECASE)
+    if idx_match:
+        n = idx_match.group(1)
+        cnca_line = idx_match.group(2)
+        port_match = re.search(rf"CNCB{n}(.+PortName=(COM\d+).*)", output, re.IGNORECASE)
+        if port_match:
+            cncb_line = port_match.group(1)
+            port = port_match.group(2)
+            # Only invoke setupc change (using valid CNCA{n}/CNCB{n} port IDs) if EmuOverrun=yes was set
+            if "EMUOVERRUN=YES" in cnca_line.upper():
+                run_setupc(["change", f"CNCA{n}", "EmuOverrun=no"])
+            if "EMUOVERRUN=YES" in cncb_line.upper():
+                run_setupc(["change", f"CNCB{n}", "EmuOverrun=no"])
+            return n, port, False
 
     # Find free port name
     next_com = get_next_available_com()
-    # Install the ports
-    run_setupc(["install", "PortName=CNG1,HiddenMode=yes", f"PortName={next_com},PlugInMode=yes"])
+    # Install the ports with EmuOverrun=no so com0com buffers safely in RAM without dropping packets
+    run_setupc(["install", "PortName=CNG1,HiddenMode=yes,EmuOverrun=no", f"PortName={next_com},PlugInMode=yes,EmuOverrun=no"])
 
     # Give Windows a moment to register the new hardware
     time.sleep(1)
@@ -131,9 +145,6 @@ def cleanup_virtual_ports():
 
     logger.warning("Virtual port cleanup reached 10 attempts without a clean com0com list state.")
     return False
-
-
-
 
 
 def get_next_available_com():
