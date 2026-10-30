@@ -1,18 +1,23 @@
 """
-Round-Trip Latency and First-Byte Integrity Benchmark Tool.
+Round-Trip Latency, Endurance & First-Byte Integrity Benchmark Tool (v5.0 ULL-RUDP).
 Designed for Wireless UART Bridge (ESP-01S + com0com loopback testing).
 
+Targets:
+  • Average RTT Latency : < 20.0 ms
+  • Worst-Case (Max) RTT: < 50.0 ms (even over 10+ minutes of continuous connection)
+
 Usage:
-    python latency_test.py [COM_PORT] [BAUD_RATE] [NUM_PACKETS] [PAYLOAD_SIZE]
+    python latency_test.py [COM_PORT] [BAUD_RATE] [NUM_PACKETS] [PAYLOAD_SIZE] [--duration SECONDS]
 
 Examples:
     python latency_test.py
-    python latency_test.py COM3 9600 50 1
-    python latency_test.py COM1 115200 200 8
+    python latency_test.py COM3 9600 100 1
+    python latency_test.py COM3 57600 0 8 --duration 600
 """
 
 import sys
 import time
+import argparse
 import statistics
 import ctypes
 from ctypes import wintypes
@@ -50,7 +55,7 @@ def configure_port_timeouts(port_handle, timeout_ms=500):
 
         timeouts = COMMTIMEOUTS()
         timeouts.ReadIntervalTimeout = 0xFFFFFFFF
-        timeouts.ReadTotalTimeoutMultiplier = 0
+        timeouts.ReadTotalTimeoutMultiplier = 0xFFFFFFFF
         timeouts.ReadTotalTimeoutConstant = timeout_ms
         timeouts.WriteTotalTimeoutMultiplier = 0
         timeouts.WriteTotalTimeoutConstant = 500
@@ -74,14 +79,13 @@ def get_default_port():
 
 
 def format_hex(data: bytes) -> str:
-    """Format bytes as space-separated hex uppercase string."""
     return " ".join(f"0x{b:02X}" for b in data)
 
 
 def run_first_byte_check(ser) -> bool:
     """Test the very first byte transmitted (0x00) to verify zero spurious prefix bytes."""
     print("-------------------------------------------------------")
-    print(" [Step 1] First-Byte Integrity Check")
+    print(" [Step 1] First-Byte Binary Transparency Check")
     print(" Sending single test byte 0x00 and checking loopback...")
 
     time.sleep(0.05)
@@ -92,9 +96,7 @@ def run_first_byte_check(ser) -> bool:
     t0 = time.perf_counter()
     ser.write(test_byte)
 
-    # Read response byte(s)
     received = ser.read(1)
-    # Check if any extra byte arrived immediately after
     time.sleep(0.01)
     if ser.in_waiting > 0:
         received += ser.read(ser.in_waiting)
@@ -115,7 +117,7 @@ def run_first_byte_check(ser) -> bool:
         print("-------------------------------------------------------\n")
         return False
     elif not received:
-        print(f" [FAIL] Timeout: No response received within 500 ms.")
+        print(" [FAIL] Timeout: No response received within 500 ms.")
         print("        Check if ESP Wi-Fi is connected and TX (GPIO1) is jumpered to RX (GPIO3).")
         print("-------------------------------------------------------\n")
         return False
@@ -134,10 +136,19 @@ def main():
 
 
 def _run_benchmark():
-    port = sys.argv[1] if len(sys.argv) > 1 else None
-    baud = int(sys.argv[2]) if len(sys.argv) > 2 else 9600
-    count = int(sys.argv[3]) if len(sys.argv) > 3 else 50
-    size = int(sys.argv[4]) if len(sys.argv) > 4 else 1
+    parser = argparse.ArgumentParser(description="Wireless UART Bridge v5.0 Latency & Endurance Benchmark")
+    parser.add_argument("port", nargs="?", default=None, help="COM port (e.g. COM3)")
+    parser.add_argument("baud", nargs="?", type=int, default=9600, help="Baud rate (default: 9600)")
+    parser.add_argument("count", nargs="?", type=int, default=100, help="Number of packets (default: 100)")
+    parser.add_argument("size", nargs="?", type=int, default=1, help="Payload bytes per packet (default: 1)")
+    parser.add_argument("--duration", type=float, default=0.0, help="Run duration in seconds (e.g. 600 for 10 min)")
+    args = parser.parse_args()
+
+    port = args.port
+    baud = args.baud
+    count = args.count
+    size = args.size
+    duration_s = args.duration
 
     if not port:
         port = get_default_port()
@@ -146,11 +157,13 @@ def _run_benchmark():
             return
         print(f"Auto-selected COM port: {port}")
 
-    print(f"\n=======================================================")
-    print(f" Wireless UART Bridge: Round-Trip Latency & Integrity Test")
-    print(f" Port: {port} | Baud: {baud} | Packets: {count} | Payload: {size} B")
-    print(f" Ensure ESP TX (GPIO1) is jumpered to RX (GPIO3)")
-    print(f"=======================================================\n")
+    mode_desc = f"{duration_s:.0f}s Endurance" if duration_s > 0 else f"{count} Packets"
+    print("\n=======================================================")
+    print(" Wireless UART Bridge v5.0 (ULL-RUDP) Benchmark")
+    print(f" Port: {port} | Baud: {baud} | Mode: {mode_desc} | Payload: {size} B")
+    print(" Targets: Avg < 20.0 ms | Worst-Case (Max) < 50.0 ms")
+    print(" Ensure ESP TX (GPIO1) is jumpered to RX (GPIO3)")
+    print("=======================================================\n")
 
     try:
         ser = serial.Serial(port, baudrate=baud, timeout=0.5)
@@ -159,43 +172,87 @@ def _run_benchmark():
         print(f"Error opening port {port}: {e}")
         return
 
-    # 1. First-Byte Integrity Check
     run_first_byte_check(ser)
 
-    # 2. Main Round-Trip Latency Benchmark
     print("-------------------------------------------------------")
-    print(" [Step 2] Measuring Round-Trip Times (Target: < 20 ms)")
+    print(" [Step 2] Measuring Round-Trip Latency (Avg <20ms, Max <50ms)")
     print("-------------------------------------------------------")
 
     latencies_ms = []
     lost = 0
+    corrupted = 0
+    over_20ms = 0
+    over_50ms = 0
 
-    for i in range(1, count + 1):
-        payload = bytes([(i + j) & 0xFF for j in range(size)])
+    start_time = time.perf_counter()
+    last_report_time = start_time
+    i = 0
 
-        t0 = time.perf_counter()
-        ser.write(payload)
+    try:
+        while True:
+            i += 1
+            if duration_s > 0:
+                if (time.perf_counter() - start_time) >= duration_s:
+                    i -= 1
+                    break
+            else:
+                if i > count:
+                    i -= 1
+                    break
 
-        # Direct OS-level read without polling loops or artificial sleep
-        recv = ser.read(size)
-        t1 = time.perf_counter()
+            payload = bytes([(i + j) & 0xFF for j in range(size)])
 
-        if len(recv) == size:
-            rtt_ms = (t1 - t0) * 1000.0
-            latencies_ms.append(rtt_ms)
-            status = "OK (<20ms)" if rtt_ms < 20.0 else "SLOW (>20ms)"
-            if i % 5 == 0 or count <= 20 or rtt_ms >= 20.0:
-                print(f"  Packet {i:3d}/{count}: {rtt_ms:6.2f} ms  [{status}]  TX=[{format_hex(payload[:4])}...] RX=[{format_hex(recv[:4])}...]")
-        else:
-            lost += 1
-            print(f"  Packet {i:3d}/{count}: TIMEOUT (Received {len(recv)}/{size} bytes)")
+            t0 = time.perf_counter()
+            ser.write(payload)
 
-        # Pacing between packets (20ms typical of ECU polling interval)
-        time.sleep(0.02)
+            recv = bytearray()
+            while len(recv) < size and (time.perf_counter() - t0) < 0.5:
+                chunk = ser.read(size - len(recv))
+                if chunk:
+                    recv.extend(chunk)
+                else:
+                    break
+            t1 = time.perf_counter()
+
+            if len(recv) == size:
+                if bytes(recv) != payload:
+                    corrupted += 1
+                    print(f"  Packet {i:5d}: CORRUPTED TX=[{format_hex(payload[:4])}] RX=[{format_hex(recv[:4])}]")
+                else:
+                    rtt_ms = (t1 - t0) * 1000.0
+                    latencies_ms.append(rtt_ms)
+                    if rtt_ms >= 20.0:
+                        over_20ms += 1
+                    if rtt_ms >= 50.0:
+                        over_50ms += 1
+                    status = "OK (<20ms)" if rtt_ms < 20.0 else ("WARN (<50ms)" if rtt_ms < 50.0 else "SPIKE (>=50ms)")
+                    if duration_s == 0 and (i % 10 == 0 or count <= 20 or rtt_ms >= 20.0):
+                        print(f"  Packet {i:4d}/{count}: {rtt_ms:6.2f} ms  [{status}]")
+                    elif duration_s > 0 and rtt_ms >= 35.0:
+                        elapsed_s = t1 - start_time
+                        print(f"  [{elapsed_s:6.1f}s] Packet {i:5d}: {rtt_ms:6.2f} ms  [{status}]")
+            else:
+                lost += 1
+                print(f"  Packet {i:5d}: TIMEOUT (Received {len(recv)}/{size} bytes)")
+
+            # Periodic 10s progress summary during long endurance runs
+            if duration_s > 0 and (t1 - last_report_time) >= 10.0 and latencies_ms:
+                last_report_time = t1
+                elapsed_s = t1 - start_time
+                cur_avg = statistics.mean(latencies_ms)
+                cur_max = max(latencies_ms)
+                print(
+                    f"  --> [{elapsed_s:5.0f}s / {duration_s:.0f}s] Sent: {i} | "
+                    f"Avg: {cur_avg:5.2f} ms | Max: {cur_max:5.2f} ms | Lost: {lost}"
+                )
+
+            time.sleep(0.02)
+    except KeyboardInterrupt:
+        print("\nBenchmark interrupted by user; computing summary...")
 
     ser.close()
+    total_sent = i
 
-    # 3. Benchmark Statistics
     print("\n=================== Benchmark Summary ===================")
     if latencies_ms:
         latencies_ms.sort()
@@ -203,25 +260,31 @@ def _run_benchmark():
         min_ms = min(latencies_ms)
         max_ms = max(latencies_ms)
         median_ms = statistics.median(latencies_ms)
-        p95_idx = int(0.95 * len(latencies_ms))
-        p95_ms = latencies_ms[min(p95_idx, len(latencies_ms) - 1)]
+        p95_ms = latencies_ms[min(int(0.95 * len(latencies_ms)), len(latencies_ms) - 1)]
+        p99_ms = latencies_ms[min(int(0.99 * len(latencies_ms)), len(latencies_ms) - 1)]
         stdev_ms = statistics.stdev(latencies_ms) if len(latencies_ms) > 1 else 0.0
 
-        print(f"  Packets Sent     : {count}")
-        print(f"  Packets Recv     : {len(latencies_ms)} ({100.0 * len(latencies_ms)/count:.1f}%)")
+        print(f"  Packets Sent     : {total_sent}")
+        print(f"  Packets Recv     : {len(latencies_ms)} ({100.0 * len(latencies_ms) / max(1, total_sent):.2f}%)")
         print(f"  Packets Lost     : {lost}")
-        print(f"---------------------------------------------------------")
+        print(f"  Packets Corrupted: {corrupted}")
+        print("---------------------------------------------------------")
         print(f"  Min RTT Latency  : {min_ms:6.2f} ms")
-        print(f"  Avg RTT Latency  : {avg_ms:6.2f} ms")
+        print(f"  Avg RTT Latency  : {avg_ms:6.2f} ms   (Target: < 20.0 ms)")
         print(f"  Median (P50) RTT : {median_ms:6.2f} ms")
         print(f"  95th %-tile (P95): {p95_ms:6.2f} ms")
-        print(f"  Max RTT Latency  : {max_ms:6.2f} ms")
+        print(f"  99th %-tile (P99): {p99_ms:6.2f} ms")
+        print(f"  Max RTT Latency  : {max_ms:6.2f} ms   (Target: < 50.0 ms)")
         print(f"  Jitter (StdDev)  : {stdev_ms:6.2f} ms")
-        print(f"---------------------------------------------------------")
-        if avg_ms < 20.0:
-            print(f"  STATUS: TARGET ACHIEVED (< 20 ms round trip) [SUCCESS]")
+        print(f"  Packets >= 20 ms : {over_20ms}")
+        print(f"  Packets >= 50 ms : {over_50ms}")
+        print("---------------------------------------------------------")
+        avg_ok = avg_ms < 20.0
+        max_ok = max_ms < 50.0 and lost == 0 and corrupted == 0
+        if avg_ok and max_ok:
+            print("  STATUS: ALL TARGETS ACHIEVED (Avg < 20ms & Max < 50ms) [PASS]")
         else:
-            print(f"  STATUS: {avg_ms:.1f} ms (Target was < 20 ms)")
+            print(f"  STATUS: Avg={avg_ms:.2f}ms ({'PASS' if avg_ok else 'FAIL'}), Max={max_ms:.2f}ms ({'PASS' if max_ok else 'FAIL'})")
     else:
         print("  All packets timed out! Check ESP connection and loopback jumper.")
     print("=========================================================\n")
@@ -229,3 +292,4 @@ def _run_benchmark():
 
 if __name__ == "__main__":
     main()
+

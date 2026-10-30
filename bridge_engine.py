@@ -3,6 +3,7 @@ import os
 import time
 import struct
 import threading
+import collections
 import logging
 import re
 import serial
@@ -15,32 +16,60 @@ from log_helpers import format_hex_snippet
 
 
 # =============================================================================
-# Logging: uses the logger provided by the application.
+# Logging
 # =============================================================================
 logger = logging.getLogger(__name__)
 
 # =============================================================================
-# Fixed Configuration
+# Fixed Configuration — Version 5.7 (ULL-RUDP Edition)
 # =============================================================================
-BRIDGE_VERSION = "4.6"
+BRIDGE_VERSION = "5.7"
 APP_VERSION = BRIDGE_VERSION
 ESP_HOST = '192.168.4.1'
-DATA_PORT = 23       # Raw UART byte stream (NOT telnet / RFC2217)
-CTRL_PORT = 24       # Plain-text ASCII control channel
-TCP_HOST = ESP_HOST  # kept for backwards compatibility
-TCP_PORT = DATA_PORT # kept for backwards compatibility
+DATA_PORT = 23          # UDP Port 23: ULL-RUDP real-time data, baud sync & heartbeat
+CTRL_PORT = 24          # TCP Port 24: Out-of-band admin, Wi-Fi scan & OTA firmware updates
+DISCOVERY_PORT = 2424   # UDP Port 2424: Broadcast discovery
+TCP_HOST = ESP_HOST     # Backwards compatibility alias
+TCP_PORT = DATA_PORT    # Backwards compatibility alias
 COM_PORT = r'\\.\CNG1'
 
-CONNECT_TIMEOUT = 5.0
+CONNECT_TIMEOUT = 3.0
 READY_TIMEOUT = 3.0
-CMD_TIMEOUT = 1.0
-RECONNECT_DELAY = 2.0
+CMD_TIMEOUT = 2.0
+RECONNECT_DELAY = 0.5   # Fast 500ms UDP session auto-recovery
 
-# Idle keep-alive heartbeat (keeps the Wi-Fi radios of both ends awake between ECU polls)
-KEEPALIVE_IDLE_S = 0.200      # send a PING when the link has been silent for 200 ms
-KEEPALIVE_PONG_TIMEOUT = 0.3  # per-ping wait (short, so SET commands are never blocked long)
-LINK_DEAD_TIMEOUT = 1.0       # declare ESP dead after 1.0 s with no PONG and no ESP data
-RTT_SPIKE_LOG_MS = 40.0       # log any keep-alive round trip slower than this
+# ULL-RUDP Protocol Constants
+ULL_MAGIC = 0xA5
+
+PKT_SYN = 0x01
+PKT_SYN_ACK = 0x02
+PKT_DATA = 0x03
+PKT_ACK = 0x04
+PKT_PING = 0x05
+PKT_PONG = 0x06
+PKT_UART_SET = 0x07
+PKT_UART_ACK = 0x08
+
+FLAG_NONE = 0x00
+FLAG_NACK = 0x01
+FLAG_FAST_UART = 0x08   # Bit 3: ESP read UART & queued UDP packet within <=3.5ms of receiving PC packet
+FLAG_RETRY_MASK = 0x70  # Bits 4..6: sender retry count (0..7) on PKT_DATA
+FLAG_DUP_ACK = 0x80     # Bit 7: ACK triggered by duplicate packet reception
+
+ULL_HEADER_STRUCT = struct.Struct('<BBHHBB')  # magic, pkt_type, seq, ack, prev_len, flags (8 bytes)
+UART_CFG_STRUCT = struct.Struct('<IBBB')      # baud(u32), bits(u8), parity_ascii(u8), stops(u8) (7 bytes)
+PING_PAYLOAD_STRUCT = struct.Struct('<I')     # timestamp_us_low32 (4 bytes)
+
+MAX_UDP_PAYLOAD = 256
+MAX_REDUNDANT_LEN = 128
+TX_WINDOW_MAX = 32
+
+# Real-time timing parameters (engineered for <20ms avg / <50ms max latency)
+FAST_ARQ_RTO_S = 0.007        # 7.0 ms fast retransmission timeout (vs 300 ms TCP RTO)
+NACK_MIN_INTERVAL_S = 0.0015  # 1.5 ms minimum interval between NACK-triggered resends
+KEEPALIVE_IDLE_S = 0.100      # 100 ms idle UDP keep-alive (prevents Wi-Fi & PCIe ASPM sleep)
+LINK_DEAD_TIMEOUT = 1.0       # Declare UDP session dead after 1.0 s with zero response
+RTT_SPIKE_LOG_MS = 40.0       # Log any keep-alive or ACK round trip >= 40 ms
 
 # ESP-supported UART parameter limits
 ESP_BAUD_MIN = 300
@@ -50,8 +79,14 @@ ESP_PARITIES = ('N', 'E', 'O')
 ESP_STOPBITS = (1, 2)
 
 
+def seq_diff(a: int, b: int) -> int:
+    """Signed 16-bit sequence number difference (a - b) in range [-32768, 32767]."""
+    d = (a - b) & 0xFFFF
+    return d - 0x10000 if d >= 0x8000 else d
+
+
 def format_esp_status_report(raw_line: str, app_version: str = BRIDGE_VERSION, default_ip: str = '192.168.4.1'):
-    """Parse unified +STATUS or +QUERY string from ESP and format a clean human-readable diagnostic report."""
+    """Parse unified +STATUS or +QUERY string from ESP and format a clean diagnostic report."""
     cfg = {}
     for m in re.finditer(r'([A-Z_]+)=(?:"([^"]*)"|([^,\r\n]+))', raw_line):
         key = m.group(1)
@@ -63,7 +98,8 @@ def format_esp_status_report(raw_line: str, app_version: str = BRIDGE_VERSION, d
     uptime = cfg.get('UPTIME', 'N/A')
     reset_reason = cfg.get('RESET', 'N/A')
     heap = cfg.get('HEAP', 'N/A')
-    data_conn = "Active (Port 23 Connected)" if cfg.get('DATA_CONN') == '1' else "Idle (Port 23 Disconnected)"
+    proto = cfg.get('PROTO', 'UDP')
+    data_conn = f"Active ({proto} Port 23 Session)" if cfg.get('DATA_CONN') == '1' else f"Ready ({proto} Port 23)"
     active_mode = cfg.get('MODE', 'AP')
     active_ip = cfg.get('IP', default_ip)
     rf_ch = cfg.get('CH', cfg.get('AP_CH', '11'))
@@ -75,16 +111,16 @@ def format_esp_status_report(raw_line: str, app_version: str = BRIDGE_VERSION, d
     ap_ch = cfg.get('AP_CH', rf_ch)
     sta_ssid = cfg.get('STA_SSID', '') or '(none)'
     sta_ip = cfg.get('STA_IP', 'DHCP')
-    phy = cfg.get('PHY', '11G')
+    phy = cfg.get('PHY', '11N')
     power = cfg.get('POWER', '82')
 
     rssi_str = f"{rssi} dBm" if active_mode == "STA" else "N/A (SoftAP)"
 
     report = (
-        f"  • Software Version: Bridge: v{app_version} | ESP Firmware: v{esp_ver} (MAC: {esp_mac})\n"
+        f"  • Software Version: Bridge: v{app_version} (ULL-RUDP) | ESP Firmware: v{esp_ver} (MAC: {esp_mac})\n"
         f"  • Operating Mode  : {active_mode} (IP: {active_ip}, RF Channel: {rf_ch}, RSSI: {rssi_str})\n"
         f"  • System Health   : Uptime: {uptime} | Free Heap: {heap} | Last Reset: {reset_reason}\n"
-        f"  • Serial Tunnel   : {baud} baud, {config} | Data Stream: {data_conn}\n"
+        f"  • Serial Tunnel   : {baud} baud, {config} | Transport: {data_conn}\n"
         f"  • RF Settings     : PHY: {phy} | TX Power: {power}\n"
         f"  • SoftAP Config   : SSID: \"{ap_ssid}\" | Pass: \"{ap_pass}\" | Channel: {ap_ch}\n"
         f"  • Station Config  : SSID: \"{sta_ssid}\" | IP Config: {sta_ip}"
@@ -93,7 +129,7 @@ def format_esp_status_report(raw_line: str, app_version: str = BRIDGE_VERSION, d
 
 
 # =============================================================================
-# Win32 Structures and Helpers
+# Win32 Structures and Low-Latency Helpers
 # =============================================================================
 class OVERLAPPED(ctypes.Structure):
     _fields_ = [
@@ -115,7 +151,6 @@ class COMMTIMEOUTS(ctypes.Structure):
     ]
 
 
-# Setup Win32 kernel32 function signatures for 64-bit safety
 _kernel32 = ctypes.windll.kernel32
 
 _kernel32.GetCurrentThread.argtypes = []
@@ -123,6 +158,7 @@ _kernel32.GetCurrentThread.restype = wintypes.HANDLE
 _kernel32.SetThreadPriority.argtypes = [wintypes.HANDLE, ctypes.c_int]
 _kernel32.SetThreadPriority.restype = wintypes.BOOL
 THREAD_PRIORITY_HIGHEST = 2
+THREAD_PRIORITY_TIME_CRITICAL = 15
 
 _kernel32.GetCurrentProcess.argtypes = []
 _kernel32.GetCurrentProcess.restype = wintypes.HANDLE
@@ -179,7 +215,7 @@ def set_process_high_priority():
 
 
 def set_thread_high_priority():
-    """Request high thread scheduling priority for real-time I/O forwarding."""
+    """Request highest real-time thread scheduling priority for I/O forwarding."""
     try:
         h = _kernel32.GetCurrentThread()
         _kernel32.SetThreadPriority(h, THREAD_PRIORITY_HIGHEST)
@@ -188,7 +224,7 @@ def set_thread_high_priority():
 
 
 def enable_high_resolution_timer():
-    """Request 1ms timer interrupt resolution on Windows to avoid 15ms sleep/wait quantization."""
+    """Request 1ms timer interrupt resolution on Windows to avoid 15.6ms sleep quantization."""
     try:
         ctypes.windll.winmm.timeBeginPeriod(1)
     except Exception:
@@ -203,23 +239,40 @@ def disable_high_resolution_timer():
         pass
 
 
-def configure_port_timeouts(port_handle, timeout_ms=50):
-    """Configure Windows COMMTIMEOUTS for immediate return on available data.
-
-    Setting ReadIntervalTimeout = MAXDWORD and ReadTotalTimeoutMultiplier = MAXDWORD:
-    - Returns immediately if any bytes are currently in the input buffer.
-    - Waits for the first incoming byte and returns immediately when it arrives.
-    - Times out after timeout_ms if no bytes arrive (allowing clean thread shutdown).
-    """
+def configure_port_timeouts(port_handle, timeout_ms=50, write_timeout_ms=50):
+    """Configure Windows COMMTIMEOUTS for immediate return on available data and fast write recovery."""
     timeouts = COMMTIMEOUTS()
     timeouts.ReadIntervalTimeout = 0xFFFFFFFF
     timeouts.ReadTotalTimeoutMultiplier = 0xFFFFFFFF
     timeouts.ReadTotalTimeoutConstant = timeout_ms
     timeouts.WriteTotalTimeoutMultiplier = 0
-    timeouts.WriteTotalTimeoutConstant = 3000
+    timeouts.WriteTotalTimeoutConstant = write_timeout_ms
     res = _kernel32.SetCommTimeouts(port_handle, ctypes.byref(timeouts))
     if not res:
         logger.warning(f"SetCommTimeouts failed (WinError {ctypes.GetLastError()})", extra={"category": log_helpers.WARN})
+
+
+def configure_low_latency_udp_socket(sock: socket.socket):
+    """Configure a Windows UDP socket with WMM Voice QoS (DSCP EF) and disable ICMP Port Unreachable resets."""
+    # 1. Disable Windows SIO_UDP_CONNRESET (0x9800000C) so ICMP unreachable never raises WinError 10054
+    try:
+        SIO_UDP_CONNRESET = getattr(socket, 'SIO_UDP_CONNRESET', 0x9800000C)
+        sock.ioctl(SIO_UDP_CONNRESET, False)
+    except Exception:
+        pass
+
+    # 2. Set IP_TOS = 0xB8 (DSCP EF / 802.11e WMM Voice AC_VO queue) for minimum Wi-Fi contention window
+    try:
+        sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, 0xB8)
+    except Exception:
+        pass
+
+    # 3. Enlarge kernel socket buffers to prevent local drops during bursts
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 262144)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 262144)
+    except Exception:
+        pass
 
 
 # =============================================================================
@@ -232,14 +285,6 @@ class InBandParser:
     PARITY_MAP = {0: 'N', 1: 'O', 2: 'E', 3: 'M', 4: 'S'}
     STOPBITS_MAP = {0: 1, 1: 1.5, 2: 2}
 
-    # Precise com0com escape payload lengths (following the 0xFF <event_byte>):
-    # 0x01: SERIAL_LSRMST_LSR_DATA  -> 1 byte LSR + 1 byte data = 2 bytes
-    # 0x02: SERIAL_LSRMST_LSR_NODATA-> 1 byte LSR = 1 byte
-    # 0x03: SERIAL_LSRMST_MST       -> 1 byte Modem Status (DSR, CTS, etc.) = 1 byte
-    # 0x10: C0CE_INSERT_RBR         -> 4 bytes Baud rate (uint32 LE) = 4 bytes
-    # 0x11: C0CE_INSERT_RLC         -> 1 byte bitsize, 1 byte parity, 1 byte stop = 3 bytes
-    # 0x12: C0CE_INSERT_CHARS       -> 6 bytes serial character table = 6 bytes
-    # 0x13: C0CE_INSERT_HANDFLOW    -> 16 bytes handflow/handshake = 16 bytes
     EVENT_LENGTHS = {0x01: 2, 0x02: 1, 0x03: 1, 0x10: 4, 0x11: 3, 0x12: 6, 0x13: 16}
     NON_DATA_EVENTS = (0x02, 0x03, 0x10, 0x11, 0x12, 0x13)
 
@@ -261,8 +306,8 @@ class InBandParser:
         self.force_settings = force_settings or {}
         self.whitelist_settings = whitelist_settings or {}
         self._prev_dsr = None
+        self._last_app_baud = None
 
-        # Current COM setting state cache (validated against ESP hardware capabilities)
         self.current_settings = {'baudrate': 9600, 'bytesize': 8, 'parity': 'N', 'stopbits': 1}
         if self.com_setting_policy == 'force':
             raw_baud = self.force_settings.get('baud', 9600)
@@ -320,8 +365,6 @@ class InBandParser:
                 self.current_settings['stopbits'] = target_stops
                 changed.add('stopbits')
         elif self.com_setting_policy == 'whitelist' and prev_policy != 'whitelist':
-            # Only seed default_baud when transitioning INTO whitelist mode,
-            # never clobber an active dynamically-negotiated baud rate when opening Settings!
             default_baud = self.whitelist_settings.get('default_baud')
             if default_baud and ESP_BAUD_MIN <= default_baud <= ESP_BAUD_MAX:
                 if self.current_settings['baudrate'] != default_baud:
@@ -329,20 +372,14 @@ class InBandParser:
                     changed.add('baudrate')
         return changed
 
-    # ---- Main parsing entry point ----
-
     def parse_and_forward(self, data, suppress_setting_send=False, forward_data=True):
         """Parse raw serial data, strip in-band events, and forward clean bytes to the ESP.
-
-        Uses slice-based scanning in NORMAL state so high-entropy binary chunks (containing 0xFF)
-        are processed at C speed rather than iterating byte-by-byte in Python.
-        Ordering is preserved: data that preceded a settings change is flushed to the
-        data port before the new UART config is pushed over the control port.
+        Ordering is strictly preserved: data preceding a baud/framing change is queued
+        before the in-sequence PKT_UART_SET packet.
         """
         if not data:
             return
 
-        # Fast-path for normal streaming data without in-band escape sequences
         if self.state == 'NORMAL' and 0xFF not in data:
             if forward_data:
                 self._send_data(data)
@@ -369,7 +406,6 @@ class InBandParser:
                 b = data[pos]
                 pos += 1
                 if b == 0x00 or b == 0xFF:
-                    # com0com escaping a literal 0xFF -> deliver single 0xFF to ESP
                     if forward_data:
                         net_payload.append(0xFF)
                     self.state = 'NORMAL'
@@ -379,7 +415,6 @@ class InBandParser:
                     self.expected_length = self.EVENT_LENGTHS[b]
                     self.buffer.clear()
                 else:
-                    # Unexpected byte after 0xFF escape: safely discard and reset state
                     self.logger.warning(f"Ignored unrecognized com0com in-band escape byte 0x{b:02X}",
                                         extra={"category": log_helpers.WARN})
                     self.state = 'NORMAL'
@@ -391,7 +426,6 @@ class InBandParser:
                 pos += len(chunk)
 
                 if len(self.buffer) == self.expected_length:
-                    # If 0x01 (SERIAL_LSRMST_LSR_DATA), buffer[1] is the user data byte
                     if self.event_type == 0x01 and len(self.buffer) >= 2 and forward_data:
                         net_payload.append(self.buffer[1])
 
@@ -399,13 +433,11 @@ class InBandParser:
                     self.state = 'NORMAL'
 
                     if changed_fields:
-                        # Immediately flush any data bytes gathered BEFORE this setting change
                         if forward_data and net_payload:
                             self._send_data(bytes(net_payload))
                             net_payload.clear()
                         accumulated_changed.update(changed_fields)
 
-                    # Defer apply_uart_config only if the very next sequence in the chunk is a non-data setting event
                     has_next_event = (
                         pos + 1 < n
                         and data[pos] == 0xFF
@@ -416,27 +448,19 @@ class InBandParser:
                             self.engine.apply_uart_config(self.current_settings, accumulated_changed)
                         accumulated_changed.clear()
 
-        # Flush any accumulated settings changes if end of buffer reached
         if accumulated_changed and not suppress_setting_send:
             self.engine.apply_uart_config(self.current_settings, accumulated_changed)
             accumulated_changed.clear()
 
-        # Forward any remaining normal data
         if forward_data and net_payload:
             self._send_data(bytes(net_payload))
 
-    # ---- Data forwarding helper ----
-
     def _send_data(self, payload):
-        """Send data bytes to the ESP data port (engine handles connection errors)."""
         if not payload:
             return
         self.engine.send_data(bytes(payload))
 
-    # ---- Event dispatch ----
-
     def _handle_event(self):
-        """Dispatch to the appropriate event handler. Returns set of changed setting keys."""
         if self.event_type == 0x10:
             return self._handle_baud_event()
         elif self.event_type == 0x11:
@@ -444,14 +468,11 @@ class InBandParser:
         elif self.event_type == 0x03:
             return self._handle_modem_status_event()
         elif self.event_type in (0x01, 0x02):
-            # Line status error / break event; ignore as setting change
             return set()
         return set()
 
     def _handle_modem_status_event(self):
-        """Process a modem status change event (type 0x03). Tracks DSR to detect app connect/disconnect."""
         mst = self.buffer[0]
-        # In standard 16550 UART / com0com: bit 0x20 is DSR (Data Set Ready, paired to DTR)
         dsr = bool(mst & 0x20)
         if self._prev_dsr is None or dsr != self._prev_dsr:
             self._prev_dsr = dsr
@@ -466,40 +487,51 @@ class InBandParser:
         return set()
 
     def _handle_baud_event(self):
-        """Process a baud-rate change event (type 0x10). Returns set of changed keys."""
         changed = set()
         new_baud = struct.unpack('<I', self.buffer)[0]
 
+        if new_baud != self._last_app_baud:
+            self._last_app_baud = new_baud
+            if hasattr(self.engine, 'on_app_baud_probe'):
+                self.engine.on_app_baud_probe(new_baud)
+
         if self.com_setting_policy == 'force':
-            self.logger.debug(f"Force mode active; ignoring COM port baud change to {new_baud}", extra={"category": log_helpers.PORT_CFG})
+            self.logger.debug(f"Force mode active; ignoring COM port baud change to {new_baud}",
+                              extra={"category": log_helpers.PORT_CFG})
             return changed
 
         if self.com_setting_policy == 'whitelist':
             low, high = self.whitelist_settings.get('baud_range', self.baud_range)
             if not (low <= new_baud <= high):
-                self.logger.info(f"Baud {new_baud} rejected by whitelist range {low}-{high}; ignoring", extra={"category": log_helpers.PORT_CFG})
+                self.logger.info(f"Baud {new_baud} rejected by whitelist range {low}-{high}; ignoring",
+                                 extra={"category": log_helpers.PORT_CFG})
                 return changed
 
         if not (ESP_BAUD_MIN <= new_baud <= ESP_BAUD_MAX):
-            self.logger.warning(f"Baud {new_baud} unsupported by ESP ({ESP_BAUD_MIN}-{ESP_BAUD_MAX}); ignoring", extra={"category": log_helpers.WARN})
+            self.logger.warning(f"Baud {new_baud} unsupported by ESP ({ESP_BAUD_MIN}-{ESP_BAUD_MAX}); ignoring",
+                                extra={"category": log_helpers.WARN})
             return changed
 
         if new_baud != self.current_settings['baudrate']:
-            self.logger.info(f"COM Port Baud Changed from {self.current_settings['baudrate']} to {new_baud}", extra={"category": log_helpers.PORT_CFG})
+            self.logger.info(f"COM Port Baud Changed from {self.current_settings['baudrate']} to {new_baud}",
+                             extra={"category": log_helpers.PORT_CFG})
             self.current_settings['baudrate'] = new_baud
             changed.add('baudrate')
+            # Discard stale unread RX bytes sampled at the previous baud rate from virtual COM port
+            if hasattr(self.engine, '_purge_serial_tx'):
+                self.engine._purge_serial_tx()
 
         return changed
 
     def _handle_line_event(self):
-        """Process a line-setting change event (type 0x11). Returns set of changed keys."""
         changed = set()
         databits, parity, stop = struct.unpack('<BBB', self.buffer)
         new_parity = self.PARITY_MAP.get(parity, 'N')
         new_stop = self.STOPBITS_MAP.get(stop, 1)
 
         if self.com_setting_policy == 'force':
-            self.logger.debug("Force mode active; ignoring COM port line change", extra={"category": log_helpers.PORT_CFG})
+            self.logger.debug("Force mode active; ignoring COM port line change",
+                              extra={"category": log_helpers.PORT_CFG})
             return changed
 
         if self.com_setting_policy == 'whitelist':
@@ -509,10 +541,7 @@ class InBandParser:
 
         return changed
 
-    # ---- Setting application helpers ----
-
     def _apply_whitelist_changes(self, changed, databits, new_parity, new_stop):
-        """Apply line-setting changes, filtering through whitelist rules."""
         allowed_bytesize = self.whitelist_settings.get('bytesize', {self.bytesize_policy})
         allowed_parity = self.whitelist_settings.get('parity', {self.parity_policy})
         allowed_stopbits = self.whitelist_settings.get('stopbits', {self.stopbits_policy})
@@ -522,50 +551,51 @@ class InBandParser:
         self._apply_if_allowed('stopbits', new_stop, allowed_stopbits, changed)
 
     def _apply_unrestricted_changes(self, changed, databits, new_parity, new_stop):
-        """Apply line-setting changes without any filtering."""
         self._apply_setting_change('bytesize', databits, changed)
         self._apply_setting_change('parity', new_parity, changed)
         self._apply_setting_change('stopbits', new_stop, changed)
 
     def _apply_if_allowed(self, field, new_val, allowed_set, changed):
-        """Update a setting if the new value is in the allowed set, otherwise log rejection."""
         if new_val not in allowed_set:
-            self.logger.info(f"{field.capitalize()} {new_val} rejected by whitelist; ignoring", extra={"category": log_helpers.PORT_CFG})
+            self.logger.info(f"{field.capitalize()} {new_val} rejected by whitelist; ignoring",
+                             extra={"category": log_helpers.PORT_CFG})
         else:
             self._apply_setting_change(field, new_val, changed)
 
     def _apply_setting_change(self, field, new_val, changed):
-        """Update a single setting if it actually changed, and record it in the changed set.
-        Values the ESP cannot represent are rejected."""
         supported = {
             'bytesize': ESP_BYTESIZES,
             'parity': ESP_PARITIES,
             'stopbits': ESP_STOPBITS,
         }.get(field)
         if supported is not None and new_val not in supported:
-            self.logger.warning(f"{field.capitalize()} {new_val} unsupported by ESP; ignoring", extra={"category": log_helpers.WARN})
+            self.logger.warning(f"{field.capitalize()} {new_val} unsupported by ESP; ignoring",
+                                extra={"category": log_helpers.WARN})
             return
         if new_val != self.current_settings[field]:
-            self.logger.info(f"COM Port {field.capitalize()} Changed from {self.current_settings[field]} to {new_val}", extra={"category": log_helpers.PORT_CFG})
+            self.logger.info(f"COM Port {field.capitalize()} Changed from {self.current_settings[field]} to {new_val}",
+                             extra={"category": log_helpers.PORT_CFG})
             self.current_settings[field] = new_val
             changed.add(field)
 
 
 # =============================================================================
-# BridgeEngine — manages the serial <-> ESP (data port 23 + control port 24) bridge
+# BridgeEngine — ULL-RUDP Bidirectional Serial <-> ESP Bridge (Version 5.0)
 # =============================================================================
 class BridgeEngine:
-    """Bidirectional bridge between a COM port and the ESP.
+    """High-performance ULL-RUDP bridge between a COM port and the ESP-01S.
 
-    Port 23: raw UART byte stream (data pipe).
-    Port 24: ASCII control channel (SET / PING / STATUS / RESTART).
-    The engine auto-reconnects if the ESP drops or fails a heartbeat."""
+    - UDP Port 23: Real-time ULL-RUDP data, in-sequence baud sync (PKT_UART_SET),
+      piggybacked N-1 loss recovery, 7ms Fast-ARQ, and 100ms keep-alive (PKT_PING/PONG).
+    - TCP Port 24: Out-of-band admin queries, Wi-Fi scans, and 300 KB OTA flashing.
+    """
 
     def __init__(self, log_callback=None, serial_port=COM_PORT, use_com0com=True,
                  com_setting_policy='force', parity_policy='N', bytesize_policy=8,
                  stopbits_policy=1, baud_range=(1200, 2000000), force_settings=None,
                  whitelist_settings=None, logger=None, esp_host=None,
-                 auto_discover=True, on_esp_discovered=None, on_esp_status=None, **kwargs):
+                 auto_discover=True, on_esp_discovered=None, on_esp_status=None,
+                 on_telemetry=None, **kwargs):
         self.log_callback = log_callback
         self.serial_port = serial_port
         self.use_com0com = use_com0com
@@ -581,41 +611,89 @@ class BridgeEngine:
         self.auto_discover = auto_discover
         self.on_esp_discovered = on_esp_discovered
         self.on_esp_status = on_esp_status or kwargs.get('on_esp_status')
+        self.on_telemetry = on_telemetry
 
         self.shutdown_event = threading.Event()
         self.ser = None
         self.parser = None
 
-        # Thread synchronization and idempotency
+        # Thread synchronization
         self._stop_lock = threading.Lock()
         self._serial_lock = threading.Lock()
+        self._udp_lock = threading.Lock()
+        self._ctrl_lock = threading.Lock()
         self._is_stopped = False
         self._main_thread_ref = None
         self._tx_thread_ref = None
         self._rx_thread_ref = None
         self._hb_thread_ref = None
 
-        # ESP connections
-        self.sock = None        # data socket (port 23)
-        self.ctrl_sock = None   # control socket (port 24)
-        self._ctrl_lock = threading.Lock()
-        self._ctrl_buf = bytearray()
-        self._send_lock = threading.Lock()
+        # Active UDP socket & session state
+        self.sock = None
+        self._target_addr = (self.esp_host, DATA_PORT)
         self._session_down = threading.Event()
+        self._session_stop = threading.Event()
         self._connected = threading.Event()
         self._last_drop_log = 0.0
+        self._initial_status_fetched = False
+        self._ser_tx_stalled = False
+        self._last_ser_stall_log = 0.0
 
-        # Confirmed settings cache to avoid redundant SET commands
+        # ULL-RUDP Sequence & Sliding Window State
+        self._tx_next_seq = 1
+        self._rx_expected_seq = 1
+        # seq -> dict(pkt_type, seq, payload, prev_data, sent_time, first_sent, retries)
+        self._tx_window = {}
+        # seq -> (pkt_type, payload)
+        self._rx_reorder_buf = {}
+        self._last_sent_data_seq = None
+        self._last_sent_data_payload = b""
+
+        # Confirmed settings cache
         self._confirmed_settings = None
+        self._uart_ack_event = threading.Event()
+        self._uart_ack_event.set()  # Initial state: ready to send data
 
-        # Wi-Fi link keep-alive tracker (prevents 802.11 power-save sleep between ECU polls)
+        # Liveness & Telemetry trackers
         self._last_traffic_time = 0.0
-        # Last proof that the ESP is alive (PONG received or data received from ESP)
         self._last_alive_time = 0.0
+        self._ping_send_times = {}  # token_u32 -> perf_counter
+        self.last_rtt_ms = 0.0
+        self.avg_rtt_ms = 0.0
+        self.max_rtt_ms = 0.0
+        self.arq_retries = 0
+        self.fec_recoveries = 0
+        self.tx_packets_total = 0
+        self.rx_packets_total = 0
 
-        # App session state (prevents rapid DTR/DSR toggles during handshake from purging active buffers)
+        # App session state
         self._app_connected_time = 0.0
         self._app_last_disconnect_time = 0.0
+
+        # Microsecond Packet Timeline & Spike Flight Recorder
+        self.on_timeline_event = kwargs.get('on_timeline_event')
+        self._flight_recorder = collections.deque(maxlen=2048)
+        self._last_ser_rx_perf = 0.0
+
+    def _record_timeline(self, event_type: str, t_perf: float = None, **fields):
+        """Record a microsecond-timestamped packet lifecycle event into the ring buffer."""
+        rec = {'t': time.perf_counter() if t_perf is None else t_perf, 'event': event_type}
+        rec.update(fields)
+        self._flight_recorder.append(rec)
+        cb = self.on_timeline_event
+        if cb is not None:
+            try:
+                cb(rec)
+            except Exception:
+                pass
+        return rec
+
+    def get_timeline_events(self, since_t: float = 0.0) -> list:
+        """Return recorded timeline events with perf_counter >= since_t."""
+        snap = list(self._flight_recorder)
+        if since_t <= 0.0:
+            return snap
+        return [e for e in snap if e['t'] >= since_t]
 
     # =========================================================================
     # Public lifecycle
@@ -637,14 +715,11 @@ class BridgeEngine:
             self._is_stopped = True
             self.logger.info("Stopping Bridge", extra={"category": log_helpers.SYS})
 
-            # 1. Signal shutdown to all threads
             self.shutdown_event.set()
             self._session_down.set()
 
-            # 2. Close ESP sockets first (unblocks rx_thread and control recv)
             self._close_esp()
 
-            # 3. Wait briefly for worker threads to cleanly exit
             cur = threading.current_thread()
             tx = self._tx_thread_ref
             if tx and tx.is_alive() and cur != tx:
@@ -659,45 +734,72 @@ class BridgeEngine:
                 if worker and worker.is_alive() and cur != worker:
                     worker.join(timeout=0.25)
 
-            # 4. Safely close serial port once threads are stopped
             self._close_serial()
 
     def gui_log(self, message):
-        """Send a message to the GUI via the shared logger."""
         self.logger.info(message)
 
+    def _purge_serial_tx(self):
+        """Purge unread CNG1 TX (which is COM1 RX) when the application changes baud rate,
+        matching standard physical USB-UART driver behavior (discarding stale noise from old baud)."""
+        try:
+            ser = self.ser
+            handle = getattr(ser, '_port_handle', None) if ser and ser.is_open else None
+            if handle:
+                _kernel32.PurgeComm(handle, 0x0001 | 0x0004)  # PURGE_TXABORT | PURGE_TXCLEAR
+                errors = wintypes.DWORD()
+                comstat = (ctypes.c_byte * 12)()
+                _kernel32.ClearCommError(handle, ctypes.byref(errors), ctypes.byref(comstat))
+        except Exception:
+            pass
+
+    def _clear_serial_tx_stall(self):
+        """Reset stall flag."""
+        self._ser_tx_stalled = False
+
     def on_app_disconnected(self):
-        """Track when tuning software drops DSR."""
         self._app_last_disconnect_time = time.time()
 
     def on_app_connected(self):
-        """Called when tuning software opens the COM port (DSR asserted).
-        COM port buffer purges are explicitly disabled so no in-band escape sequences
-        (baud rate/line changes) or initial handshake bytes sent by tuning tools
-        (e.g. Kittap) are destroyed upon connection.
-        """
-        now = time.time()
-        self._app_connected_time = now
+        self._app_connected_time = time.time()
+        self._clear_serial_tx_stall()
         self.logger.info("Application connected to virtual port (DSR asserted, serial buffers preserved)",
                          extra={"category": log_helpers.PORT_CFG})
 
+    def on_app_baud_probe(self, new_baud):
+        """Keep serial buffers intact during tuning software baud probing."""
+        self._clear_serial_tx_stall()
+
     def cleanup_virtual_ports(self):
-        """Wrapper to remove stale com0com virtual port pairs using the port manager policy."""
         import port_manager
         return port_manager.cleanup_virtual_ports()
 
+    def get_telemetry(self):
+        """Return a snapshot dictionary of live ULL-RUDP performance metrics."""
+        return {
+            'connected': self._connected.is_set(),
+            'last_rtt_ms': self.last_rtt_ms,
+            'avg_rtt_ms': self.avg_rtt_ms,
+            'max_rtt_ms': self.max_rtt_ms,
+            'arq_retries': self.arq_retries,
+            'fec_recoveries': self.fec_recoveries,
+            'tx_packets': self.tx_packets_total,
+            'rx_packets': self.rx_packets_total,
+        }
+
     # =========================================================================
-    # Main bridge loop (supervisor with auto-reconnect)
+    # Main bridge loop (supervisor with instant UDP auto-reconnect)
     # =========================================================================
 
     def run_bridge(self):
-        """Open the COM port once, then keep an ESP session alive until shutdown."""
+        """Open the COM port once, then keep a ULL-RUDP ESP session alive until shutdown."""
         try:
             enable_high_resolution_timer()
             if set_process_high_priority():
-                self.logger.info("Process priority elevated to HIGH", extra={"category": log_helpers.SYS})
+                self.logger.info("Process priority elevated to HIGH (1ms timer active)",
+                                 extra={"category": log_helpers.SYS})
             sys.setswitchinterval(0.0005)
-            self.logger.info("Initializing Bridge...", extra={"category": log_helpers.SYS})
+            self.logger.info(f"Initializing ULL-RUDP Bridge v{BRIDGE_VERSION}...", extra={"category": log_helpers.SYS})
             self._open_serial()
             self.parser = self._create_parser()
 
@@ -717,9 +819,11 @@ class BridgeEngine:
             disable_high_resolution_timer()
 
     def _supervise_esp_sessions(self):
-        """Connect to the ESP, monitor it, and reconnect on any failure."""
+        """Establish ULL-RUDP session with the ESP, monitor it, and re-handshake on any drop."""
         while not self.shutdown_event.is_set():
             self._session_down.clear()
+            session_stop = threading.Event()
+            self._session_stop = session_stop
             self._confirmed_settings = None
             try:
                 self._connect_esp()
@@ -727,46 +831,76 @@ class BridgeEngine:
                 self._close_esp()
                 if self.shutdown_event.is_set():
                     break
-                self.logger.error(f"ESP connection failed: {e}. Retrying in {RECONNECT_DELAY:.0f}s",
+                self.logger.error(f"ESP UDP handshake failed: {e}. Retrying in {RECONNECT_DELAY:.1f}s",
                                   extra={"category": log_helpers.ERR})
                 self.shutdown_event.wait(RECONNECT_DELAY)
                 continue
 
-            self.gui_log("Bridge is now ACTIVE.")
+            session_sock = self.sock
+            self.gui_log(f"Bridge is now ACTIVE (ULL-RUDP Port {DATA_PORT} <-> {self.esp_host}).")
             if self._tx_thread_ref is None or not self._tx_thread_ref.is_alive():
                 t_tx = threading.Thread(target=self.tx_thread, args=(self.parser,), name="TxThread", daemon=True)
                 self._tx_thread_ref = t_tx
                 t_tx.start()
 
-            rx = threading.Thread(target=self.rx_thread, name="RxThread", daemon=True)
-            hb = threading.Thread(target=self.heartbeat_thread, name="HeartbeatThread", daemon=True)
+            rx = threading.Thread(
+                target=self.rx_thread,
+                args=(session_sock, session_stop),
+                name="RxThread",
+                daemon=True
+            )
+            hb = threading.Thread(
+                target=self.heartbeat_thread,
+                args=(session_sock, session_stop),
+                name="HeartbeatThread",
+                daemon=True
+            )
             self._rx_thread_ref = rx
             self._hb_thread_ref = hb
             rx.start()
             hb.start()
 
-            while not self.shutdown_event.is_set() and not self._session_down.is_set():
-                self._session_down.wait(0.5)
+            # Fetch detailed diagnostic status once in background without blocking UDP stream
+            if not self._initial_status_fetched:
+                self._initial_status_fetched = True
+                threading.Thread(target=self._fetch_boot_status_async, daemon=True).start()
 
+            while not self.shutdown_event.is_set() and not self._session_down.is_set() and not session_stop.is_set():
+                self._session_down.wait(0.25)
+
+            session_stop.set()
             self._close_esp()
-            rx.join(timeout=1.0)
-            hb.join(timeout=1.0)
+            rx.join(timeout=0.5)
+            hb.join(timeout=0.5)
             if not self.shutdown_event.is_set():
-                self.logger.warning(f"Connection to ESP lost. Reconnecting in {RECONNECT_DELAY:.0f}s",
+                self.logger.warning(f"UDP session to ESP interrupted. Re-synchronizing in {RECONNECT_DELAY:.1f}s",
                                     extra={"category": log_helpers.WARN})
                 self.shutdown_event.wait(RECONNECT_DELAY)
+
+    def _fetch_boot_status_async(self):
+        """Fetch the human-readable +STATUS report over TCP Port 24 once after startup."""
+        try:
+            status = self.get_status()
+            if status and (status.startswith('+STATUS') or status.startswith('+QUERY')):
+                report, cfg = format_esp_status_report(status, app_version=BRIDGE_VERSION, default_ip=self.esp_host)
+                self.logger.info(report, extra={"category": log_helpers.SYS})
+                if self.on_esp_status:
+                    try:
+                        self.on_esp_status(cfg)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
 
     def _open_serial(self):
         """Open the serial port with immediate-return COMMTIMEOUTS and set DTR/RTS."""
         with self._serial_lock:
-            # timeout=0.05 allows pyserial to wait up to 50ms when reading 1 byte on an idle port
-            self.ser = serial.Serial(self.serial_port, timeout=0.05)
+            self.ser = serial.Serial(self.serial_port, timeout=0.25)
             self.ser.dtr = True
             self.ser.rts = True
-            configure_port_timeouts(self.ser._port_handle, 50)
+            configure_port_timeouts(self.ser._port_handle, 250)
 
     def _create_parser(self):
-        """Instantiate the InBandParser with the current engine settings."""
         return InBandParser(
             self,
             self.gui_log,
@@ -798,7 +932,7 @@ class BridgeEngine:
                     ctypes.byref(output_buf), ctypes.sizeof(output_buf),
                     ctypes.byref(ret), ctypes.byref(ov)
                 )
-                if not res and ctypes.GetLastError() == 997:  # ERROR_IO_PENDING
+                if not res and ctypes.GetLastError() == 997:
                     _kernel32.WaitForSingleObject(ov.hEvent, 1000)
                     _kernel32.GetOverlappedResult(handle, ctypes.byref(ov), ctypes.byref(ret), False)
                 return bytes(output_buf)[:ret.value]
@@ -808,19 +942,37 @@ class BridgeEngine:
 
         self.logger.info("Setting up com0com IOCTLs", extra={"category": log_helpers.SYS})
         initial_state = send_ioctl(b'\xffc0c\x00\x02\x07\x00\x03')
-        # Crucial: forward_data=False ensures no IOCTL query response bytes are ever forwarded to ESP
         parser.parse_and_forward(initial_state, suppress_setting_send=True, forward_data=False)
 
     # =========================================================================
-    # ESP connection (control port 24 first, then data port 23)
+    # ULL-RUDP Session Handshake & Packet Framing
     # =========================================================================
 
+    def _reset_ull_state(self):
+        """Reset ULL-RUDP sequence counters, sliding window, and reorder buffers."""
+        with self._udp_lock:
+            self._tx_next_seq = 1
+            self._rx_expected_seq = 1
+            self._tx_window.clear()
+            self._rx_reorder_buf.clear()
+            self._last_sent_data_seq = None
+            self._last_sent_data_payload = b""
+            self._ping_send_times.clear()
+            self._uart_ack_event.set()
+
+    @staticmethod
+    def _pack_uart_cfg(settings: dict) -> bytes:
+        baud = int(settings.get('baudrate', 9600))
+        bits = int(settings.get('bytesize', 8))
+        parity = str(settings.get('parity', 'N')).upper()[0].encode('ascii')[0]
+        stops = int(settings.get('stopbits', 1))
+        return UART_CFG_STRUCT.pack(baud, bits, parity, stops)
+
     def _connect_esp(self):
-        """Full connect sequence: auto-discovery (if enabled) -> control socket -> READY -> SET -> data socket."""
+        """Establish the ULL-RUDP session via PKT_SYN -> PKT_SYN_ACK with initial UART config."""
         if self.auto_discover:
             try:
-                self.logger.debug("Auto-discovering ESP bridge via UDP broadcast...")
-                bridges = discover_esp(timeout=0.6)
+                bridges = discover_esp(timeout=0.45)
                 if bridges:
                     found_ip = bridges[0].get('ip')
                     if found_ip:
@@ -828,155 +980,253 @@ class BridgeEngine:
                             self.logger.info(f"Auto-discovered ESP at {found_ip} (updating from {self.esp_host})",
                                              extra={"category": log_helpers.SYS})
                             self.esp_host = found_ip
-                        else:
-                            self.logger.debug(f"Auto-discovery confirmed ESP at {found_ip}")
                         if self.on_esp_discovered:
                             try:
                                 self.on_esp_discovered(found_ip)
                             except Exception:
                                 pass
-                else:
-                    self.logger.debug(f"Auto-discovery: no response, trying configured host {self.esp_host}")
             except Exception as e:
                 self.logger.debug(f"Auto-discovery probe error: {e}")
 
-        ctrl = socket.create_connection((self.esp_host, CTRL_PORT), timeout=CONNECT_TIMEOUT)
-        ctrl.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        self._ctrl_buf = bytearray()
-        self.ctrl_sock = ctrl
+        self._target_addr = (self.esp_host, DATA_PORT)
+        udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        configure_low_latency_udp_socket(udp_sock)
+        udp_sock.bind(('', 0))
+        self.sock = udp_sock
 
-        banner = self._read_line(READY_TIMEOUT)
-        if not (banner.startswith('+STATUS') or banner.startswith('+READY')):
-            raise RuntimeError(f"Unexpected control banner: {banner!r}")
+        self._reset_ull_state()
+        cfg_payload = self._pack_uart_cfg(self.parser.current_settings)
+        syn_pkt = ULL_HEADER_STRUCT.pack(ULL_MAGIC, PKT_SYN, 0, 0, 0, FLAG_NONE) + cfg_payload
 
-        # Human-readable boot status report
-        if banner.startswith('+STATUS'):
-            report, cfg = format_esp_status_report(banner, app_version=BRIDGE_VERSION, default_ip=self.esp_host)
-            self.logger.info(report, extra={"category": log_helpers.SYS})
-            if self.on_esp_status:
-                try:
-                    self.on_esp_status(cfg)
-                except Exception:
-                    pass
-        else:
-            self.logger.info(f"ESP ready: {banner}", extra={"category": log_helpers.SYS})
+        # Perform fast PKT_SYN -> PKT_SYN_ACK handshake (up to 10 attempts x 150ms)
+        t0 = time.perf_counter()
+        handshake_ok = False
+        for attempt in range(10):
+            if self.shutdown_event.is_set():
+                raise ConnectionError("Shutdown requested during handshake")
+            udp_sock.sendto(syn_pkt, self._target_addr)
+            udp_sock.settimeout(0.15)
+            try:
+                data, addr = udp_sock.recvfrom(1024)
+                if len(data) >= ULL_HEADER_STRUCT.size:
+                    magic, pkt_type, seq, ack, prev_len, flags = ULL_HEADER_STRUCT.unpack_from(data, 0)
+                    if magic == ULL_MAGIC and pkt_type == PKT_SYN_ACK:
+                        handshake_ok = True
+                        break
+            except (socket.timeout, TimeoutError):
+                continue
 
-        # Push the current UART settings before opening the data pipe
-        self._send_set(self.parser.current_settings)
+        if not handshake_ok:
+            raise TimeoutError(f"No ULL-RUDP SYN_ACK from ESP at {self.esp_host}:{DATA_PORT}")
 
-        if not banner.startswith('+STATUS'):
-            status = self.get_status()
-            if status:
-                report, cfg = format_esp_status_report(status, app_version=BRIDGE_VERSION, default_ip=self.esp_host)
-                self.logger.info(report, extra={"category": log_helpers.SYS})
-                if self.on_esp_status:
-                    try:
-                        self.on_esp_status(cfg)
-                    except Exception:
-                        pass
+        handshake_ms = (time.perf_counter() - t0) * 1000.0
+        self._confirmed_settings = dict(self.parser.current_settings)
+        s = self._confirmed_settings
+        self.logger.info(
+            f"ULL-RUDP session established in {handshake_ms:.2f} ms "
+            f"(UART: {s['baudrate']},{s['bytesize']},{s['parity']},{int(s['stopbits'])})",
+            extra={"category": log_helpers.PORT_CFG}
+        )
 
-        data = socket.create_connection((self.esp_host, DATA_PORT), timeout=CONNECT_TIMEOUT)
-        data.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        data.settimeout(1.0)
-        self.sock = data
+        udp_sock.settimeout(0.25)
         now = time.time()
         self._last_alive_time = now
         self._last_traffic_time = now
         self._connected.set()
 
     def is_connected(self):
-        """Return True if connected to the ESP."""
         return self._connected.is_set()
 
-    def _read_line(self, timeout):
-        """Read one CR/LF-terminated line from the control socket. Caller holds _ctrl_lock."""
-        deadline = time.time() + timeout
-        sock = self.ctrl_sock
+    # =========================================================================
+    # ULL-RUDP Packet Transmission & ARQ Helpers
+    # =========================================================================
+
+    def _current_ack_seq(self) -> int:
+        return (self._rx_expected_seq - 1) & 0xFFFF
+
+    def _send_raw_ull_packet(self, pkt_type: int, seq: int = 0, flags: int = FLAG_NONE,
+                             prev_data: bytes = b"", payload: bytes = b""):
+        """Assemble and transmit a single ULL-RUDP datagram."""
+        sock = self.sock
         if sock is None:
-            raise ConnectionError("Control socket closed")
-        while True:
-            idx = self._ctrl_buf.find(b'\n')
-            if idx >= 0:
-                line = bytes(self._ctrl_buf[:idx]).decode('ascii', errors='replace').strip()
-                del self._ctrl_buf[:idx + 1]
-                if line:
-                    return line
-                continue
-            remaining = deadline - time.time()
-            if remaining <= 0:
-                raise socket.timeout("Timed out waiting for control response")
-            sock.settimeout(max(0.01, remaining))
-            chunk = sock.recv(1024)
-            if not chunk:
-                raise ConnectionError("Control socket closed by ESP")
-            self._ctrl_buf.extend(chunk)
+            return False
+        ack = self._current_ack_seq()
+        prev_len = len(prev_data)
+        hdr = ULL_HEADER_STRUCT.pack(ULL_MAGIC, pkt_type, seq & 0xFFFF, ack, prev_len, flags)
+        pkt = hdr + prev_data + payload if (prev_data or payload) else hdr
+        sock.sendto(pkt, self._target_addr)
+        self.tx_packets_total += 1
+        return True
 
-    @staticmethod
-    def _normalize_prefixes(expect_prefix):
-        if not expect_prefix:
-            return None
-        if isinstance(expect_prefix, (tuple, list)):
-            return tuple(str(p).upper() for p in expect_prefix)
-        return str(expect_prefix).upper()
+    def _queue_and_send_sequenced(self, pkt_type: int, payload: bytes):
+        """Assign the next 16-bit sequence number, attach N-1 redundancy if eligible,
+        record in the Fast-ARQ sliding window, and transmit immediately.
+        """
+        with self._udp_lock:
+            seq = self._tx_next_seq
+            self._tx_next_seq = (seq + 1) & 0xFFFF
 
-    def _control_request(self, command, expect_prefix, timeout=CMD_TIMEOUT):
-        """Send one command on the control channel and return the matching reply line."""
-        prefixes = self._normalize_prefixes(expect_prefix)
-        with self._ctrl_lock:
-            sock = self.ctrl_sock
-            if sock is None:
-                raise ConnectionError("Control socket not connected")
-            sock.settimeout(timeout)
-            sock.sendall(command.encode('ascii') + b'\r\n')
-            deadline = time.time() + timeout
-            while True:
-                remaining = deadline - time.time()
-                if remaining <= 0:
-                    raise socket.timeout(f"Timed out waiting for '{expect_prefix}' response")
-                line = self._read_line(remaining)
-                now = time.time()
-                self._last_alive_time = now
-                self._last_traffic_time = now
-                upper = line.upper()
-                if prefixes is None or upper.startswith(prefixes) or upper.startswith('ERR'):
-                    return line
+            # Attach N-1 redundancy if this is PKT_DATA and packet (seq - 1) was PKT_DATA <= 128B
+            prev_seq = (seq - 1) & 0xFFFF
+            prev_data = b""
+            if (pkt_type == PKT_DATA
+                    and self._last_sent_data_seq == prev_seq
+                    and prev_seq in self._tx_window
+                    and 0 < len(self._last_sent_data_payload) <= MAX_REDUNDANT_LEN):
+                prev_data = self._last_sent_data_payload
 
-    def _send_set(self, settings):
-        """Validate and send `SET baud,bits,parity,stops`. Raises on failure."""
-        baud = int(settings['baudrate'])
-        bits = int(settings['bytesize'])
-        parity = str(settings['parity']).upper()
-        stops = settings['stopbits']
-        if not (ESP_BAUD_MIN <= baud <= ESP_BAUD_MAX and bits in ESP_BYTESIZES
-                and parity in ESP_PARITIES and stops in ESP_STOPBITS):
-            raise ValueError(f"Unsupported UART config {baud},{bits},{parity},{stops}")
-        cmd = f"SET {baud},{bits},{parity},{int(stops)}"
-        reply = self._control_request(cmd, 'OK SET')
-        if not reply.upper().startswith('OK SET'):
-            raise RuntimeError(f"ESP rejected '{cmd}': {reply}")
-        self._confirmed_settings = dict(settings)
-        self.logger.info(f"UART config confirmed by ESP: {baud},{bits},{parity},{int(stops)}",
-                         extra={"category": log_helpers.PORT_CFG})
+            now_perf = time.perf_counter()
+            now_wall = time.time()
+
+            # Evict oldest entry if window exceeds safety cap
+            if len(self._tx_window) >= TX_WINDOW_MAX:
+                oldest_k = next(iter(self._tx_window))
+                del self._tx_window[oldest_k]
+
+            self._tx_window[seq] = {
+                'pkt_type': pkt_type,
+                'seq': seq,
+                'payload': payload,
+                'prev_data': prev_data,
+                'sent_time': now_perf,
+                'first_sent_perf': now_perf,
+                'first_sent': now_wall,
+                'retries': 0,
+            }
+
+            if pkt_type == PKT_DATA and len(payload) <= MAX_REDUNDANT_LEN:
+                self._last_sent_data_seq = seq
+                self._last_sent_data_payload = payload
+            else:
+                self._last_sent_data_seq = None
+                self._last_sent_data_payload = b""
+
+            self._last_traffic_time = now_wall
+            self._send_raw_ull_packet(pkt_type, seq=seq, flags=FLAG_NONE,
+                                      prev_data=prev_data, payload=payload)
+            t_after_send = time.perf_counter()
+            ser_to_udp_ms = (
+                (t_after_send - self._last_ser_rx_perf) * 1000.0
+                if self._last_ser_rx_perf > 0.0 else 0.0
+            )
+            self._record_timeline(
+                'UDP_TX',
+                t_perf=t_after_send,
+                pkt_type=pkt_type,
+                seq=seq,
+                nbytes=len(payload),
+                prev_len=len(prev_data),
+                ser_to_udp_ms=ser_to_udp_ms,
+            )
+
+    def _update_rtt_sample(self, rtt_ms: float):
+        """Update moving average and max RTT metrics from an ACK or PONG measurement."""
+        if rtt_ms <= 0.0 or rtt_ms > 2000.0:
+            return
+        self.last_rtt_ms = rtt_ms
+        if self.avg_rtt_ms == 0.0:
+            self.avg_rtt_ms = rtt_ms
+        else:
+            self.avg_rtt_ms = (0.85 * self.avg_rtt_ms) + (0.15 * rtt_ms)
+        if rtt_ms > self.max_rtt_ms:
+            self.max_rtt_ms = rtt_ms
+        if self.on_telemetry:
+            try:
+                self.on_telemetry(self.get_telemetry())
+            except Exception:
+                pass
+
+    def _process_incoming_ack(self, peer_ack: int, flags: int):
+        """Remove acknowledged packets from the TX sliding window and handle FLAG_NACK."""
+        now_perf = time.perf_counter()
+        rtt_sample = None
+
+        with self._udp_lock:
+            if self._tx_window:
+                acked_keys = [
+                    k for k in self._tx_window
+                    if seq_diff(k, peer_ack) <= 0
+                ]
+                for k in acked_keys:
+                    entry = self._tx_window.pop(k)
+                    total_ack_ms = (now_perf - entry.get('first_sent_perf', entry['sent_time'])) * 1000.0
+                    last_try_ms = (now_perf - entry['sent_time']) * 1000.0
+                    self._record_timeline(
+                        'UDP_ACKED',
+                        t_perf=now_perf,
+                        seq=k,
+                        total_ack_ms=total_ack_ms,
+                        last_try_ms=last_try_ms,
+                        pc_retries=entry['retries'],
+                        dup_ack=bool(flags & FLAG_DUP_ACK),
+                        nack=bool(flags & FLAG_NACK),
+                    )
+                    # Measure RTT only on packets that were not retransmitted (Karn's algorithm)
+                    if entry['retries'] == 0 and k == peer_ack:
+                        rtt_sample = last_try_ms
+
+            # Tier-2 NACK Fast Retransmit: immediately resend (peer_ack + 1)
+            if flags & FLAG_NACK:
+                missing_seq = (peer_ack + 1) & 0xFFFF
+                entry = self._tx_window.get(missing_seq)
+                if entry and (now_perf - entry['sent_time']) >= NACK_MIN_INTERVAL_S:
+                    entry['retries'] += 1
+                    entry['sent_time'] = now_perf
+                    self.arq_retries += 1
+                    retry_flags = (entry['retries'] & 0x07) << 4
+                    self._send_raw_ull_packet(
+                        entry['pkt_type'],
+                        seq=entry['seq'],
+                        flags=retry_flags,
+                        prev_data=entry['prev_data'],
+                        payload=entry['payload'],
+                    )
+                    age_ms = (now_perf - entry.get('first_sent_perf', now_perf)) * 1000.0
+                    self._record_timeline(
+                        'UDP_RETRY',
+                        t_perf=now_perf,
+                        seq=entry['seq'],
+                        retry=entry['retries'],
+                        reason='NACK',
+                        age_ms=age_ms,
+                    )
+
+        if rtt_sample is not None:
+            self._update_rtt_sample(rtt_sample)
+
+    # =========================================================================
+    # UART Configuration Synchronization (In-Sequence UDP)
+    # =========================================================================
 
     def apply_uart_config(self, settings, changed_fields=None):
-        """Push current settings to the ESP if connected, skipping redundant updates."""
+        """Queue an atomic in-sequence PKT_UART_SET packet over UDP Port 23."""
         if not self._connected.is_set():
             return
 
-        # Skip redundant SET commands if already confirmed by ESP
+        baud = int(settings['baudrate'])
+        bits = int(settings['bytesize'])
+        parity = str(settings['parity']).upper()
+        stops = int(settings['stopbits'])
+
+        if not (ESP_BAUD_MIN <= baud <= ESP_BAUD_MAX and bits in ESP_BYTESIZES
+                and parity in ESP_PARITIES and stops in ESP_STOPBITS):
+            self.logger.warning(f"Unsupported UART config {baud},{bits},{parity},{stops}",
+                                extra={"category": log_helpers.WARN})
+            return
+
         if self._confirmed_settings is not None:
-            if (self._confirmed_settings.get('baudrate') == settings.get('baudrate') and
-                self._confirmed_settings.get('bytesize') == settings.get('bytesize') and
-                self._confirmed_settings.get('parity') == settings.get('parity') and
-                self._confirmed_settings.get('stopbits') == settings.get('stopbits')):
+            if (self._confirmed_settings.get('baudrate') == baud and
+                self._confirmed_settings.get('bytesize') == bits and
+                self._confirmed_settings.get('parity') == parity and
+                self._confirmed_settings.get('stopbits') == stops):
                 return
 
         try:
-            fields_text = ', '.join(sorted(changed_fields)) if changed_fields else 'all'
-            self.logger.debug(f"Syncing changed settings to ESP: {fields_text}", extra={"category": log_helpers.PORT_CFG})
-            self._send_set(settings)
-        except ValueError as e:
-            self.logger.warning(str(e), extra={"category": log_helpers.WARN})
+            cfg_payload = self._pack_uart_cfg(settings)
+            self._queue_and_send_sequenced(PKT_UART_SET, cfg_payload)
+            self._confirmed_settings = dict(settings)
+            self.logger.info(f"UART config synced via ULL-RUDP: {baud},{bits},{parity},{stops}",
+                             extra={"category": log_helpers.PORT_CFG})
         except Exception as e:
             self.logger.error(f"UART config sync error: {e}", extra={"category": log_helpers.ERR})
             self._session_down.set()
@@ -1014,134 +1264,59 @@ class BridgeEngine:
                                  extra={"category": log_helpers.PORT_CFG})
                 self.apply_uart_config(self.parser.current_settings, changed)
 
-    # ---- Optional control helpers ----
+    # =========================================================================
+    # Out-of-Band Admin & Wi-Fi Helpers (TCP Port 24)
+    # =========================================================================
 
     def get_status(self):
-        """Return the raw +STATUS or +QUERY line from the ESP (or None on failure)."""
+        """Query the raw +STATUS line from ESP TCP Port 24."""
         try:
-            return self._control_request('QUERY', ('+STATUS', '+QUERY'))
+            reply = self.send_control_command('QUERY', expect_prefix=('+STATUS', '+QUERY'), timeout=2.5)
+            return reply
         except Exception:
             return None
 
     def send_control_command(self, command, expect_prefix=None, timeout=2.5):
-        """Send one arbitrary ASCII command on the existing control channel and return the reply."""
-        prefixes = self._normalize_prefixes(expect_prefix)
-        is_ping = command.strip().upper() in ('PING', 'ACK')
+        """Execute an out-of-band ASCII control command over TCP Port 24."""
         with self._ctrl_lock:
-            sock = self.ctrl_sock
-            if sock is None:
-                raise ConnectionError("Control socket not connected")
-            # Clear in-memory control buffer before sending to avoid consuming stale responses
-            del self._ctrl_buf[:]
-            sock.sendall(command.encode('ascii') + b'\r\n')
             now = time.time()
             self._last_alive_time = now
-            self._last_traffic_time = now
-            deadline = now + timeout
-            while True:
-                remaining = deadline - time.time()
-                if remaining <= 0:
-                    raise socket.timeout(f"Timed out waiting for response to '{command}'")
-                line = self._read_line(remaining)
-                now = time.time()
-                self._last_alive_time = now
-                self._last_traffic_time = now
-                upper = line.upper()
-                # Ignore late in-flight PONG replies when waiting for non-PING commands
-                if not is_ping and upper == 'PONG':
-                    continue
-                if prefixes is not None:
-                    if upper.startswith(prefixes) or upper.startswith('ERR'):
-                        return line
-                else:
-                    return line
+            reply = send_esp_control_command(self.esp_host, command, timeout=timeout)
+            now = time.time()
+            self._last_alive_time = now
+            if expect_prefix:
+                prefixes = (
+                    tuple(str(p).upper() for p in expect_prefix)
+                    if isinstance(expect_prefix, (tuple, list))
+                    else (str(expect_prefix).upper(),)
+                )
+                if not reply.upper().startswith(prefixes) and not reply.upper().startswith('ERR'):
+                    raise RuntimeError(f"Unexpected response to '{command}': {reply}")
+            return reply
 
     def scan_networks(self, timeout=8.0):
-        """Scan 2.4GHz Wi-Fi networks using the existing active control socket without dropping connection."""
+        """Scan 2.4GHz Wi-Fi networks via TCP Port 24 while pausing dead-link timer."""
         with self._ctrl_lock:
-            sock = self.ctrl_sock
-            if sock is None:
-                raise ConnectionError("Control socket not connected")
-
-            del self._ctrl_buf[:]
-            sock.sendall(b"SCAN_WIFI\r\n")
-            now = time.time()
-            self._last_alive_time = now
-            self._last_traffic_time = now
-
-            networks = []
-            deadline = now + timeout
-            while time.time() < deadline:
-                remaining = max(0.1, deadline - time.time())
-                try:
-                    line = self._read_line(remaining)
-                except (socket.timeout, TimeoutError):
-                    break
-
-                now = time.time()
-                self._last_alive_time = now
-                self._last_traffic_time = now
-
-                if line.startswith('+NET:'):
-                    body = line[len('+NET:'):]
-                    parts = body.split(',', 3)
-                    net = {'rssi': -100, 'auth': 'UNKNOWN', 'ch': 1, 'ssid': ''}
-                    for p in parts:
-                        if '=' in p:
-                            k, v = p.split('=', 1)
-                            k = k.strip().lower()
-                            if k == 'rssi':
-                                try:
-                                    net['rssi'] = int(v)
-                                except ValueError:
-                                    pass
-                            elif k == 'auth':
-                                net['auth'] = v.strip()
-                            elif k == 'ch':
-                                try:
-                                    net['ch'] = int(v)
-                                except ValueError:
-                                    pass
-                            elif k == 'ssid':
-                                net['ssid'] = v.strip()
-                    if net['ssid']:
-                        networks.append(net)
-                elif line.startswith('OK SCAN') or line.startswith('ERR'):
-                    break
-
-            # Refresh alive times so keepalive doesn't falsely detect a dead link
-            now = time.time()
-            self._last_alive_time = now
-            self._last_traffic_time = now
-
-            # Sort networks by signal strength descending (highest RSSI first)
-            networks.sort(key=lambda x: x['rssi'], reverse=True)
-
-            # Deduplicate by SSID, preserving the strongest AP entry
-            seen_ssids = set()
-            deduped = []
-            for net in networks:
-                if net['ssid'] not in seen_ssids:
-                    seen_ssids.add(net['ssid'])
-                    deduped.append(net)
-            return deduped
+            self._last_alive_time = time.time()
+            nets = scan_esp_networks(self.esp_host, timeout=timeout)
+            self._last_alive_time = time.time()
+            return nets
 
     def restart_esp(self):
-        """Ask the ESP to reboot; the supervisor will reconnect automatically."""
+        """Ask the ESP to reboot; the supervisor will re-establish UDP automatically."""
         try:
-            return self._control_request('RESTART', 'OK RESTARTING')
+            return self.send_control_command('RESTART', expect_prefix='OK RESTARTING', timeout=2.5)
         except Exception as e:
             self.logger.error(f"Restart request failed: {e}", extra={"category": log_helpers.ERR})
             return None
 
     # =========================================================================
-    # Data path
+    # Real-Time Data Path (COM <-> ULL-RUDP Port 23)
     # =========================================================================
 
-    def send_data(self, payload):
-        """Send raw bytes to the ESP data port. Returns True on success; drops data while disconnected."""
-        sock = self.sock
-        if sock is None or not self._connected.is_set():
+    def send_data(self, payload: bytes):
+        """Send raw serial bytes to the ESP via ULL-RUDP. Returns True on success."""
+        if self.sock is None or not self._connected.is_set():
             now = time.time()
             if now - self._last_drop_log > 5.0:
                 self._last_drop_log = now
@@ -1149,9 +1324,12 @@ class BridgeEngine:
                                     extra={"category": log_helpers.WARN})
             return False
         try:
-            self._last_traffic_time = time.time()
-            with self._send_lock:
-                sock.sendall(payload)
+            # Segment into <= MAX_UDP_PAYLOAD (256B) chunks for optimal 802.11 airtime & reorder caching
+            n = len(payload)
+            for offset in range(0, n, MAX_UDP_PAYLOAD):
+                chunk = payload[offset:offset + MAX_UDP_PAYLOAD]
+                self._queue_and_send_sequenced(PKT_DATA, chunk)
+
             if self.logger.isEnabledFor(logging.DEBUG):
                 preview = format_hex_snippet(payload)
                 self.logger.debug(f"{len(payload)} B: {preview}",
@@ -1159,24 +1337,17 @@ class BridgeEngine:
             return True
         except Exception as e:
             if not self.shutdown_event.is_set():
-                self.logger.error(f"Socket Send Error: {e}", extra={"category": log_helpers.ERR})
+                self.logger.error(f"UDP Send Error: {e}", extra={"category": log_helpers.ERR})
             self._session_down.set()
             return False
 
     # =========================================================================
-    # Threads
+    # Worker Threads (TX, RX, Fast-ARQ + Heartbeat)
     # =========================================================================
 
     @staticmethod
     def _safe_serial_read(ser, size):
-        """Read from serial port, cleanly absorbing benign Windows/com0com zero-error timeouts.
-
-        On Windows with com0com, when a ReadFile timeout expires with 0 bytes transferred,
-        pySerial's win32 layer can misinterpret the 0-byte completion and raise:
-            SerialException("ReadFile failed (OSError(22, 'The operation completed successfully.', None, 0))")
-        This is not a real failure; it simply means no data was received during the interval.
-        We absorb this and return b'' with zero sleep and zero latency penalty.
-        """
+        """Read from serial port, cleanly absorbing benign Windows/com0com zero-error timeouts."""
         try:
             return ser.read(size)
         except serial.SerialException as e:
@@ -1188,40 +1359,32 @@ class BridgeEngine:
             raise
 
     def _safe_serial_write(self, ser, data):
-        """Write bytes to the serial port safely with timeout and error recovery.
-
-        If the virtual COM port write times out or stalls (e.g. tuning software slow to read or
-        com0com buffer filled prior to connection), cleanly purges the stuck kernel TX buffer,
-        clears driver error state, and logs a warning WITHOUT crashing rx_thread or killing
-        the active ESP network session.
-        """
+        """Write bytes to the serial port safely with fast timeout and non-blocking buffer recovery."""
         if not ser or not ser.is_open or not data:
             return False
+
         try:
             ser.write(data)
             return True
         except (serial.SerialTimeoutException, serial.SerialException) as e:
-            self.logger.warning(f"Serial write stalled ({e}); recovering COM port buffers",
-                                extra={"category": log_helpers.WARN})
-            try:
-                handle = getattr(ser, '_port_handle', None)
-                if handle:
-                    # PURGE_TXABORT (0x0001) | PURGE_TXCLEAR (0x0004)
-                    _kernel32.PurgeComm(handle, 0x0001 | 0x0004)
-                    errors = wintypes.DWORD()
-                    comstat = (ctypes.c_byte * 12)()
-                    _kernel32.ClearCommError(handle, ctypes.byref(errors), ctypes.byref(comstat))
-            except Exception:
-                pass
+            now = time.time()
+            if not self._ser_tx_stalled or (now - self._last_ser_stall_log) >= 5.0:
+                self._last_ser_stall_log = now
+                self.logger.warning(f"Serial write stalled ({e}); application may not be reading COM port",
+                                    extra={"category": log_helpers.WARN})
+            self._ser_tx_stalled = True
             return False
         except Exception as e:
             self.logger.warning(f"Unexpected serial write error: {e}",
                                 extra={"category": log_helpers.WARN})
             return False
+        finally:
+            # Never allow time spent inside local serial I/O to count as a dead UDP link
+            self._last_alive_time = time.time()
 
     def tx_thread(self, parser):
-        """Read from serial port, parse in-band events, forward clean bytes to ESP."""
-        self.logger.info("TX thread started", extra={"category": log_helpers.SYS})
+        """Read from serial port, parse in-band events, forward clean bytes to ESP via ULL-RUDP."""
+        self.logger.info("TX thread started (Priority: HIGHEST)", extra={"category": log_helpers.SYS})
         set_thread_high_priority()
 
         while not self.shutdown_event.is_set():
@@ -1230,18 +1393,16 @@ class BridgeEngine:
                 if not ser or not ser.is_open:
                     break
 
-                # CRITICAL LATENCY OPTIMIZATION:
-                # Never call ser.read(4096) directly when self.ser.timeout > 0!
-                # pySerial's Serial.read(size) loops `while len(read) < size:` until `size` bytes
-                # are collected or the 50ms timeout expires, adding a 50ms delay to every short ECU packet!
-                # Reading `ser.in_waiting or 1` wakes on the very first byte in <0.05ms and exits pySerial's
-                # loop immediately, then drains all trailing burst bytes in a second zero-wait read.
                 waiting = ser.in_waiting
                 data = self._safe_serial_read(ser, waiting if waiting > 0 else 1)
                 if not data:
                     continue
 
-                # Refresh traffic timestamp immediately so keepalive PINGs will not collide with parameter changes
+                if self._ser_tx_stalled:
+                    self._clear_serial_tx_stall()
+
+                t_ser_rx = time.perf_counter()
+                self._last_ser_rx_perf = t_ser_rx
                 self._last_traffic_time = time.time()
 
                 # Drain any immediate trailing bytes from kernel buffer without waiting
@@ -1252,6 +1413,8 @@ class BridgeEngine:
                 except Exception:
                     pass
 
+                self._record_timeline('SER_RX', t_perf=t_ser_rx, nbytes=len(data))
+
                 if self.use_com0com and parser:
                     parser.parse_and_forward(data)
                 else:
@@ -1260,7 +1423,6 @@ class BridgeEngine:
                 if self.shutdown_event.is_set():
                     break
                 err_str = str(e)
-                # Catch transient Windows overlapped I/O cancellations during shutdown/purge
                 if "ERROR_OPERATION_ABORTED" in err_str or "995" in err_str:
                     if self.shutdown_event.is_set():
                         break
@@ -1278,139 +1440,254 @@ class BridgeEngine:
 
         self.logger.info("TX thread exited", extra={"category": log_helpers.SYS})
 
-    def rx_thread(self):
-        """Read raw bytes from the ESP data port and write them to the serial port."""
-        self.logger.info("RX thread started", extra={"category": log_helpers.SYS})
-        set_thread_high_priority()
-        sock = self.sock
+    def _deliver_rx_bytes(self, chunk: bytes):
+        """Deliver ordered UART bytes from ESP to the local COM port immediately and log traffic."""
+        if not chunk:
+            return
+        if self.logger.isEnabledFor(logging.DEBUG):
+            preview = format_hex_snippet(chunk)
+            self.logger.debug(f"{len(chunk)} B: {preview}",
+                              extra={"category": log_helpers.ESP2COM, "raw_bytes": chunk})
+        ser = self.ser
+        if ser and ser.is_open:
+            t_w0 = time.perf_counter()
+            self._safe_serial_write(ser, chunk)
+            t_w1 = time.perf_counter()
+            self._record_timeline('SER_TX', t_perf=t_w1, nbytes=len(chunk), write_ms=(t_w1 - t_w0) * 1000.0)
 
-        while not self.shutdown_event.is_set() and not self._session_down.is_set():
+    def _drain_rx_reorder_buf(self, out_buf: bytearray):
+        """Drain any contiguous out-of-order packets from _rx_reorder_buf into out_buf."""
+        while self._rx_expected_seq in self._rx_reorder_buf:
+            payload = self._rx_reorder_buf.pop(self._rx_expected_seq)
+            out_buf.extend(payload)
+            self._rx_expected_seq = (self._rx_expected_seq + 1) & 0xFFFF
+
+    def rx_thread(self, session_sock=None, session_stop=None):
+        """Receive ULL-RUDP datagrams from ESP Port 23, process ACKs/PONGs, and deliver ordered UART bytes."""
+        self.logger.info("RX thread started (Priority: HIGHEST)", extra={"category": log_helpers.SYS})
+        set_thread_high_priority()
+        sock = session_sock or self.sock
+        stop_ev = session_stop or self._session_stop
+        hdr_size = ULL_HEADER_STRUCT.size
+
+        while (not self.shutdown_event.is_set()
+               and not self._session_down.is_set()
+               and not stop_ev.is_set()
+               and self.sock is sock
+               and sock is not None):
             try:
-                chunk = sock.recv(4096)
-                if not chunk:
-                    self.logger.warning("ESP closed the data connection", extra={"category": log_helpers.WARN})
-                    break
+                datagram, addr = sock.recvfrom(2048)
+                if len(datagram) < hdr_size:
+                    continue
+
+                magic, pkt_type, seq, ack, prev_len, flags = ULL_HEADER_STRUCT.unpack_from(datagram, 0)
+                if magic != ULL_MAGIC:
+                    continue
+
                 now = time.time()
-                self._last_traffic_time = now
                 self._last_alive_time = now
-                if self.logger.isEnabledFor(logging.DEBUG):
-                    preview = format_hex_snippet(chunk)
-                    self.logger.debug(f"{len(chunk)} B: {preview}",
-                                      extra={"category": log_helpers.ESP2COM, "raw_bytes": chunk})
-                ser = self.ser
-                if ser and ser.is_open:
-                    self._safe_serial_write(ser, chunk)
-            except socket.timeout:
+                self._last_traffic_time = now
+                self.rx_packets_total += 1
+
+                # 1. Process cumulative ACK & NACK flags on all incoming packets
+                self._process_incoming_ack(ack, flags)
+
+                body_len = len(datagram) - hdr_size
+                if prev_len > body_len:
+                    continue
+
+                # 2. Handle PKT_ACK / PKT_UART_ACK
+                if pkt_type in (PKT_ACK, PKT_UART_ACK, PKT_SYN_ACK):
+                    if pkt_type == PKT_UART_ACK:
+                        self._uart_ack_event.set()
+                    self._record_timeline(
+                        'UDP_RX_ACK',
+                        pkt_type=pkt_type,
+                        ack=ack,
+                        dup_ack=bool(flags & FLAG_DUP_ACK),
+                        nack=bool(flags & FLAG_NACK),
+                    )
+                    continue
+
+                # 3. Handle PKT_PONG (Keep-alive RTT measurement)
+                if pkt_type == PKT_PONG:
+                    if body_len >= PING_PAYLOAD_STRUCT.size:
+                        (token,) = PING_PAYLOAD_STRUCT.unpack_from(datagram, hdr_size + prev_len)
+                        t0 = self._ping_send_times.pop(token, None)
+                        if t0 is not None:
+                            rtt_ms = (time.perf_counter() - t0) * 1000.0
+                            self._record_timeline('UDP_RX_PONG', token=token, rtt_ms=rtt_ms, ack=ack)
+                            self._update_rtt_sample(rtt_ms)
+                            if rtt_ms >= RTT_SPIKE_LOG_MS:
+                                self.logger.warning(f"Wi-Fi latency spike: UDP keep-alive RTT {rtt_ms:.1f} ms",
+                                                    extra={"category": log_helpers.WARN})
+                    continue
+
+                # 4. Handle PKT_DATA (Sequenced UART bytes from ESP)
+                if pkt_type == PKT_DATA:
+                    cur_offset = hdr_size + prev_len
+                    cur_data = datagram[cur_offset:]
+                    diff = seq_diff(seq, self._rx_expected_seq)
+                    esp_retries = (flags >> 4) & 0x07
+                    esp_fast_uart = bool(flags & FLAG_FAST_UART)
+                    self._record_timeline(
+                        'UDP_RX_DATA',
+                        seq=seq,
+                        ack=ack,
+                        nbytes=len(cur_data),
+                        prev_len=prev_len,
+                        esp_retries=esp_retries,
+                        esp_fast_uart=esp_fast_uart,
+                        diff=diff,
+                    )
+
+                    if diff < 0:
+                        # Duplicate packet already delivered -> send immediate ACK with FLAG_DUP_ACK
+                        with self._udp_lock:
+                            self._send_raw_ull_packet(PKT_ACK, flags=FLAG_DUP_ACK)
+                    elif diff == 0:
+                        # Exact expected sequence number!
+                        to_deliver = bytearray(cur_data)
+                        self._rx_expected_seq = (self._rx_expected_seq + 1) & 0xFFFF
+                        self._drain_rx_reorder_buf(to_deliver)
+                        with self._udp_lock:
+                            self._send_raw_ull_packet(PKT_ACK, flags=FLAG_NONE)
+                        self._deliver_rx_bytes(bytes(to_deliver))
+                    elif diff == 1 and prev_len > 0:
+                        # Tier-1 N-1 Redundancy Hit: (rx_expected_seq) was lost, recover in 0ms!
+                        prev_data = datagram[hdr_size:cur_offset]
+                        self.fec_recoveries += 1
+                        to_deliver = bytearray(prev_data)
+                        to_deliver.extend(cur_data)
+                        self._rx_expected_seq = (self._rx_expected_seq + 2) & 0xFFFF
+                        self._drain_rx_reorder_buf(to_deliver)
+                        with self._udp_lock:
+                            self._send_raw_ull_packet(PKT_ACK, flags=FLAG_NONE)
+                        self._deliver_rx_bytes(bytes(to_deliver))
+                    else:
+                        # Tier-2 Out-of-order gap: cache packet & request immediate FLAG_NACK resend
+                        if 1 <= diff <= 16:
+                            self._rx_reorder_buf[seq] = cur_data
+                        with self._udp_lock:
+                            self._send_raw_ull_packet(PKT_ACK, flags=FLAG_NACK)
+
+            except (socket.timeout, TimeoutError):
+                continue
+            except ConnectionResetError:
+                # Benign ICMP unreachable on Windows UDP socket
                 continue
             except Exception as e:
-                if self.shutdown_event.is_set() or self._session_down.is_set():
+                if (self.shutdown_event.is_set()
+                        or self._session_down.is_set()
+                        or stop_ev.is_set()
+                        or self.sock is not sock):
                     break
-                self.logger.error(f"RX error: {e}", extra={"category": log_helpers.ERR})
+                self.logger.error(f"UDP RX error: {e}", extra={"category": log_helpers.ERR})
                 break
 
-        self._session_down.set()
+        stop_ev.set()
+        if self.sock is sock:
+            self._session_down.set()
         self.logger.info("RX thread exited", extra={"category": log_helpers.SYS})
 
-    def heartbeat_thread(self):
-        """Idle keep-alive: PING/PONG whenever the line has been silent for KEEPALIVE_IDLE_S.
-
-        - Keeps both Wi-Fi radios awake so the first ECU handshake byte is never delayed
-          by 802.11 power-save wake-up.
-        - Liveness is time-based (LINK_DEAD_TIMEOUT), so a short Wi-Fi stall (e.g. a
-          Windows background scan) does not tear down the session by itself.
-        - Pauses dead-link timeout while _ctrl_lock is held by a long command (e.g., SCAN_WIFI).
-        """
+    def heartbeat_thread(self, session_sock=None, session_stop=None):
+        """High-resolution 7ms Fast-ARQ retransmission loop + 100ms UDP keep-alive + 1.0s dead-link monitor."""
+        enable_high_resolution_timer()
+        set_thread_high_priority()
+        sock = session_sock or self.sock
+        stop_ev = session_stop or self._session_stop
         self._last_alive_time = time.time()
-        consecutive_misses = 0
-        rtt_max_ms = 0.0
-        rtt_window_start = time.time()
+        last_ping_sent = time.time()
+        ping_seq_counter = 1
 
-        while not self.shutdown_event.wait(0.005):
-            if self._session_down.is_set() or self.shutdown_event.is_set():
+        while not self.shutdown_event.wait(0.002):
+            if (self._session_down.is_set()
+                    or self.shutdown_event.is_set()
+                    or stop_ev.is_set()
+                    or self.sock is not sock):
                 break
 
-            now = time.time()
+            now_wall = time.time()
+            now_perf = time.perf_counter()
 
-            # Do not declare link dead or queue PING while another thread holds _ctrl_lock
-            # (e.g., during an 8-second SCAN_WIFI or synchronous control query).
+            # Pause dead-link timeout while an out-of-band TCP command (e.g. 8s SCAN_WIFI) holds _ctrl_lock
             if self._ctrl_lock.locked():
-                self._last_alive_time = now
+                self._last_alive_time = now_wall
                 continue
 
-            # Dead-link detection: no PONG and no ESP data for LINK_DEAD_TIMEOUT
-            if (now - self._last_alive_time) >= LINK_DEAD_TIMEOUT:
-                if not self.shutdown_event.is_set():
-                    self.logger.error(f"No response from ESP for {LINK_DEAD_TIMEOUT:.1f}s; ESP unreachable or reset",
-                                      extra={"category": log_helpers.ERR})
-                self._session_down.set()
+            # 1. Dead-link detection (1.0s with no UDP response from ESP)
+            if (now_wall - self._last_alive_time) >= LINK_DEAD_TIMEOUT:
+                if not self.shutdown_event.is_set() and not stop_ev.is_set() and self.sock is sock:
+                    self.logger.error(
+                        f"No UDP response from ESP for {LINK_DEAD_TIMEOUT:.1f}s; triggering fast re-sync",
+                        extra={"category": log_helpers.ERR}
+                    )
+                    self._session_down.set()
+                stop_ev.set()
                 break
 
-            # If line carried traffic recently AND we have had proof of life within 500ms, radios are awake.
-            # If no proof of life for >0.5s, send PING anyway to ensure active outbound TX doesn't starve keepalive.
-            if (now - self._last_traffic_time) < KEEPALIVE_IDLE_S and (now - self._last_alive_time) < 0.5:
-                continue
+            # 2. Tier-3 Fast-ARQ Retransmissions (7.0 ms RTO)
+            with self._udp_lock:
+                if self._tx_window:
+                    for seq, entry in list(self._tx_window.items()):
+                        if (now_perf - entry['sent_time']) >= FAST_ARQ_RTO_S:
+                            entry['retries'] += 1
+                            entry['sent_time'] = now_perf
+                            self.arq_retries += 1
+                            retry_flags = (entry['retries'] & 0x07) << 4
+                            try:
+                                self._send_raw_ull_packet(
+                                    entry['pkt_type'],
+                                    seq=entry['seq'],
+                                    flags=retry_flags,
+                                    prev_data=entry['prev_data'],
+                                    payload=entry['payload'],
+                                )
+                                age_ms = (now_perf - entry.get('first_sent_perf', now_perf)) * 1000.0
+                                self._record_timeline(
+                                    'UDP_RETRY',
+                                    t_perf=now_perf,
+                                    seq=entry['seq'],
+                                    retry=entry['retries'],
+                                    reason='RTO_7MS',
+                                    age_ms=age_ms,
+                                )
+                            except Exception:
+                                pass
 
-            t0 = time.perf_counter()
-            try:
-                self._control_request('PING', 'PONG', timeout=KEEPALIVE_PONG_TIMEOUT)
-            except (socket.timeout, TimeoutError) as e:
-                consecutive_misses += 1
-                self._last_traffic_time = time.time()  # pace retries at the idle interval
-                if not self.shutdown_event.is_set() and not self._session_down.is_set():
-                    self.logger.warning(f"Keep-alive PONG late (miss #{consecutive_misses}, {e})",
-                                        extra={"category": log_helpers.WARN})
-                continue
-            except Exception as e:
-                # Socket closed / reset: session is gone
-                if not self.shutdown_event.is_set() and not self._session_down.is_set():
-                    self.logger.error(f"Control channel error during keep-alive: {e}",
-                                      extra={"category": log_helpers.ERR})
-                self._session_down.set()
-                break
-
-            rtt_ms = (time.perf_counter() - t0) * 1000.0
-            done = time.time()
-            self._last_alive_time = done
-            self._last_traffic_time = done
-            if consecutive_misses:
-                self.logger.info(f"Keep-alive recovered after {consecutive_misses} late PONG(s)",
-                                 extra={"category": log_helpers.SYS})
-                consecutive_misses = 0
-
-            if rtt_ms >= RTT_SPIKE_LOG_MS:
-                self.logger.warning(f"Wi-Fi latency spike: keep-alive RTT {rtt_ms:.1f} ms",
-                                    extra={"category": log_helpers.WARN})
-            rtt_max_ms = max(rtt_max_ms, rtt_ms)
-            if done - rtt_window_start >= 60.0:
-                self.logger.debug(f"Keep-alive max RTT over last 60s: {rtt_max_ms:.1f} ms",
-                                  extra={"category": log_helpers.SYS})
-                rtt_max_ms = 0.0
-                rtt_window_start = done
+            # 3. 100ms Idle UDP Keep-Alive (PKT_PING)
+            idle_time = now_wall - self._last_traffic_time
+            since_alive = now_wall - self._last_alive_time
+            if (idle_time >= KEEPALIVE_IDLE_S or since_alive >= 0.250) and (now_wall - last_ping_sent >= KEEPALIVE_IDLE_S):
+                last_ping_sent = now_wall
+                token = ping_seq_counter & 0xFFFFFFFF
+                ping_seq_counter += 1
+                if len(self._ping_send_times) > 32:
+                    self._ping_send_times.clear()
+                self._ping_send_times[token] = now_perf
+                ping_payload = PING_PAYLOAD_STRUCT.pack(token)
+                with self._udp_lock:
+                    try:
+                        self._send_raw_ull_packet(PKT_PING, seq=0, flags=FLAG_NONE, payload=ping_payload)
+                        self._record_timeline('UDP_TX_PING', t_perf=now_perf, token=token)
+                    except Exception:
+                        pass
 
     # =========================================================================
     # Cleanup helpers
     # =========================================================================
 
-    @staticmethod
-    def _close_one(sock):
+    def _close_esp(self):
+        """Close the UDP socket cleanly."""
+        self._connected.clear()
+        self._session_stop.set()
+        sock = self.sock
+        self.sock = None
         if sock:
-            try:
-                sock.shutdown(socket.SHUT_RDWR)
-            except Exception:
-                pass
             try:
                 sock.close()
             except Exception:
                 pass
-
-    def _close_esp(self):
-        """Close both ESP sockets."""
-        self._connected.clear()
-        data, ctrl = self.sock, self.ctrl_sock
-        self.sock = None
-        self.ctrl_sock = None
-        self._close_one(data)
-        self._close_one(ctrl)
 
     def _close_serial(self):
         """Close the serial port safely."""
@@ -1426,13 +1703,13 @@ class BridgeEngine:
 
 
 # =============================================================================
-# Standalone ESP Discovery and One-Shot Control Helpers
+# Standalone ESP Discovery, Control & OTA Helpers
 # =============================================================================
 _broadcast_cache = {'time': 0.0, 'targets': ['255.255.255.255', '192.168.4.255']}
 
 
 def _recv_line_from_sock(sock, buf, timeout):
-    """Read a single newline-terminated ASCII line from a standalone socket using a bytearray buffer."""
+    """Read a single newline-terminated ASCII line from a TCP control socket."""
     deadline = time.time() + timeout
     while True:
         idx = buf.find(b'\n')
@@ -1461,7 +1738,6 @@ def get_broadcast_targets():
     targets = {'255.255.255.255', '192.168.4.255'}
     try:
         import subprocess
-        import re
         flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)
         out = subprocess.check_output('netsh interface ipv4 show addresses',
                                       text=True, stderr=subprocess.DEVNULL,
@@ -1488,13 +1764,13 @@ def discover_esp(timeout=1.5):
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-        s.settimeout(0.3)
+        configure_low_latency_udp_socket(s)
+        s.settimeout(0.25)
         s.bind(('', 0))
 
-        # Send probe across all detected subnet broadcast addresses + global 255.255.255.255
         for target in get_broadcast_targets():
             try:
-                s.sendto(b"DISCOVER_ESP_BRIDGE\r\n", (target, 2424))
+                s.sendto(b"DISCOVER_ESP_BRIDGE\r\n", (target, DISCOVERY_PORT))
             except Exception:
                 pass
 
@@ -1520,15 +1796,16 @@ def discover_esp(timeout=1.5):
 
 
 def send_esp_control_command(host, command, timeout=2.5):
-    """Send a one-shot ASCII command to ESP Port 24 without starting the full bridge."""
+    """Send a one-shot ASCII command to ESP TCP Port 24."""
     s = None
     try:
         s = socket.create_connection((host, CTRL_PORT), timeout=timeout)
         s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         buf = bytearray()
-        # Read the +READY / +STATUS boot banner line
-        _recv_line_from_sock(s, buf, timeout)
-        # Send command and read reply line
+        # Read the +STATUS / +READY boot banner line
+        banner = _recv_line_from_sock(s, buf, timeout)
+        if command.strip().upper() in ('QUERY', 'STATUS') and banner.startswith('+STATUS:'):
+            return banner
         s.sendall(command.encode('ascii') + b'\r\n')
         reply = _recv_line_from_sock(s, buf, timeout)
         return reply
@@ -1543,20 +1820,17 @@ def send_esp_control_command(host, command, timeout=2.5):
 
 
 def scan_esp_networks(host, timeout=8.0):
-    """Ask ESP to scan 2.4GHz Wi-Fi networks and return a list of parsed results."""
+    """Ask ESP to scan 2.4GHz Wi-Fi networks via TCP Port 24 and return a list of parsed results."""
     networks = []
     s = None
     try:
         s = socket.create_connection((host, CTRL_PORT), timeout=4.0)
         s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         buf = bytearray()
-        # Read +READY / +STATUS boot banner line
         _recv_line_from_sock(s, buf, 4.0)
 
-        # Send SCAN_WIFI command
         s.sendall(b"SCAN_WIFI\r\n")
 
-        # Allow up to timeout seconds for channel hopping scan
         deadline = time.time() + timeout
         while time.time() < deadline:
             remaining = max(0.1, deadline - time.time())
@@ -1566,7 +1840,6 @@ def scan_esp_networks(host, timeout=8.0):
                 break
 
             if line.startswith('+NET:'):
-                # Format: +NET:RSSI=%d,AUTH=%s,CH=%d,SSID=%s
                 body = line[len('+NET:'):]
                 parts = body.split(',', 3)
                 net = {'rssi': -100, 'auth': 'UNKNOWN', 'ch': 1, 'ssid': ''}
@@ -1601,10 +1874,7 @@ def scan_esp_networks(host, timeout=8.0):
             except Exception:
                 pass
 
-    # Sort networks by signal strength descending (highest RSSI first)
     networks.sort(key=lambda x: x['rssi'], reverse=True)
-
-    # Deduplicate by SSID, preserving the strongest AP entry
     seen_ssids = set()
     deduped = []
     for net in networks:
@@ -1615,17 +1885,7 @@ def scan_esp_networks(host, timeout=8.0):
 
 
 def ota_upload_firmware(host, firmware_data, progress_callback=None, timeout=30.0):
-    """Upload a raw binary firmware (.bin) to the ESP over Port 24 OTA protocol.
-
-    Args:
-        host: Target ESP IP address (e.g. '192.168.4.1')
-        firmware_data: bytes or filepath of the firmware.bin
-        progress_callback: Optional callable(bytes_sent, total_bytes)
-        timeout: Socket communication timeout in seconds
-
-    Returns:
-        (success: bool, message: str)
-    """
+    """Upload a raw binary firmware (.bin) to the ESP over TCP Port 24 OTA protocol."""
     if isinstance(firmware_data, (str, os.PathLike)):
         if not os.path.isfile(firmware_data):
             return False, f"Firmware file not found: {firmware_data}"
@@ -1648,19 +1908,15 @@ def ota_upload_firmware(host, firmware_data, progress_callback=None, timeout=30.
         s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         buf = bytearray()
 
-        # 1. Read +READY / +STATUS banner line
         _recv_line_from_sock(s, buf, 5.0)
 
-        # 2. Send OTA_START <total_size>
         cmd = f"OTA_START {total_size}\r\n"
         s.sendall(cmd.encode('ascii'))
 
-        # 3. Read OK OTA_READY line
         reply = _recv_line_from_sock(s, buf, 5.0)
         if not reply.startswith("OK OTA_READY"):
             return False, f"ESP rejected OTA start: {reply}"
 
-        # 4. Stream binary data in chunks with hardware flash pacing
         chunk_size = 1024
         sent = 0
         s.settimeout(timeout)
@@ -1674,11 +1930,8 @@ def ota_upload_firmware(host, firmware_data, progress_callback=None, timeout=30.
                 except Exception:
                     pass
 
-            # 8 ms pacing between 1KB chunks allows ESP8266 SPI flash sector erases
-            # and LwIP Wi-Fi background servicing to execute smoothly
             time.sleep(0.008)
 
-            # Check if ESP returned an early error
             r, _, _ = select.select([s], [], [], 0)
             if r:
                 early_chunk = s.recv(512)
@@ -1688,7 +1941,6 @@ def ota_upload_firmware(host, firmware_data, progress_callback=None, timeout=30.
                     if "ERR" in early_text:
                         return False, f"ESP reported error during flash: {early_text}"
 
-        # 5. Wait for OK OTA_COMPLETE line
         final_reply = _recv_line_from_sock(s, buf, 12.0)
 
         if "OK OTA_COMPLETE" in final_reply:

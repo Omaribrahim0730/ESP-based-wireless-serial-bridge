@@ -5,6 +5,9 @@ import time
 import re
 import os
 import sys
+import json
+import subprocess
+import ctypes
 import tkinter as tk
 from tkinter import scrolledtext, messagebox, filedialog
 from tkinter import ttk
@@ -26,7 +29,7 @@ import log_helpers
 
 
 def get_embedded_firmware_path():
-    """Locate the bundled firmware.bin within the PyInstaller bundle or local directory."""
+    """Locate the bundled v5 firmware.bin within the PyInstaller bundle, local directory, or PlatformIO build."""
     if getattr(sys, 'frozen', False):
         p = os.path.join(getattr(sys, '_MEIPASS', ''), "firmware.bin")
         if os.path.isfile(p):
@@ -34,21 +37,55 @@ def get_embedded_firmware_path():
     local_p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "firmware.bin")
     if os.path.isfile(local_p):
         return local_p
-    pio_p = r"c:\Users\omari\Documents\PlatformIO\Projects\esp_serial_bridge_v4\.pio\build\esp01_1m\firmware.bin"
-    if os.path.isfile(pio_p):
-        return pio_p
+    pio_v5 = r"c:\Users\omari\Documents\PlatformIO\Projects\esp_serial_bridge_v5\.pio\build\esp01_1m\firmware.bin"
+    if os.path.isfile(pio_v5):
+        return pio_v5
     return None
 
 
+def get_wifi_tuning_script_path():
+    """Locate wifi_tuning_mode.ps1 in the local directory or PyInstaller bundle."""
+    if getattr(sys, 'frozen', False):
+        exe_dir_p = os.path.join(os.path.dirname(sys.executable), "wifi_tuning_mode.ps1")
+        if os.path.isfile(exe_dir_p):
+            return exe_dir_p
+        meipass_p = os.path.join(getattr(sys, '_MEIPASS', ''), "wifi_tuning_mode.ps1")
+        if os.path.isfile(meipass_p):
+            return meipass_p
+    local_p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "wifi_tuning_mode.ps1")
+    if os.path.isfile(local_p):
+        return local_p
+    return None
+
+
+def get_wifi_tuning_backup_path():
+    """Return a safe persistent path in %LOCALAPPDATA%\\WirelessSerialBridgeV5\\wifi_tuning_backup.json."""
+    app_data = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
+    if not app_data:
+        app_data = os.path.expanduser("~")
+    backup_dir = os.path.join(app_data, "WirelessSerialBridgeV5")
+    try:
+        os.makedirs(backup_dir, exist_ok=True)
+    except Exception:
+        pass
+    return os.path.join(backup_dir, "wifi_tuning_backup.json")
+
+
 class GUIHandler(logging.Handler):
-    """Logging handler that forwards formatted log records to the thread-safe GUI log queue."""
+    """Lock-free logging handler that forwards log records to the thread-safe GUI log queue."""
     def __init__(self, app):
         super().__init__()
         self.app = app
 
+    def handle(self, record):
+        # queue.Queue is already thread-safe; bypass Handler.lock contention between TX and RX threads
+        rv = self.filter(record)
+        if rv:
+            self.emit(record)
+        return rv
+
     def emit(self, record):
         try:
-            # Produce a small payload and enqueue it. Do NOT access tkinter vars here (thread-unsafe).
             msg = self.format(record)
             if not msg.endswith('\n'):
                 msg += '\n'
@@ -58,14 +95,46 @@ class GUIHandler(logging.Handler):
                 'level': record.levelname,
                 'raw': getattr(record, 'raw_bytes', None),
             }
-            # Non-blocking enqueue; queue can be drained by the main thread
-            self.app.log_queue.put(payload)
+            self.app.log_queue.put_nowait(payload)
         except Exception:
-            # Never let logging errors crash the application
             pass
 
 
-APP_VERSION = "4.6"
+APP_VERSION = "5.7"
+
+# =========================================================================
+# Unified Visual Theme Constants (Inspired by the OTA Card Design)
+# =========================================================================
+BG_WINDOW = "#f0f4f8"
+BG_CARD = "#f8fafc"
+BG_INPUT = "#ffffff"
+FG_PRIMARY = "#0f172a"
+FG_SECONDARY = "#475569"
+FG_ACCENT = "#0055aa"
+
+ACCENT_BLUE = "#007acc"
+ACCENT_BLUE_ACTIVE = "#005fa3"
+ACCENT_GREEN = "#107c41"
+ACCENT_GREEN_ACTIVE = "#0c5e31"
+ACCENT_RED = "#c42b1c"
+ACCENT_RED_ACTIVE = "#9e2013"
+ACCENT_AMBER = "#d97706"
+ACCENT_AMBER_ACTIVE = "#b45309"
+ACCENT_TEAL = "#0d9488"
+ACCENT_TEAL_ACTIVE = "#0f766e"
+BTN_SLATE_BG = "#e2e8f0"
+BTN_SLATE_ACTIVE = "#cbd5e1"
+BTN_DARK_SLATE = "#475569"
+
+FONT_TITLE = ("Segoe UI", 11, "bold")
+FONT_CARD_TITLE = ("Segoe UI", 9, "bold")
+FONT_UI = ("Segoe UI", 9)
+FONT_UI_BOLD = ("Segoe UI", 9, "bold")
+FONT_SMALL = ("Segoe UI", 8)
+FONT_SMALL_BOLD = ("Segoe UI", 8, "bold")
+FONT_SMALL_ITALIC = ("Segoe UI", 8, "italic")
+FONT_MONO = ("Consolas", 9)
+FONT_MONO_BOLD = ("Consolas", 9, "bold")
 
 
 class TuningBridgeApp:
@@ -75,10 +144,12 @@ class TuningBridgeApp:
 
     def __init__(self, root):
         self.root = root
-        self.root.title(f"Wireless UART Bridge v{APP_VERSION} by omar ibrahim")
-        self.root.geometry("760x620")
-        self.root.minsize(640, 480)
+        self.root.title(f"Wireless UART Bridge v{APP_VERSION} (ULL-RUDP) by omar ibrahim")
+        self.root.geometry("780x660")
+        self.root.minsize(680, 500)
+        self.root.configure(bg=BG_WINDOW)
 
+        self._configure_ttk_theme()
         self._init_state()
         self._init_logging()
         self._build_status_bar(root)
@@ -87,8 +158,77 @@ class TuningBridgeApp:
 
         self.root.protocol("WM_DELETE_WINDOW", self.on_exit)
 
-        # Note: do not auto-initialize com0com on startup. Wait for user to press Connect.
-        self.logger.info(f"Wireless UART Bridge v{APP_VERSION} started. Press 'Connect to COM' to initialize ports.", extra={"category": log_helpers.SYS})
+        self.logger.info(
+            f"Wireless UART Bridge v{APP_VERSION} (ULL-RUDP Edition) started. Press 'Connect to COM' to initialize ports.",
+            extra={"category": log_helpers.SYS}
+        )
+
+        # Pre-build Settings window in withdrawn state after 60ms so first click opens in <1ms
+        self.root.after(60, self._prebuild_settings_window)
+        # Fast non-blocking status check & crash recovery check
+        self.root.after(120, lambda: self.refresh_wifi_tuning_status(check_startup_recovery=True))
+
+    def _configure_ttk_theme(self):
+        """Configure ttk Notebook, Combobox, and Progressbar styles to match the unified theme."""
+        try:
+            style = ttk.Style(self.root)
+            available = style.theme_names()
+            if 'vista' in available:
+                style.theme_use('vista')
+            elif 'clam' in available:
+                style.theme_use('clam')
+
+            style.configure("TNotebook", background=BG_WINDOW, borderwidth=0)
+            style.configure("TNotebook.Tab", font=FONT_UI_BOLD, padding=(12, 5))
+            style.configure("TFrame", background=BG_WINDOW)
+        except Exception:
+            pass
+
+    def _make_btn(self, parent, text, command, kind="secondary", font=FONT_UI_BOLD, padx=10, pady=3, width=None):
+        """Create a consistently styled button matching the OTA section's clean aesthetic."""
+        palette = {
+            "primary": (ACCENT_BLUE, "#ffffff", ACCENT_BLUE_ACTIVE),
+            "success": (ACCENT_GREEN, "#ffffff", ACCENT_GREEN_ACTIVE),
+            "danger": (ACCENT_RED, "#ffffff", ACCENT_RED_ACTIVE),
+            "warning": (ACCENT_AMBER, "#ffffff", ACCENT_AMBER_ACTIVE),
+            "teal": (ACCENT_TEAL, "#ffffff", ACCENT_TEAL_ACTIVE),
+            "dark": (BTN_DARK_SLATE, "#ffffff", "#334155"),
+            "secondary": (BTN_SLATE_BG, FG_PRIMARY, BTN_SLATE_ACTIVE),
+        }
+        bg, fg, abg = palette.get(kind, palette["secondary"])
+        relief = "groove" if kind == "secondary" else "flat"
+        bd = 1 if kind == "secondary" else 0
+        kw = dict(
+            text=text,
+            command=command,
+            bg=bg,
+            fg=fg,
+            activebackground=abg,
+            activeforeground=fg,
+            font=font,
+            padx=padx,
+            pady=pady,
+            relief=relief,
+            bd=bd,
+            cursor="hand2",
+        )
+        if width is not None:
+            kw["width"] = width
+        return tk.Button(parent, **kw)
+
+    def _make_card(self, parent, title, padx=8, pady=4):
+        """Create a styled LabelFrame card matching the OTA section."""
+        return tk.LabelFrame(
+            parent,
+            text=f" {title} ",
+            font=FONT_CARD_TITLE,
+            fg=FG_PRIMARY,
+            bg=BG_CARD,
+            bd=1,
+            relief="groove",
+            padx=padx,
+            pady=pady,
+        )
 
     def _init_state(self):
         """Initialize all instance variables and Tk variables."""
@@ -99,6 +239,9 @@ class TuningBridgeApp:
         self.use_com0com = True
         self.connected_to_com = False
         self.settings_window = None
+        self._latest_telemetry = None
+        self.wifi_tuning_active = False
+        self.wifi_tuning_busy = False
 
         # Selected port mode: 'cng' or 'existing'
         self.port_mode = tk.StringVar(value='cng')
@@ -147,101 +290,340 @@ class TuningBridgeApp:
         self.logger = logging.getLogger('tuning_bridge')
         self.logger.setLevel(logging.DEBUG)
 
-        # Use the CategoryFormatter to ensure consistent timestamp + [CATEGORY] output
         fmt = log_helpers.CategoryFormatter('%(message)s')
 
-        # Stream handler for console (INFO level so synchronous console I/O never stalls high-speed DEBUG data traffic)
         sh = logging.StreamHandler()
         sh.setLevel(logging.INFO)
         sh.setFormatter(fmt)
         self.logger.addHandler(sh)
-        # GUI handler (receives all records including DEBUG data traffic asynchronously via queue)
+
         self.gui_handler = GUIHandler(self)
         self.gui_handler.setFormatter(fmt)
         self.logger.addHandler(self.gui_handler)
 
         self.log_queue = queue.Queue()
-        self.root.after(50, self.process_log_queue)
+        self.root.after(100, self.process_log_queue)
 
         today_str = datetime.date.today().strftime('%Y-%m-%d')
         self.logger.info(f"=== Log Session Started: {today_str} ===", extra={"category": log_helpers.SYS})
 
     def _build_status_bar(self, root):
-        """Build the app title and port status label."""
-        tk.Label(root, text="Wireless UART Bridge", font=("Arial", 12, "bold")).pack(pady=5)
-        self.port_info = tk.Label(root, text="Port: Not connected", font=("Arial", 10))
-        self.port_info.pack()
+        """Build the unified top status card with COM port badge and live ULL-RUDP telemetry bar."""
+        header_card = self._make_card(root, f"Wireless UART Bridge v{APP_VERSION} — Live Status & Telemetry", padx=10, pady=6)
+        header_card.pack(fill=tk.X, padx=10, pady=(8, 4))
+
+        top_row = tk.Frame(header_card, bg=BG_CARD)
+        top_row.pack(fill=tk.X, pady=(0, 4))
+
+        self.port_info = tk.Label(
+            top_row,
+            text="Port: Not connected",
+            font=FONT_UI_BOLD,
+            fg=FG_ACCENT,
+            bg=BG_CARD,
+            anchor='w',
+        )
+        self.port_info.pack(side='left', fill=tk.X, expand=True)
+
+        target_badge_frame = tk.Frame(top_row, bg=BG_CARD)
+        target_badge_frame.pack(side='right')
+        tk.Label(target_badge_frame, text="Target ESP:", font=FONT_SMALL, fg=FG_SECONDARY, bg=BG_CARD).pack(side='left', padx=(0, 4))
+        tk.Label(target_badge_frame, textvariable=self.esp_host_var, font=FONT_MONO_BOLD, fg=FG_ACCENT, bg=BG_CARD).pack(side='left')
+
+        tel_box = tk.Frame(header_card, bg=BG_INPUT, bd=1, relief="solid", padx=8, pady=3)
+        tel_box.pack(fill=tk.X)
+        self.telemetry_label = tk.Label(
+            tel_box,
+            text="UDP Telemetry: Standby",
+            font=FONT_MONO_BOLD,
+            fg=FG_SECONDARY,
+            bg=BG_INPUT,
+            anchor='w',
+        )
+        self.telemetry_label.pack(fill=tk.X)
 
     def _build_log_area(self, root):
         """Build the split scrollable log areas (System/Events on top, Data on bottom) with a draggable splitter."""
         self.paned_window = ttk.PanedWindow(root, orient=tk.VERTICAL)
-        self.paned_window.pack(padx=10, pady=(5, 5), fill=tk.BOTH, expand=True)
+        self.paned_window.pack(padx=10, pady=4, fill=tk.BOTH, expand=True)
 
-        # -------------------------------------------------------------
         # 1. Top Pane: System & Event Log
-        # -------------------------------------------------------------
-        sys_frame = tk.LabelFrame(self.paned_window, text=" System & Event Log ", font=("Arial", 9, "bold"))
+        sys_frame = self._make_card(self.paned_window, "System & Event Log", padx=6, pady=4)
 
-        sys_ctrl_bar = tk.Frame(sys_frame)
-        sys_ctrl_bar.pack(fill=tk.X, padx=4, pady=(2, 2))
+        sys_ctrl_bar = tk.Frame(sys_frame, bg=BG_CARD)
+        sys_ctrl_bar.pack(fill=tk.X, pady=(0, 3))
 
-        tk.Checkbutton(sys_ctrl_bar, text="Auto-scroll", variable=self.sys_autoscroll_var, font=("Arial", 8)).pack(side='right')
-        clear_sys_btn = tk.Button(sys_ctrl_bar, text="Clear", command=self.clear_sys_log, font=("Arial", 8), padx=6, pady=0)
+        tk.Label(sys_ctrl_bar, text="Bridge lifecycle, discovery, and Wi-Fi diagnostics", font=FONT_SMALL, fg=FG_SECONDARY, bg=BG_CARD).pack(side='left')
+        tk.Checkbutton(sys_ctrl_bar, text="Auto-scroll", variable=self.sys_autoscroll_var, font=FONT_SMALL, bg=BG_CARD, activebackground=BG_CARD).pack(side='right')
+        clear_sys_btn = self._make_btn(sys_ctrl_bar, "Clear", self.clear_sys_log, kind="secondary", font=FONT_SMALL, padx=8, pady=1)
         clear_sys_btn.pack(side='right', padx=(0, 6))
 
-        self.sys_log_area = scrolledtext.ScrolledText(sys_frame, height=9, font=("Consolas", 9), state='disabled', wrap=tk.WORD)
-        self.sys_log_area.pack(padx=4, pady=(0, 4), fill=tk.BOTH, expand=True)
-        # Keep self.log_area as alias for backward compatibility
+        self.sys_log_area = scrolledtext.ScrolledText(
+            sys_frame, height=9, font=FONT_MONO, bg=BG_INPUT, fg=FG_PRIMARY,
+            state='disabled', wrap=tk.WORD, bd=1, relief="solid"
+        )
+        self.sys_log_area.pack(fill=tk.BOTH, expand=True)
         self.log_area = self.sys_log_area
 
         self.paned_window.add(sys_frame, weight=1)
 
-        # -------------------------------------------------------------
         # 2. Bottom Pane: Data Traffic Log (COM ⇄ ESP)
-        # -------------------------------------------------------------
-        data_frame = tk.LabelFrame(self.paned_window, text=" Data Traffic (COM ⇄ ESP) ", font=("Arial", 9, "bold"))
+        data_frame = self._make_card(self.paned_window, "Data Traffic (COM ⇄ ESP)", padx=6, pady=4)
 
-        data_ctrl_bar = tk.Frame(data_frame)
-        data_ctrl_bar.pack(fill=tk.X, padx=4, pady=(2, 2))
+        data_ctrl_bar = tk.Frame(data_frame, bg=BG_CARD)
+        data_ctrl_bar.pack(fill=tk.X, pady=(0, 3))
 
-        tk.Checkbutton(data_ctrl_bar, text="Auto-scroll", variable=self.data_autoscroll_var, font=("Arial", 8)).pack(side='right')
-        clear_data_btn = tk.Button(data_ctrl_bar, text="Clear", command=self.clear_data_log, font=("Arial", 8), padx=6, pady=0)
+        tk.Label(data_ctrl_bar, text="Real-time serial frames forwarded over ULL-RUDP", font=FONT_SMALL, fg=FG_SECONDARY, bg=BG_CARD).pack(side='left')
+        tk.Checkbutton(data_ctrl_bar, text="Auto-scroll", variable=self.data_autoscroll_var, font=FONT_SMALL, bg=BG_CARD, activebackground=BG_CARD).pack(side='right')
+        clear_data_btn = self._make_btn(data_ctrl_bar, "Clear", self.clear_data_log, kind="secondary", font=FONT_SMALL, padx=8, pady=1)
         clear_data_btn.pack(side='right', padx=(0, 6))
 
-        self.data_log_area = scrolledtext.ScrolledText(data_frame, height=9, font=("Consolas", 9), state='disabled', wrap=tk.CHAR)
-        self.data_log_area.pack(padx=4, pady=(0, 4), fill=tk.BOTH, expand=True)
+        self.data_log_area = scrolledtext.ScrolledText(
+            data_frame, height=9, font=FONT_MONO, bg=BG_INPUT, fg=FG_PRIMARY,
+            state='disabled', wrap=tk.CHAR, bd=1, relief="solid"
+        )
+        self.data_log_area.pack(fill=tk.BOTH, expand=True)
 
         self.paned_window.add(data_frame, weight=1)
 
     def _build_bottom_controls(self, root):
-        """Build the bottom bar with Settings and Reset ESP buttons on bottom left and action buttons centered."""
-        bottom_frame = tk.Frame(root)
-        bottom_frame.pack(fill=tk.X, padx=6, pady=6)
+        """Build the bottom control card with Settings, Reset ESP, COM/Bridge actions, and Wi-Fi Tuning toggle."""
+        bottom_card = tk.Frame(root, bg=BG_CARD, bd=1, relief="groove", padx=8, pady=6)
+        bottom_card.pack(fill=tk.X, padx=10, pady=(4, 8))
 
-        left_frame = tk.Frame(bottom_frame)
+        left_frame = tk.Frame(bottom_card, bg=BG_CARD)
         left_frame.pack(side='left')
 
-        self.settings_btn = tk.Button(left_frame, text="Settings", command=self.open_settings_window)
+        self.settings_btn = self._make_btn(left_frame, "Settings", self.open_settings_window, kind="secondary", padx=12, pady=4)
         self.settings_btn.pack(side='left')
 
-        self.reset_esp_btn = tk.Button(left_frame, text="Reset ESP", command=self.reset_esp)
-        self.reset_esp_btn.pack(side='left', padx=5)
+        self.reset_esp_btn = self._make_btn(left_frame, "Reset ESP", self.reset_esp, kind="secondary", padx=10, pady=4)
+        self.reset_esp_btn.pack(side='left', padx=6)
 
-        center_frame = tk.Frame(bottom_frame)
+        center_frame = tk.Frame(bottom_card, bg=BG_CARD)
         center_frame.pack(side='left', expand=True)
 
-        self.connect_btn = tk.Button(center_frame, text="Connect to COM", command=self.connect_to_com)
+        self.connect_btn = self._make_btn(center_frame, "Connect to COM", self.connect_to_com, kind="primary", padx=14, pady=4)
         self.connect_btn.pack(side='left', padx=5)
 
-        self.btn = tk.Button(center_frame, text="START BRIDGE", bg="green", fg="white", command=self.toggle)
+        self.btn = self._make_btn(center_frame, "START BRIDGE", self.toggle, kind="success", padx=16, pady=4)
         self.btn.pack(side='left', padx=5)
+
+        right_frame = tk.Frame(bottom_card, bg=BG_CARD)
+        right_frame.pack(side='right')
+
+        self.wifi_tuning_btn = self._make_btn(
+            right_frame,
+            "Wi-Fi Tuning Mode: OFF",
+            self.toggle_wifi_tuning_mode,
+            kind="dark",
+            padx=10,
+            pady=4,
+        )
+        self.wifi_tuning_btn.pack(side='right')
+
+    # =========================================================================
+    # Wi-Fi Tuning Mode (Generic Low-Latency Adapter & OS Lockdown)
+    # =========================================================================
+
+    def _update_wifi_tuning_btn_ui(self):
+        """Update the Wi-Fi Tuning Mode button appearance based on current state."""
+        if not hasattr(self, 'wifi_tuning_btn') or not self.wifi_tuning_btn:
+            return
+        if self.wifi_tuning_busy:
+            self.wifi_tuning_btn.config(
+                text="Wi-Fi Tuning: Working...",
+                bg=ACCENT_AMBER,
+                activebackground=ACCENT_AMBER_ACTIVE,
+                fg="white",
+                state='disabled'
+            )
+        elif self.wifi_tuning_active:
+            self.wifi_tuning_btn.config(
+                text="Wi-Fi Tuning Mode: ON",
+                bg=ACCENT_TEAL,
+                activebackground=ACCENT_TEAL_ACTIVE,
+                fg="white",
+                state='normal'
+            )
+        else:
+            self.wifi_tuning_btn.config(
+                text="Wi-Fi Tuning Mode: OFF",
+                bg=BTN_DARK_SLATE,
+                activebackground="#334155",
+                fg="white",
+                state='normal'
+            )
+
+    def refresh_wifi_tuning_status(self, check_startup_recovery=False):
+        """Fast (~15ms) check of current Wi-Fi Tuning Mode status without spawning PowerShell."""
+        def _query():
+            backup_path = get_wifi_tuning_backup_path()
+            is_active = False
+            try:
+                if os.path.isfile(backup_path):
+                    with open(backup_path, "r", encoding="utf-8-sig") as f:
+                        data = json.load(f)
+                    if isinstance(data, dict) and data.get("Active") is True:
+                        is_active = True
+            except Exception:
+                pass
+
+            if not is_active:
+                try:
+                    creation_flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)
+                    proc = subprocess.run(
+                        ["netsh", "wlan", "show", "settings"],
+                        capture_output=True,
+                        text=True,
+                        timeout=3,
+                        creationflags=creation_flags,
+                    )
+                    out = (proc.stdout or "")
+                    if "Auto configuration logic is disabled on interface" in out:
+                        is_active = True
+                except Exception:
+                    pass
+
+            self.wifi_tuning_active = is_active
+            self.root.after(0, self._update_wifi_tuning_btn_ui)
+
+            if check_startup_recovery and is_active:
+                def _prompt_recovery():
+                    self.logger.warning(
+                        "[Wi-Fi Tuning] Detected active Wi-Fi Tuning Mode from a previous session.",
+                        extra={"category": log_helpers.WARN}
+                    )
+                    restore = messagebox.askyesno(
+                        "Wi-Fi Tuning Mode Recovery",
+                        "Wi-Fi Tuning Mode was left ACTIVE from a previous session (or after an unexpected exit).\n\n"
+                        "Would you like to restore normal Wi-Fi settings now?"
+                    )
+                    if restore:
+                        self.set_wifi_tuning_mode(False)
+
+                self.root.after(150, _prompt_recovery)
+
+        threading.Thread(target=_query, daemon=True).start()
+
+    def toggle_wifi_tuning_mode(self):
+        """Toggle Wi-Fi Tuning Mode regardless of bridge connection state."""
+        if self.wifi_tuning_busy:
+            return
+        self.set_wifi_tuning_mode(not self.wifi_tuning_active)
+
+    def set_wifi_tuning_mode(self, target_enable):
+        """Explicitly enable (True) or disable (False) Wi-Fi Tuning Mode."""
+        if self.wifi_tuning_busy:
+            return
+        script_path = get_wifi_tuning_script_path()
+        if not script_path:
+            messagebox.showerror("Missing Script", "Could not locate wifi_tuning_mode.ps1.")
+            return
+
+        action_flag = "-Enable" if target_enable else "-Disable"
+        action_label = "Enabling" if target_enable else "Disabling"
+        backup_path = get_wifi_tuning_backup_path()
+
+        self.wifi_tuning_busy = True
+        self._update_wifi_tuning_btn_ui()
+
+        def _worker():
+            self.logger.info(
+                f"{action_label} Wi-Fi Tuning Mode ({os.path.basename(script_path)} {action_flag})...",
+                extra={"category": log_helpers.SYS}
+            )
+            final_state_parsed = None
+            error_lines = []
+            try:
+                is_admin = False
+                try:
+                    is_admin = bool(ctypes.windll.shell32.IsUserAnAdmin())
+                except Exception:
+                    is_admin = False
+
+                creation_flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)
+
+                if is_admin:
+                    proc = subprocess.Popen(
+                        [
+                            "powershell.exe",
+                            "-NoProfile",
+                            "-ExecutionPolicy", "Bypass",
+                            "-File", script_path,
+                            action_flag,
+                            "-BackupFile", backup_path,
+                        ],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        creationflags=creation_flags,
+                    )
+                    if proc.stdout:
+                        for line in proc.stdout:
+                            clean = line.strip()
+                            if not clean:
+                                continue
+                            if clean.startswith("FINAL_STATE:"):
+                                final_state_parsed = "ACTIVE" in clean and "INACTIVE" not in clean
+                                continue
+                            if clean.startswith("[ERROR]"):
+                                error_lines.append(clean)
+                                self.logger.error(f"[Wi-Fi Tuning] {clean}", extra={"category": log_helpers.ERR})
+                            else:
+                                self.logger.info(f"[Wi-Fi Tuning] {clean}", extra={"category": log_helpers.SYS})
+                    rc = proc.wait()
+                else:
+                    self.logger.info(
+                        "[Wi-Fi Tuning] Requesting Administrator elevation (UAC)...",
+                        extra={"category": log_helpers.SYS}
+                    )
+                    ps_cmd = (
+                        f"$p = Start-Process powershell.exe -ArgumentList "
+                        f"' -NoProfile -ExecutionPolicy Bypass -File \"{script_path}\" {action_flag} -BackupFile \"{backup_path}\" ' "
+                        f"-Verb RunAs -WindowStyle Hidden -Wait -PassThru; exit $p.ExitCode"
+                    )
+                    res = subprocess.run(
+                        ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd],
+                        capture_output=True,
+                        text=True,
+                        creationflags=creation_flags,
+                    )
+                    rc = res.returncode
+
+                if final_state_parsed is not None:
+                    self.wifi_tuning_active = final_state_parsed
+                elif rc == 0:
+                    self.wifi_tuning_active = target_enable
+
+                if rc == 0:
+                    state_str = "ACTIVE (Low-Latency Lockdown ON)" if self.wifi_tuning_active else "INACTIVE (Normal Wi-Fi Restored)"
+                    self.logger.info(
+                        f"Wi-Fi Tuning Mode is now {state_str}.",
+                        extra={"category": log_helpers.SYS}
+                    )
+                else:
+                    err_msg = "\n".join(error_lines) if error_lines else f"Script exited with code {rc}."
+                    self.logger.error(
+                        f"Wi-Fi Tuning Mode {action_label.lower()} failed: {err_msg}",
+                        extra={"category": log_helpers.ERR}
+                    )
+                    self.root.after(0, lambda m=err_msg: messagebox.showwarning("Wi-Fi Tuning Mode", m))
+            except Exception as e:
+                self.logger.error(f"Failed to toggle Wi-Fi Tuning Mode: {e}", extra={"category": log_helpers.ERR})
+            finally:
+                self.wifi_tuning_busy = False
+                self.root.after(0, self._update_wifi_tuning_btn_ui)
+                self.refresh_wifi_tuning_status(check_startup_recovery=False)
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     # =========================================================================
     # Port helpers
     # =========================================================================
 
     def get_com_ports(self):
-        """Return a list of available COM port names (e.g., ['COM3', 'COM4'])."""
+        """Return a list of available COM port names."""
         ports = []
         try:
             for p in serial.tools.list_ports.comports():
@@ -260,7 +642,7 @@ class TuningBridgeApp:
                 self.selected_com.set(vals[0])
 
     def cleanup_virtual_ports(self):
-        """Run the com0com cleanup loop in a background thread to clear stale virtual port mappings without freezing UI."""
+        """Run the com0com cleanup loop in a background thread."""
         def _do_cleanup():
             self.logger.info("Cleaning up virtual COM ports in background...", extra={"category": log_helpers.PORT})
             try:
@@ -286,318 +668,426 @@ class TuningBridgeApp:
             self.combobox.config(state='disabled')
 
     # =========================================================================
-    # Settings window
+    # Settings window (Pre-built in withdrawn mode for instant <1ms opening)
     # =========================================================================
 
-    def open_settings_window(self):
-        """Open the settings window, or bring it to front if already open."""
+    def _prebuild_settings_window(self):
+        """Construct the Settings window while hidden so clicking 'Settings' is instantaneous."""
         if self.settings_window and tk.Toplevel.winfo_exists(self.settings_window):
+            return
+        self._create_settings_window(show=False)
+
+    def open_settings_window(self):
+        """Open the settings window immediately, or bring it to front if already open."""
+        if self.settings_window and tk.Toplevel.winfo_exists(self.settings_window):
+            self.update_settings_window()
             self.settings_window.deiconify()
             self.settings_window.lift()
-            self.update_settings_window()
+            self.settings_window.focus_force()
             return
+        self._create_settings_window(show=True)
 
-        self.settings_window = tk.Toplevel(self.root)
-        self.settings_window.title(f"Settings - Wireless Bridge v{APP_VERSION}")
-        self.settings_window.geometry("530x645")
-        self.settings_window.resizable(False, False)
-        self.settings_window.protocol("WM_DELETE_WINDOW", self.close_settings_window)
+    def _create_settings_window(self, show=True):
+        """Build the Settings window with unified card styling across both tabs."""
+        win = tk.Toplevel(self.root)
+        # Withdraw immediately while constructing widgets so Windows GDI does not repaint 75 times
+        win.withdraw()
+        win.title(f"Settings — Wireless UART Bridge v{APP_VERSION}")
+        win.geometry("560x660")
+        win.resizable(False, False)
+        win.configure(bg=BG_WINDOW)
+        win.protocol("WM_DELETE_WINDOW", self.close_settings_window)
+        self.settings_window = win
 
-        # Tabbed notebook interface
-        self.settings_notebook = ttk.Notebook(self.settings_window)
-        self.settings_notebook.pack(fill=tk.BOTH, expand=True, padx=8, pady=(8, 2))
+        self.settings_notebook = ttk.Notebook(win)
+        self.settings_notebook.pack(fill=tk.BOTH, expand=True, padx=10, pady=(10, 4))
 
-        tab_com = ttk.Frame(self.settings_notebook, padding=6)
-        tab_esp = ttk.Frame(self.settings_notebook, padding=6)
-        self.settings_notebook.add(tab_com, text=" COM Port & Policy ")
-        self.settings_notebook.add(tab_esp, text=" ESP Wi-Fi & PHY Settings ")
+        tab_com = tk.Frame(self.settings_notebook, bg=BG_WINDOW, padx=8, pady=8)
+        tab_esp = tk.Frame(self.settings_notebook, bg=BG_WINDOW, padx=8, pady=8)
+        self.settings_notebook.add(tab_com, text="  COM Port & Framing Policy  ")
+        self.settings_notebook.add(tab_esp, text="  ESP Wi-Fi & Firmware OTA  ")
 
-        # Tab 1: COM Settings
         self._build_port_settings(tab_com)
         self._build_policy_settings(tab_com)
         self._build_logging_settings(tab_com)
-
-        # Tab 2: ESP Wi-Fi & PHY Settings
         self._build_esp_wifi_settings(tab_esp)
 
-        close_frame = tk.Frame(self.settings_window, padx=8, pady=2)
-        close_frame.pack(fill=tk.X, pady=(2, 6))
-        close_btn = tk.Button(close_frame, text="Close", command=self.close_settings_window)
+        close_frame = tk.Frame(win, bg=BG_WINDOW, padx=10, pady=4)
+        close_frame.pack(fill=tk.X, pady=(0, 8))
+        close_btn = self._make_btn(close_frame, "Close Settings", self.close_settings_window, kind="primary", padx=14, pady=4)
         close_btn.pack(side='right')
 
         self.update_settings_window()
+        if show:
+            win.deiconify()
+            win.lift()
+            win.focus_force()
 
     def _build_port_settings(self, parent):
-        """Build the COM Port Settings section of the settings window."""
-        port_frame = tk.LabelFrame(parent, text="COM Port Settings")
-        port_frame.pack(fill=tk.X, pady=4)
+        port_frame = self._make_card(parent, "COM Port Selection", padx=10, pady=6)
+        port_frame.pack(fill=tk.X, pady=(0, 8))
 
-        virtual_row = tk.Frame(port_frame)
+        status_row = tk.Frame(port_frame, bg=BG_CARD)
+        status_row.pack(fill=tk.X, pady=(0, 6))
+        self.port_status_label = tk.Label(
+            status_row,
+            text="Current port: Not connected",
+            font=FONT_SMALL_BOLD,
+            fg=FG_ACCENT,
+            bg=BG_CARD,
+            anchor='w',
+        )
+        self.port_status_label.pack(side='left', fill=tk.X, expand=True)
+
+        cleanup_btn = self._make_btn(
+            status_row, "Cleanup com0com Ports", self.cleanup_virtual_ports,
+            kind="secondary", font=FONT_SMALL, padx=8, pady=2
+        )
+        cleanup_btn.pack(side='right')
+
+        virtual_row = tk.Frame(port_frame, bg=BG_CARD)
         virtual_row.pack(fill=tk.X, pady=2)
-        tk.Radiobutton(virtual_row, text="Use virtual CNG1 (com0com)", variable=self.port_mode, value='cng', command=self.on_port_mode_change).pack(side='left', anchor='w')
-        cleanup_btn = tk.Button(virtual_row, text="Cleanup all com0com ports", command=self.cleanup_virtual_ports)
-        cleanup_btn.pack(side='left', padx=(8, 0))
+        tk.Radiobutton(
+            virtual_row,
+            text="Use virtual CNG1 pair (com0com automatic pairing)",
+            variable=self.port_mode,
+            value='cng',
+            font=FONT_UI,
+            bg=BG_CARD,
+            activebackground=BG_CARD,
+            command=self.on_port_mode_change,
+        ).pack(side='left', anchor='w')
 
-        tk.Radiobutton(port_frame, text="Use existing COM port", variable=self.port_mode, value='existing', command=self.on_port_mode_change).pack(anchor='w', pady=2)
+        existing_row = tk.Frame(port_frame, bg=BG_CARD)
+        existing_row.pack(fill=tk.X, pady=(4, 2))
+        tk.Radiobutton(
+            existing_row,
+            text="Use existing physical/virtual COM port:",
+            variable=self.port_mode,
+            value='existing',
+            font=FONT_UI,
+            bg=BG_CARD,
+            activebackground=BG_CARD,
+            command=self.on_port_mode_change,
+        ).pack(side='left', anchor='w')
 
-        existing_frame = tk.Frame(port_frame)
-        existing_frame.pack(fill=tk.X, pady=2)
-        self.combobox = ttk.Combobox(existing_frame, values=[], textvariable=self.selected_com, state='disabled', width=20)
-        self.combobox.pack(side='left')
-        refresh_btn = tk.Button(existing_frame, text='Refresh', command=self.refresh_ports)
-        refresh_btn.pack(side='left', padx=6)
+        refresh_btn = self._make_btn(
+            existing_row, "Refresh", self.refresh_ports,
+            kind="secondary", font=FONT_SMALL, padx=8, pady=1
+        )
+        refresh_btn.pack(side='right')
+
+        self.combobox = ttk.Combobox(
+            existing_row, values=[], textvariable=self.selected_com,
+            state='disabled', width=14, font=FONT_UI
+        )
+        self.combobox.pack(side='right', padx=6)
         self.on_port_mode_change()
 
-        self.port_status_label = tk.Label(port_frame, text="Current port: Not connected")
-        self.port_status_label.pack(anchor='w', pady=4)
-
     def _build_policy_settings(self, parent):
-        """Build the COM Port Policy section (force / whitelist) of the settings window."""
-        policy_frame = tk.LabelFrame(parent, text="COM Port Policy")
-        policy_frame.pack(fill=tk.X, pady=4)
+        policy_frame = self._make_card(parent, "Serial Framing & Baud Rate Policy", padx=10, pady=6)
+        policy_frame.pack(fill=tk.X, pady=(0, 8))
 
-        rb_force = tk.Radiobutton(policy_frame, text="Force", variable=self.com_setting_policy, value='force', command=self.update_settings_window)
-        rb_force.pack(anchor='w', pady=2)
-        rb_whitelist = tk.Radiobutton(policy_frame, text="Whitelist", variable=self.com_setting_policy, value='whitelist', command=self.update_settings_window)
-        rb_whitelist.pack(anchor='w', pady=2)
+        mode_row = tk.Frame(policy_frame, bg=BG_CARD)
+        mode_row.pack(fill=tk.X, pady=(0, 6))
+        tk.Label(mode_row, text="Policy Mode:", font=FONT_UI_BOLD, bg=BG_CARD, fg=FG_PRIMARY).pack(side='left', padx=(0, 8))
+        tk.Radiobutton(
+            mode_row, text="Whitelist (Dynamic RFC2217)", variable=self.com_setting_policy,
+            value='whitelist', font=FONT_UI, bg=BG_CARD, activebackground=BG_CARD,
+            command=self.update_settings_window
+        ).pack(side='left', padx=4)
+        tk.Radiobutton(
+            mode_row, text="Force Fixed Framing", variable=self.com_setting_policy,
+            value='force', font=FONT_UI, bg=BG_CARD, activebackground=BG_CARD,
+            command=self.update_settings_window
+        ).pack(side='left', padx=10)
 
-        # --- Force sub-frame ---
-        self.force_frame = tk.Frame(policy_frame)
-        self.force_frame.pack(fill=tk.X, pady=2)
+        # Force mode sub-frame
+        self.force_frame = tk.LabelFrame(
+            policy_frame, text=" Forced Serial Parameters ", font=FONT_SMALL_BOLD,
+            bg=BG_CARD, fg=FG_SECONDARY, padx=8, pady=6
+        )
 
-        parity_frame = tk.Frame(self.force_frame)
-        parity_frame.pack(fill=tk.X, pady=2)
-        tk.Label(parity_frame, text="Parity:").pack(side='left')
-        self.parity_menu = ttk.Combobox(parity_frame, values=['None', 'Even', 'Odd'], textvariable=self.com_parity_option, state='readonly', width=12)
-        self.parity_menu.pack(side='left', padx=6)
+        f_grid = tk.Frame(self.force_frame, bg=BG_CARD)
+        f_grid.pack(fill=tk.X)
 
-        bytesize_frame = tk.Frame(self.force_frame)
-        bytesize_frame.pack(fill=tk.X, pady=2)
-        tk.Label(bytesize_frame, text="Bytesize:").pack(side='left')
-        self.bytesize_menu = ttk.Combobox(bytesize_frame, values=['5', '6', '7', '8'], textvariable=self.com_bytesize_option, state='readonly', width=12)
-        self.bytesize_menu.pack(side='left', padx=6)
+        tk.Label(f_grid, text="Force Baud:", font=FONT_UI, bg=BG_CARD, width=12, anchor='w').grid(row=0, column=0, pady=3, sticky='w')
+        self.force_baud_entry = tk.Entry(f_grid, textvariable=self.force_baud_var, width=14, font=FONT_UI, bg=BG_INPUT)
+        self.force_baud_entry.grid(row=0, column=1, padx=6, pady=3, sticky='w')
 
-        stopbits_frame = tk.Frame(self.force_frame)
-        stopbits_frame.pack(fill=tk.X, pady=2)
-        tk.Label(stopbits_frame, text="Stop bits:").pack(side='left')
-        self.stopbits_menu = ttk.Combobox(stopbits_frame, values=['1', '2'], textvariable=self.com_stopbits_option, state='readonly', width=12)
-        self.stopbits_menu.pack(side='left', padx=6)
+        tk.Label(f_grid, text="Parity:", font=FONT_UI, bg=BG_CARD, width=10, anchor='w').grid(row=0, column=2, padx=(12, 0), pady=3, sticky='w')
+        self.parity_menu = ttk.Combobox(f_grid, values=['None', 'Even', 'Odd'], textvariable=self.com_parity_option, state='readonly', width=12, font=FONT_UI)
+        self.parity_menu.grid(row=0, column=3, padx=6, pady=3, sticky='w')
 
-        force_baud_frame = tk.Frame(self.force_frame)
-        force_baud_frame.pack(fill=tk.X, pady=2)
-        tk.Label(force_baud_frame, text="Force baud:").pack(side='left')
-        self.force_baud_entry = tk.Entry(force_baud_frame, textvariable=self.force_baud_var, width=12)
-        self.force_baud_entry.pack(side='left', padx=6)
+        tk.Label(f_grid, text="Data Bits:", font=FONT_UI, bg=BG_CARD, width=12, anchor='w').grid(row=1, column=0, pady=3, sticky='w')
+        self.bytesize_menu = ttk.Combobox(f_grid, values=['5', '6', '7', '8'], textvariable=self.com_bytesize_option, state='readonly', width=12, font=FONT_UI)
+        self.bytesize_menu.grid(row=1, column=1, padx=6, pady=3, sticky='w')
 
-        # --- Whitelist sub-frame ---
-        self.whitelist_frame = tk.Frame(policy_frame)
+        tk.Label(f_grid, text="Stop Bits:", font=FONT_UI, bg=BG_CARD, width=10, anchor='w').grid(row=1, column=2, padx=(12, 0), pady=3, sticky='w')
+        self.stopbits_menu = ttk.Combobox(f_grid, values=['1', '2'], textvariable=self.com_stopbits_option, state='readonly', width=12, font=FONT_UI)
+        self.stopbits_menu.grid(row=1, column=3, padx=6, pady=3, sticky='w')
 
-        parity_whitelist_frame = tk.LabelFrame(self.whitelist_frame, text="Parity whitelist")
-        parity_whitelist_frame.pack(fill=tk.X, pady=2)
+        # Whitelist mode sub-frame
+        self.whitelist_frame = tk.Frame(policy_frame, bg=BG_CARD)
+
+        wl_top = tk.Frame(self.whitelist_frame, bg=BG_CARD)
+        wl_top.pack(fill=tk.X, pady=2)
+
+        parity_wl = tk.LabelFrame(wl_top, text=" Allowed Parity ", font=FONT_SMALL_BOLD, bg=BG_CARD, fg=FG_SECONDARY, padx=6, pady=3)
+        parity_wl.pack(side='left', fill=tk.X, expand=True, padx=(0, 4))
         for option in ['None', 'Even', 'Odd']:
-            cb = tk.Checkbutton(parity_whitelist_frame, text=option, variable=self.whitelist_parity_vars[option], command=self.update_settings_window)
-            cb.pack(side='left', padx=4)
+            tk.Checkbutton(
+                parity_wl, text=option, variable=self.whitelist_parity_vars[option],
+                font=FONT_SMALL, bg=BG_CARD, activebackground=BG_CARD, command=self.update_settings_window
+            ).pack(side='left', padx=3)
 
-        bytesize_whitelist_frame = tk.LabelFrame(self.whitelist_frame, text="Bytesize whitelist")
-        bytesize_whitelist_frame.pack(fill=tk.X, pady=2)
-        for value in ['5', '6', '7', '8']:
-            cb = tk.Checkbutton(bytesize_whitelist_frame, text=value, variable=self.whitelist_bytesize_vars[value], command=self.update_settings_window)
-            cb.pack(side='left', padx=4)
-
-        stopbits_whitelist_frame = tk.LabelFrame(self.whitelist_frame, text="Stop bits whitelist")
-        stopbits_whitelist_frame.pack(fill=tk.X, pady=2)
+        stops_wl = tk.LabelFrame(wl_top, text=" Allowed Stop Bits ", font=FONT_SMALL_BOLD, bg=BG_CARD, fg=FG_SECONDARY, padx=6, pady=3)
+        stops_wl.pack(side='left', fill=tk.X, expand=True, padx=(4, 0))
         for value in ['1', '2']:
-            cb = tk.Checkbutton(stopbits_whitelist_frame, text=value, variable=self.whitelist_stopbits_vars[value], command=self.update_settings_window)
-            cb.pack(side='left', padx=4)
+            tk.Checkbutton(
+                stops_wl, text=value, variable=self.whitelist_stopbits_vars[value],
+                font=FONT_SMALL, bg=BG_CARD, activebackground=BG_CARD, command=self.update_settings_window
+            ).pack(side='left', padx=4)
 
-        baud_frame = tk.Frame(self.whitelist_frame)
-        baud_frame.pack(fill=tk.X, pady=2)
-        tk.Label(baud_frame, text="Baud range:").pack(side='left')
-        self.baud_min_entry = tk.Entry(baud_frame, textvariable=self.baud_min_var, width=8)
-        self.baud_min_entry.pack(side='left', padx=(4, 2))
-        tk.Label(baud_frame, text="to").pack(side='left')
-        self.baud_max_entry = tk.Entry(baud_frame, textvariable=self.baud_max_var, width=8)
-        self.baud_max_entry.pack(side='left', padx=(2, 6))
+        bytesize_wl = tk.LabelFrame(self.whitelist_frame, text=" Allowed Data Bits (Bytesize) ", font=FONT_SMALL_BOLD, bg=BG_CARD, fg=FG_SECONDARY, padx=6, pady=3)
+        bytesize_wl.pack(fill=tk.X, pady=4)
+        for value in ['5', '6', '7', '8']:
+            tk.Checkbutton(
+                bytesize_wl, text=f"{value}-bit", variable=self.whitelist_bytesize_vars[value],
+                font=FONT_SMALL, bg=BG_CARD, activebackground=BG_CARD, command=self.update_settings_window
+            ).pack(side='left', padx=8)
 
-        tk.Label(baud_frame, text="Default baud:").pack(side='left', padx=(6, 2))
-        self.whitelist_default_baud_entry = tk.Entry(baud_frame, textvariable=self.whitelist_default_baud_var, width=8)
-        self.whitelist_default_baud_entry.pack(side='left', padx=(2, 4))
+        baud_frame = tk.LabelFrame(self.whitelist_frame, text=" Allowed Baud Rate Range & Default ", font=FONT_SMALL_BOLD, bg=BG_CARD, fg=FG_SECONDARY, padx=8, pady=5)
+        baud_frame.pack(fill=tk.X, pady=(2, 0))
+        tk.Label(baud_frame, text="Min Baud:", font=FONT_SMALL, bg=BG_CARD).pack(side='left')
+        self.baud_min_entry = tk.Entry(baud_frame, textvariable=self.baud_min_var, width=8, font=FONT_UI, bg=BG_INPUT)
+        self.baud_min_entry.pack(side='left', padx=(4, 8))
+        tk.Label(baud_frame, text="Max Baud:", font=FONT_SMALL, bg=BG_CARD).pack(side='left')
+        self.baud_max_entry = tk.Entry(baud_frame, textvariable=self.baud_max_var, width=8, font=FONT_UI, bg=BG_INPUT)
+        self.baud_max_entry.pack(side='left', padx=(4, 12))
+        tk.Label(baud_frame, text="Default:", font=FONT_SMALL, bg=BG_CARD).pack(side='left')
+        self.whitelist_default_baud_entry = tk.Entry(baud_frame, textvariable=self.whitelist_default_baud_var, width=8, font=FONT_UI, bg=BG_INPUT)
+        self.whitelist_default_baud_entry.pack(side='left', padx=(4, 0))
 
     def _build_logging_settings(self, parent):
-        """Build the Logging & Diagnostics section of the settings window."""
-        log_frame = tk.LabelFrame(parent, text="Logging & Diagnostics")
-        log_frame.pack(fill=tk.X, pady=4)
+        log_frame = self._make_card(parent, "Diagnostic File Logging", padx=10, pady=6)
+        log_frame.pack(fill=tk.X, pady=(0, 4))
 
-        file_chk = tk.Checkbutton(log_frame, text="Enable file logging", variable=self.file_logging_var, command=self.toggle_file_logging)
-        file_chk.pack(anchor='w', pady=2)
-        browse_frame = tk.Frame(log_frame)
-        browse_frame.pack(fill=tk.X, pady=2)
-        browse_btn = tk.Button(browse_frame, text="Browse...", command=self.browse_log_file)
-        browse_btn.pack(side='left')
-        self.log_file_label = tk.Label(browse_frame, text=self.log_file_path or "No file selected", anchor='w')
-        self.log_file_label.pack(side='left', padx=8)
+        row1 = tk.Frame(log_frame, bg=BG_CARD)
+        row1.pack(fill=tk.X, pady=2)
+        tk.Checkbutton(
+            row1, text="Enable continuous session logging to disk",
+            variable=self.file_logging_var, font=FONT_UI, bg=BG_CARD, activebackground=BG_CARD,
+            command=self.toggle_file_logging
+        ).pack(side='left')
+
+        browse_btn = self._make_btn(
+            row1, "Choose Log File...", self.browse_log_file,
+            kind="secondary", font=FONT_SMALL, padx=8, pady=2
+        )
+        browse_btn.pack(side='right')
+
+        row2 = tk.Frame(log_frame, bg=BG_CARD)
+        row2.pack(fill=tk.X, pady=(2, 0))
+        tk.Label(row2, text="Active File:", font=FONT_SMALL, fg=FG_SECONDARY, bg=BG_CARD).pack(side='left')
+        self.log_file_label = tk.Label(
+            row2, text=self.log_file_path or "No file selected",
+            font=FONT_SMALL_BOLD, fg=FG_ACCENT, bg=BG_CARD, anchor='w'
+        )
+        self.log_file_label.pack(side='left', padx=6, fill=tk.X, expand=True)
 
     def _build_esp_wifi_settings(self, parent):
-        """Build the ESP Wi-Fi mode and PHY configuration tab."""
-        pad_frame = tk.Frame(parent, padx=6, pady=6)
-        pad_frame.pack(fill=tk.BOTH, expand=True)
-
         # 1. Target Host & Discovery
-        host_frame = tk.LabelFrame(pad_frame, text=" ESP Address & Discovery ", font=("Arial", 9, "bold"))
+        host_frame = self._make_card(parent, "ESP Address & Discovery", padx=8, pady=5)
         host_frame.pack(fill=tk.X, pady=(0, 6))
 
-        h_row = tk.Frame(host_frame, padx=6, pady=6)
-        h_row.pack(fill=tk.X)
-        tk.Label(h_row, text="Target IP / Host:").pack(side='left')
-        self.esp_host_entry = tk.Entry(h_row, textvariable=self.esp_host_var, width=16)
+        h_row = tk.Frame(host_frame, bg=BG_CARD)
+        h_row.pack(fill=tk.X, pady=2)
+        tk.Label(h_row, text="Target IP / Host:", font=FONT_UI, bg=BG_CARD).pack(side='left')
+        self.esp_host_entry = tk.Entry(h_row, textvariable=self.esp_host_var, width=16, font=FONT_MONO_BOLD, bg=BG_INPUT)
         self.esp_host_entry.pack(side='left', padx=6)
 
-        discover_btn = tk.Button(h_row, text="Discover ESP", command=self.discover_esp_bridge, padx=6)
-        discover_btn.pack(side='left', padx=4)
+        read_btn = self._make_btn(h_row, "Query ESP", self.query_esp_settings, kind="secondary", font=FONT_SMALL_BOLD, padx=8, pady=2)
+        read_btn.pack(side='right', padx=2)
 
-        read_btn = tk.Button(h_row, text="Query ESP", command=self.query_esp_settings, padx=6)
-        read_btn.pack(side='left', padx=4)
+        discover_btn = self._make_btn(h_row, "Discover ESP", self.discover_esp_bridge, kind="primary", font=FONT_SMALL_BOLD, padx=8, pady=2)
+        discover_btn.pack(side='right', padx=4)
 
-        h_row2 = tk.Frame(host_frame, padx=6, pady=2)
-        h_row2.pack(fill=tk.X, pady=(0, 4))
-        tk.Checkbutton(h_row2, text="Auto-discover ESP IP on Start & Reconnect",
-                       variable=self.esp_auto_discover_var).pack(side='left')
+        h_row2 = tk.Frame(host_frame, bg=BG_CARD)
+        h_row2.pack(fill=tk.X, pady=(2, 0))
+        tk.Checkbutton(
+            h_row2, text="Auto-discover ESP IP on Start & Reconnect",
+            variable=self.esp_auto_discover_var, font=FONT_SMALL, bg=BG_CARD, activebackground=BG_CARD
+        ).pack(side='left')
 
         # 2. Operating Mode
-        mode_frame = tk.LabelFrame(pad_frame, text=" Wi-Fi Operating Mode ", font=("Arial", 9, "bold"))
-        mode_frame.pack(fill=tk.X, pady=6)
+        mode_frame = self._make_card(parent, "Wi-Fi Operating Mode", padx=8, pady=5)
+        mode_frame.pack(fill=tk.X, pady=(0, 6))
 
-        m_row = tk.Frame(mode_frame, padx=6, pady=4)
-        m_row.pack(fill=tk.X)
-        tk.Radiobutton(m_row, text="SoftAP (ESP Creates Hotspot)", variable=self.esp_wifi_mode_var,
-                       value='AP', command=self.on_esp_mode_change).pack(side='left', padx=4)
-        tk.Radiobutton(m_row, text="Station (ESP Joins Router/Hotspot)", variable=self.esp_wifi_mode_var,
-                       value='STA', command=self.on_esp_mode_change).pack(side='left', padx=10)
+        m_row = tk.Frame(mode_frame, bg=BG_CARD)
+        m_row.pack(fill=tk.X, pady=2)
+        tk.Radiobutton(
+            m_row, text="SoftAP (ESP Creates Hotspot)", variable=self.esp_wifi_mode_var,
+            value='AP', font=FONT_UI, bg=BG_CARD, activebackground=BG_CARD, command=self.on_esp_mode_change
+        ).pack(side='left', padx=4)
+        tk.Radiobutton(
+            m_row, text="Station (ESP Joins Router/Hotspot)", variable=self.esp_wifi_mode_var,
+            value='STA', font=FONT_UI, bg=BG_CARD, activebackground=BG_CARD, command=self.on_esp_mode_change
+        ).pack(side='left', padx=10)
 
         # 2a. SoftAP settings sub-frame
-        self.ap_frame = tk.LabelFrame(mode_frame, text="SoftAP Parameters")
-        self.ap_frame.pack(fill=tk.X, padx=6, pady=4)
+        self.ap_frame = tk.LabelFrame(
+            mode_frame, text=" SoftAP Hotspot Parameters ", font=FONT_SMALL_BOLD,
+            bg=BG_CARD, fg=FG_SECONDARY, padx=6, pady=4
+        )
+        self.ap_frame.pack(fill=tk.X, pady=4)
 
-        ap_row1 = tk.Frame(self.ap_frame, pady=2)
-        ap_row1.pack(fill=tk.X, padx=4)
-        tk.Label(ap_row1, text="SSID:", width=12, anchor='w').pack(side='left')
-        tk.Entry(ap_row1, textvariable=self.esp_ap_ssid_var, width=24).pack(side='left', padx=4)
+        ap_row1 = tk.Frame(self.ap_frame, bg=BG_CARD, pady=2)
+        ap_row1.pack(fill=tk.X)
+        tk.Label(ap_row1, text="SSID:", width=12, anchor='w', font=FONT_UI, bg=BG_CARD).pack(side='left')
+        tk.Entry(ap_row1, textvariable=self.esp_ap_ssid_var, width=26, font=FONT_UI, bg=BG_INPUT).pack(side='left', padx=4)
 
-        ap_row2 = tk.Frame(self.ap_frame, pady=2)
-        ap_row2.pack(fill=tk.X, padx=4)
-        tk.Label(ap_row2, text="Password:", width=12, anchor='w').pack(side='left')
-        tk.Entry(ap_row2, textvariable=self.esp_ap_pass_var, width=24).pack(side='left', padx=4)
+        ap_row2 = tk.Frame(self.ap_frame, bg=BG_CARD, pady=2)
+        ap_row2.pack(fill=tk.X)
+        tk.Label(ap_row2, text="Password:", width=12, anchor='w', font=FONT_UI, bg=BG_CARD).pack(side='left')
+        tk.Entry(ap_row2, textvariable=self.esp_ap_pass_var, width=26, font=FONT_UI, bg=BG_INPUT).pack(side='left', padx=4)
 
-        ap_row3 = tk.Frame(self.ap_frame, pady=2)
-        ap_row3.pack(fill=tk.X, padx=4)
-        tk.Label(ap_row3, text="RF Channel:", width=12, anchor='w').pack(side='left')
+        ap_row3 = tk.Frame(self.ap_frame, bg=BG_CARD, pady=2)
+        ap_row3.pack(fill=tk.X)
+        tk.Label(ap_row3, text="RF Channel:", width=12, anchor='w', font=FONT_UI, bg=BG_CARD).pack(side='left')
         self.ap_channel_combo = ttk.Combobox(
             ap_row3,
             values=[str(ch) for ch in range(1, 14)],
             textvariable=self.esp_ap_channel_var,
-            width=22,
-            state='readonly'
+            width=24,
+            state='readonly',
+            font=FONT_UI,
         )
         self.ap_channel_combo.pack(side='left', padx=4)
 
         # 2b. STA settings sub-frame
-        self.sta_frame = tk.LabelFrame(mode_frame, text="Station (STA) Parameters")
+        self.sta_frame = tk.LabelFrame(
+            mode_frame, text=" Station (STA) Parameters ", font=FONT_SMALL_BOLD,
+            bg=BG_CARD, fg=FG_SECONDARY, padx=6, pady=4
+        )
 
-        sta_row1 = tk.Frame(self.sta_frame, pady=2)
-        sta_row1.pack(fill=tk.X, padx=4)
-        tk.Label(sta_row1, text="Router SSID:", width=12, anchor='w').pack(side='left')
-        self.sta_ssid_combo = ttk.Combobox(sta_row1, textvariable=self.esp_sta_ssid_var, width=45)
+        sta_row1 = tk.Frame(self.sta_frame, bg=BG_CARD, pady=2)
+        sta_row1.pack(fill=tk.X)
+        tk.Label(sta_row1, text="Router SSID:", width=12, anchor='w', font=FONT_UI, bg=BG_CARD).pack(side='left')
+        self.sta_ssid_combo = ttk.Combobox(sta_row1, textvariable=self.esp_sta_ssid_var, width=36, font=FONT_UI)
         self.sta_ssid_combo.pack(side='left', padx=4)
         self.sta_ssid_combo.bind('<<ComboboxSelected>>', self._on_sta_ssid_selected)
 
-        self.scan_wifi_btn = tk.Button(sta_row1, text="🔍 Scan", font=("Arial", 8, "bold"),
-                                       bg="#007acc", fg="white", command=self.scan_wifi_networks, padx=4)
-        self.scan_wifi_btn.pack(side='left', padx=4)
+        # Note: Avoid non-BMP emoji (U+1F50D) so Tcl/Tk on Windows does not freeze scanning system fonts
+        self.scan_wifi_btn = self._make_btn(
+            sta_row1, "Scan Networks", self.scan_wifi_networks,
+            kind="primary", font=FONT_SMALL_BOLD, padx=8, pady=2
+        )
+        self.scan_wifi_btn.pack(side='right', padx=2)
 
-        sta_row2 = tk.Frame(self.sta_frame, pady=2)
-        sta_row2.pack(fill=tk.X, padx=4)
-        tk.Label(sta_row2, text="Password:", width=12, anchor='w').pack(side='left')
-        tk.Entry(sta_row2, textvariable=self.esp_sta_pass_var, width=24).pack(side='left', padx=4)
+        sta_row2 = tk.Frame(self.sta_frame, bg=BG_CARD, pady=2)
+        sta_row2.pack(fill=tk.X)
+        tk.Label(sta_row2, text="Password:", width=12, anchor='w', font=FONT_UI, bg=BG_CARD).pack(side='left')
+        tk.Entry(sta_row2, textvariable=self.esp_sta_pass_var, width=26, font=FONT_UI, bg=BG_INPUT).pack(side='left', padx=4)
 
-        sta_row3 = tk.Frame(self.sta_frame, pady=2)
-        sta_row3.pack(fill=tk.X, padx=4)
-        tk.Label(sta_row3, text="Static IP:", width=12, anchor='w').pack(side='left')
-        tk.Entry(sta_row3, textvariable=self.esp_sta_ip_var, width=24).pack(side='left', padx=4)
-        tk.Label(sta_row3, text="(use DHCP or IP)", font=("Arial", 8), fg="gray").pack(side='left', padx=4)
+        sta_row3 = tk.Frame(self.sta_frame, bg=BG_CARD, pady=2)
+        sta_row3.pack(fill=tk.X)
+        tk.Label(sta_row3, text="Static IP:", width=12, anchor='w', font=FONT_UI, bg=BG_CARD).pack(side='left')
+        tk.Entry(sta_row3, textvariable=self.esp_sta_ip_var, width=26, font=FONT_UI, bg=BG_INPUT).pack(side='left', padx=4)
+        tk.Label(sta_row3, text="(use DHCP or IP)", font=FONT_SMALL, fg=FG_SECONDARY, bg=BG_CARD).pack(side='left', padx=4)
 
-        sta_note = tk.Label(self.sta_frame, text="* Fail-safe: ESP falls back to SoftAP (ESP-01S_Bridge) if router unreachable in 20s.",
-                            font=("Arial", 8, "italic"), fg="#0055aa")
-        sta_note.pack(anchor='w', padx=4, pady=(2, 4))
+        sta_note = tk.Label(
+            self.sta_frame,
+            text="* Fail-safe: ESP falls back to SoftAP (ESP-01S_Bridge) if router is unreachable for 20s.",
+            font=FONT_SMALL_ITALIC, fg=FG_ACCENT, bg=BG_CARD
+        )
+        sta_note.pack(anchor='w', pady=(2, 2))
 
         # 3. PHY & RF Power Settings
-        phy_frame = tk.LabelFrame(pad_frame, text=" PHY Mode & RF Power ", font=("Arial", 9, "bold"))
-        phy_frame.pack(fill=tk.X, pady=6)
+        phy_frame = self._make_card(parent, "PHY Mode & RF Power", padx=8, pady=5)
+        phy_frame.pack(fill=tk.X, pady=(0, 6))
 
-        p_row1 = tk.Frame(phy_frame, padx=6, pady=4)
+        p_row1 = tk.Frame(phy_frame, bg=BG_CARD, pady=2)
         p_row1.pack(fill=tk.X)
-        tk.Label(p_row1, text="PHY Mode:", width=12, anchor='w').pack(side='left')
+        tk.Label(p_row1, text="PHY Mode:", width=12, anchor='w', font=FONT_UI, bg=BG_CARD).pack(side='left')
         phy_combo = ttk.Combobox(p_row1, values=[
             '11N (802.11n - Lowest Latency)',
             '11G (802.11g - 54 Mbps)',
             '11B (802.11b - Long Range)'
-        ], textvariable=self.esp_phy_mode_var, width=32, state='readonly')
+        ], textvariable=self.esp_phy_mode_var, width=32, state='readonly', font=FONT_UI)
         phy_combo.pack(side='left', padx=4)
 
-        p_row2 = tk.Frame(phy_frame, padx=6, pady=4)
+        p_row2 = tk.Frame(phy_frame, bg=BG_CARD, pady=2)
         p_row2.pack(fill=tk.X)
-        tk.Label(p_row2, text="RF TX Power:", width=12, anchor='w').pack(side='left')
+        tk.Label(p_row2, text="RF TX Power:", width=12, anchor='w', font=FONT_UI, bg=BG_CARD).pack(side='left')
         pwr_combo = ttk.Combobox(p_row2, values=[
             '20.5 dBm (Max SNR - 82)',
             '17.0 dBm (High - 68)',
             '13.0 dBm (Medium - 52)',
             '10.0 dBm (Low - 40)'
-        ], textvariable=self.esp_tx_power_var, width=32, state='readonly')
+        ], textvariable=self.esp_tx_power_var, width=32, state='readonly', font=FONT_UI)
         pwr_combo.pack(side='left', padx=4)
 
-        # 4. Action Buttons
-        btn_frame = tk.Frame(pad_frame, pady=8)
-        btn_frame.pack(fill=tk.X)
+        btn_row = tk.Frame(phy_frame, bg=BG_CARD, pady=4)
+        btn_row.pack(fill=tk.X, pady=(4, 0))
+        apply_btn = self._make_btn(
+            btn_row, "Apply to ESP & Reboot", self.apply_esp_settings,
+            kind="primary", font=FONT_UI_BOLD, padx=12, pady=3
+        )
+        apply_btn.pack(side='left')
 
-        apply_btn = tk.Button(btn_frame, text="Apply to ESP & Reboot", bg="#007acc", fg="white",
-                              font=("Arial", 9, "bold"), command=self.apply_esp_settings, padx=10, pady=4)
-        apply_btn.pack(side='left', padx=4)
+        reset_btn = self._make_btn(
+            btn_row, "Factory Reset ESP", self.factory_reset_esp,
+            kind="danger", font=FONT_SMALL_BOLD, padx=10, pady=3
+        )
+        reset_btn.pack(side='right')
 
-        reset_btn = tk.Button(btn_frame, text="Factory Reset ESP", bg="#cc3333", fg="white",
-                              font=("Arial", 9), command=self.factory_reset_esp, padx=8, pady=4)
-        reset_btn.pack(side='left', padx=6)
+        # 4. Over-The-Air (OTA) Firmware Flashing
+        ota_frame = self._make_card(parent, "Wireless Firmware Update (OTA)", padx=8, pady=5)
+        ota_frame.pack(fill=tk.X, pady=(0, 2))
 
-        # 5. Over-The-Air (OTA) Firmware Flashing
-        ota_frame = tk.LabelFrame(pad_frame, text=" Wireless Firmware Update (OTA) ", font=("Arial", 9, "bold"))
-        ota_frame.pack(fill=tk.X, pady=(6, 2))
-
-        ota_row1 = tk.Frame(ota_frame, padx=4, pady=2)
+        ota_row1 = tk.Frame(ota_frame, bg=BG_CARD, pady=2)
         ota_row1.pack(fill=tk.X)
 
-        self.ota_reset_btn = tk.Button(ota_row1, text="Use Embedded", font=("Arial", 8), command=self.reset_ota_to_embedded, padx=5, pady=1)
+        self.ota_reset_btn = self._make_btn(
+            ota_row1, "Use Embedded", self.reset_ota_to_embedded,
+            kind="secondary", font=FONT_SMALL, padx=6, pady=1
+        )
         self.ota_reset_btn.pack(side='right', padx=(2, 0))
 
-        self.ota_select_btn = tk.Button(ota_row1, text="Select .bin...", font=("Arial", 8), command=self.select_ota_file, padx=5, pady=1)
+        self.ota_select_btn = self._make_btn(
+            ota_row1, "Select .bin...", self.select_ota_file,
+            kind="secondary", font=FONT_SMALL, padx=6, pady=1
+        )
         self.ota_select_btn.pack(side='right', padx=2)
 
-        self.ota_file_label = tk.Label(ota_row1, text=self._get_ota_display_name(), font=("Arial", 8, "bold"), fg="#0055aa", anchor='w')
+        self.ota_file_label = tk.Label(
+            ota_row1, text=self._get_ota_display_name(),
+            font=FONT_SMALL_BOLD, fg=FG_ACCENT, bg=BG_CARD, anchor='w'
+        )
         self.ota_file_label.pack(side='left', fill=tk.X, expand=True, padx=(2, 4))
 
-        ota_row2 = tk.Frame(ota_frame, padx=4, pady=2)
+        ota_row2 = tk.Frame(ota_frame, bg=BG_CARD, pady=2)
         ota_row2.pack(fill=tk.X)
         self.ota_progress = ttk.Progressbar(ota_row2, orient='horizontal', mode='determinate')
         self.ota_progress.pack(side='left', fill=tk.X, expand=True, padx=(2, 4))
-        self.ota_status_lbl = tk.Label(ota_row2, textvariable=self.ota_status_var, font=("Arial", 8), width=18, anchor='e')
+        self.ota_status_lbl = tk.Label(
+            ota_row2, textvariable=self.ota_status_var,
+            font=FONT_SMALL, fg=FG_SECONDARY, bg=BG_CARD, width=18, anchor='e'
+        )
         self.ota_status_lbl.pack(side='right', padx=(0, 2))
 
-        ota_row3 = tk.Frame(ota_frame, padx=4, pady=2)
-        ota_row3.pack(fill=tk.X, pady=(2, 4))
-        self.ota_flash_btn = tk.Button(ota_row3, text="⚡ Upload OTA", font=("Arial", 9, "bold"), bg="#007acc", fg="white", command=self.start_ota_upload, padx=12, pady=2)
-        self.ota_flash_btn.pack(fill=tk.X, padx=2)
+        ota_row3 = tk.Frame(ota_frame, bg=BG_CARD, pady=2)
+        ota_row3.pack(fill=tk.X, pady=(2, 2))
+        self.ota_flash_btn = self._make_btn(
+            ota_row3, "Upload Firmware Over-The-Air (OTA)", self.start_ota_upload,
+            kind="primary", font=FONT_UI_BOLD, padx=12, pady=3
+        )
+        self.ota_flash_btn.pack(fill=tk.X)
 
         self.on_esp_mode_change()
 
     def _get_ota_display_name(self):
-        """Return human-readable firmware source name."""
         if self.ota_is_embedded_var.get():
             emb = get_embedded_firmware_path()
             if emb and os.path.exists(emb):
@@ -610,7 +1100,6 @@ class TuningBridgeApp:
         return "No file selected"
 
     def select_ota_file(self):
-        """Prompt user to select custom .bin firmware file."""
         file_path = filedialog.askopenfilename(
             title="Select ESP Firmware Binary",
             filetypes=[("ESP Firmware Binary", "*.bin"), ("All Files", "*.*")]
@@ -619,22 +1108,19 @@ class TuningBridgeApp:
             self.ota_firmware_path_var.set(file_path)
             self.ota_is_embedded_var.set(False)
             if hasattr(self, 'ota_file_label'):
-                self.ota_file_label.config(text=self._get_ota_display_name(), fg="#333333")
+                self.ota_file_label.config(text=self._get_ota_display_name(), fg=FG_PRIMARY)
             self.logger.info(f"Selected custom OTA firmware: {file_path}", extra={"category": log_helpers.SYS})
 
     def reset_ota_to_embedded(self):
-        """Reset OTA target to the embedded firmware binary."""
         self.ota_is_embedded_var.set(True)
         self.ota_firmware_path_var.set("")
         if hasattr(self, 'ota_file_label'):
-            self.ota_file_label.config(text=self._get_ota_display_name(), fg="#0055aa")
+            self.ota_file_label.config(text=self._get_ota_display_name(), fg=FG_ACCENT)
         self.logger.info("Reset OTA firmware to embedded default.", extra={"category": log_helpers.SYS})
 
     def start_ota_upload(self):
-        """Initiate wireless OTA firmware flashing to ESP."""
         host = self.esp_host_var.get().strip() or '192.168.4.1'
 
-        # Resolve firmware source
         if self.ota_is_embedded_var.get():
             fw_path = get_embedded_firmware_path()
             if not fw_path or not os.path.isfile(fw_path):
@@ -658,12 +1144,10 @@ class TuningBridgeApp:
         ):
             return
 
-        # Stop active bridge engine to prevent supervisor reconnect / heartbeat collisions on Port 24
         if self.engine:
             self.logger.info("Stopping active serial bridge to dedicate Port 24 to OTA...", extra={"category": log_helpers.SYS})
             self._stop_bridge()
 
-        # Disable buttons and start progress
         self.ota_flash_btn.config(state='disabled')
         if hasattr(self, 'ota_select_btn'):
             self.ota_select_btn.config(state='disabled')
@@ -707,14 +1191,12 @@ class TuningBridgeApp:
         threading.Thread(target=_do_ota, daemon=True).start()
 
     def _auto_restart_bridge_after_ota(self, host=None):
-        """Wait 2 seconds following OTA update and automatically start the bridge."""
         def _wait_and_start():
             self.logger.info("Waiting 2.0s for ESP reboot...", extra={"category": log_helpers.SYS})
             time.sleep(2.0)
 
             def _do_start():
                 if not self.engine:
-                    # If COM port is not connected yet, auto-setup CNG1 virtual port pair
                     if not self.mapped_port:
                         if self.port_mode.get() == 'cng':
                             try:
@@ -725,8 +1207,8 @@ class TuningBridgeApp:
                                     self.created_cng = created
                                     self.use_com0com = True
                                     self.connected_to_com = True
-                                    self.connect_btn.config(text="Disconnect COM", bg="orange")
-                                    self.port_info.config(text=f"{port} created, start the bridge to use it.")
+                                    self.connect_btn.config(text="Disconnect COM", bg=ACCENT_AMBER, activebackground=ACCENT_AMBER_ACTIVE)
+                                    self.port_info.config(text=f"Port: {port} ⇄ CNG1 (Ready — Start bridge to use)")
                                     self.logger.info(f"System Ready. CNCB{n} mapped to {port}", extra={"category": log_helpers.PORT})
                                     self.update_settings_window()
                             except Exception as e:
@@ -742,19 +1224,17 @@ class TuningBridgeApp:
         threading.Thread(target=_wait_and_start, daemon=True).start()
 
     def on_esp_mode_change(self):
-        """Toggle between SoftAP and Station parameter frames."""
         if not hasattr(self, 'ap_frame') or not hasattr(self, 'sta_frame'):
             return
         mode = self.esp_wifi_mode_var.get()
         if mode == 'STA':
             self.ap_frame.pack_forget()
-            self.sta_frame.pack(fill=tk.X, padx=6, pady=4)
+            self.sta_frame.pack(fill=tk.X, pady=4)
         else:
             self.sta_frame.pack_forget()
-            self.ap_frame.pack(fill=tk.X, padx=6, pady=4)
+            self.ap_frame.pack(fill=tk.X, pady=4)
 
     def _on_sta_ssid_selected(self, event=None):
-        """Clean up decorated combobox selection (e.g. 'SSID  (-55 dBm, WPA2)') into raw SSID."""
         val = self.esp_sta_ssid_var.get()
         if hasattr(self, '_scanned_ssids_map') and val in self._scanned_ssids_map:
             self.esp_sta_ssid_var.set(self._scanned_ssids_map[val])
@@ -763,7 +1243,6 @@ class TuningBridgeApp:
             self.esp_sta_ssid_var.set(raw_ssid)
 
     def scan_wifi_networks(self):
-        """Trigger ESP to scan surrounding 2.4GHz Wi-Fi networks and populate the combobox."""
         host = self.esp_host_var.get().strip() or '192.168.4.1'
 
         if hasattr(self, 'scan_wifi_btn') and self.scan_wifi_btn.winfo_exists():
@@ -783,7 +1262,7 @@ class TuningBridgeApp:
 
             def _update_ui():
                 if hasattr(self, 'scan_wifi_btn') and self.scan_wifi_btn.winfo_exists():
-                    self.scan_wifi_btn.config(state='normal', text="🔍 Scan")
+                    self.scan_wifi_btn.config(state='normal', text="Scan Networks")
 
                 if not hasattr(self, 'sta_ssid_combo') or not self.sta_ssid_combo.winfo_exists():
                     return
@@ -814,7 +1293,6 @@ class TuningBridgeApp:
         threading.Thread(target=_do_scan, daemon=True).start()
 
     def discover_esp_bridge(self):
-        """Broadcast a UDP discovery packet to locate ESP bridges on the network."""
         def _do_discover():
             self.logger.info("Broadcasting UDP discovery beacon (port 2424)...", extra={"category": log_helpers.SYS})
             bridges = discover_esp(timeout=1.5)
@@ -823,7 +1301,11 @@ class TuningBridgeApp:
                 mac = bridges[0].get('mac', 'N/A')
                 mode = bridges[0].get('mode', 'UNKNOWN')
                 phy = bridges[0].get('phy', '11N')
-                self.logger.info(f"Discovered ESP Bridge at {found_ip} (MAC: {mac}, Mode: {mode}, PHY: {phy})", extra={"category": log_helpers.SYS})
+                ver = bridges[0].get('ver', '5.0')
+                self.logger.info(
+                    f"Discovered ESP Bridge v{ver} at {found_ip} (MAC: {mac}, Mode: {mode}, PHY: {phy})",
+                    extra={"category": log_helpers.SYS}
+                )
                 if found_ip:
                     self.root.after(0, lambda ip=found_ip: self.esp_host_var.set(ip))
             else:
@@ -832,7 +1314,6 @@ class TuningBridgeApp:
         threading.Thread(target=_do_discover, daemon=True).start()
 
     def query_esp_settings(self):
-        """Query unified system and configuration data from ESP and populate GUI fields."""
         def _do_query():
             host = self.esp_host_var.get().strip() or '192.168.4.1'
             self.logger.info(f"Querying ESP system & configuration from {host}:24...", extra={"category": log_helpers.SYS})
@@ -858,7 +1339,6 @@ class TuningBridgeApp:
         threading.Thread(target=_do_query, daemon=True).start()
 
     def _handle_esp_status(self, cfg):
-        """Update GUI variables from ESP +STATUS dictionary and trigger UI refresh."""
         def _update_ui():
             esp_ver = cfg.get('VER', 'Unknown')
             self.esp_firmware_ver_var.set(esp_ver)
@@ -871,7 +1351,7 @@ class TuningBridgeApp:
             elif mode in ('AP', 'STA'):
                 self.esp_wifi_mode_var.set(mode)
 
-            phy = cfg.get('PHY', '11G').upper()
+            phy = cfg.get('PHY', '11N').upper()
             for val in ['11N (802.11n - Lowest Latency)', '11G (802.11g - 54 Mbps)', '11B (802.11b - Long Range)']:
                 if phy in val:
                     self.esp_phy_mode_var.set(val)
@@ -903,7 +1383,6 @@ class TuningBridgeApp:
         self.root.after(0, _update_ui)
 
     def apply_esp_settings(self):
-        """Send PHY and Wi-Fi mode/credentials to ESP, save to EEPROM, and restart ESP."""
         def _do_apply():
             host = self.esp_host_var.get().strip() or '192.168.4.1'
             self.logger.info(f"Applying settings to ESP ({host}:24)...", extra={"category": log_helpers.SYS})
@@ -917,7 +1396,6 @@ class TuningBridgeApp:
                 except Exception as e:
                     return f"ERR {e}"
 
-            # 1. Parse PHY mode and TX power
             phy_raw = self.esp_phy_mode_var.get()
             phy_code = '11N'
             if '11B' in phy_raw:
@@ -936,7 +1414,6 @@ class TuningBridgeApp:
             res1 = _send_cmd(phy_cmd)
             self.logger.info(f"Set PHY: {res1}", extra={"category": log_helpers.SYS})
 
-            # 2. Wi-Fi mode & parameters
             mode = self.esp_wifi_mode_var.get()
             if mode == 'STA':
                 ssid = self.esp_sta_ssid_var.get().strip()
@@ -945,7 +1422,6 @@ class TuningBridgeApp:
                 if not ssid:
                     self.logger.error("STA SSID cannot be empty!", extra={"category": log_helpers.ERR})
                     return
-                # Strip decorators if user didn't trigger selection event
                 if hasattr(self, '_scanned_ssids_map') and ssid in self._scanned_ssids_map:
                     ssid = self._scanned_ssids_map[ssid]
                 elif "  (" in ssid:
@@ -976,11 +1452,9 @@ class TuningBridgeApp:
                 res3 = _send_cmd("SET_WIFI_MODE AP")
                 self.logger.info(f"Set Wi-Fi Mode AP: {res3}", extra={"category": log_helpers.SYS})
 
-            # 3. Save config
             res4 = _send_cmd("SAVE_CONFIG")
             self.logger.info(f"Save Config: {res4}", extra={"category": log_helpers.SYS})
 
-            # 4. Reboot ESP
             res5 = _send_cmd("RESTART")
             self.logger.info(f"Restarting ESP: {res5}", extra={"category": log_helpers.SYS})
             self.logger.info("ESP is rebooting. If switching to STA mode, ensure your PC joins the same Wi-Fi router.", extra={"category": log_helpers.SYS})
@@ -988,7 +1462,6 @@ class TuningBridgeApp:
         threading.Thread(target=_do_apply, daemon=True).start()
 
     def factory_reset_esp(self):
-        """Send FACTORY_RESET to restore ESP EEPROM to defaults and reboot."""
         if not messagebox.askyesno("Factory Reset", "Are you sure you want to restore the ESP to factory default settings?"):
             return
 
@@ -1007,7 +1480,6 @@ class TuningBridgeApp:
         threading.Thread(target=_do_reset, daemon=True).start()
 
     def close_settings_window(self):
-        """Hide the settings window rather than destroying it for instant re-opening."""
         if self.settings_window:
             try:
                 if tk.Toplevel.winfo_exists(self.settings_window):
@@ -1016,16 +1488,15 @@ class TuningBridgeApp:
                 self.settings_window = None
 
     def update_settings_window(self):
-        """Sync settings window widgets with current application state."""
         if not self.settings_window or not tk.Toplevel.winfo_exists(self.settings_window):
             return
 
         try:
             if hasattr(self, 'port_status_label'):
                 if self.connected_to_com and self.mapped_port:
-                    self.port_status_label.config(text=f"Connected: {self.mapped_port}")
+                    self.port_status_label.config(text=f"Connected: {self.mapped_port}", fg=ACCENT_GREEN)
                 else:
-                    self.port_status_label.config(text="Current port: Not connected")
+                    self.port_status_label.config(text="Current port: Not connected", fg=FG_ACCENT)
             if hasattr(self, 'log_file_label'):
                 self.log_file_label.config(text=self.log_file_path or "No file selected")
             if hasattr(self, 'parity_menu'):
@@ -1069,7 +1540,6 @@ class TuningBridgeApp:
             pass
 
     def _sync_live_engine_settings(self):
-        """Push current GUI COM policy/baud settings to the running BridgeEngine without needing a restart."""
         if not self.engine or not hasattr(self.engine, 'update_settings'):
             return
         policy = self.com_setting_policy.get()
@@ -1100,11 +1570,10 @@ class TuningBridgeApp:
             self.logger.debug(f"Live engine settings sync error: {e}")
 
     # =========================================================================
-    # Logging
+    # Logging & Telemetry Queue Processing
     # =========================================================================
 
     def browse_log_file(self):
-        """Prompt the user to choose a log file path."""
         path = filedialog.asksaveasfilename(defaultextension='.log', filetypes=[('Log files', '*.log'), ('All files', '*.*')])
         if path:
             self.log_file_path = path
@@ -1114,7 +1583,6 @@ class TuningBridgeApp:
             self.update_settings_window()
 
     def toggle_file_logging(self):
-        """Enable or disable file logging based on the checkbox state."""
         enabled = self.file_logging_var.get()
         if enabled and self.log_file_path:
             if not self.file_handler:
@@ -1127,7 +1595,6 @@ class TuningBridgeApp:
             messagebox.showwarning("Log file", "Please choose a log file path before enabling file logging.")
             self.file_logging_var.set(False)
         else:
-            # disable
             if self.file_handler:
                 try:
                     self.logger.removeHandler(self.file_handler)
@@ -1138,7 +1605,6 @@ class TuningBridgeApp:
             self.logger.info("File logging disabled", extra={"category": log_helpers.SYS})
 
     def clear_sys_log(self):
-        """Clear the System & Event log area."""
         try:
             if hasattr(self, 'sys_log_area') and tk.Text.winfo_exists(self.sys_log_area):
                 self.sys_log_area.config(state='normal')
@@ -1148,7 +1614,6 @@ class TuningBridgeApp:
             pass
 
     def clear_data_log(self):
-        """Clear the Data Traffic log area."""
         try:
             if hasattr(self, 'data_log_area') and tk.Text.winfo_exists(self.data_log_area):
                 self.data_log_area.config(state='normal')
@@ -1157,8 +1622,12 @@ class TuningBridgeApp:
         except Exception:
             pass
 
+    def _on_engine_telemetry(self, tel: dict):
+        """Thread-safe callback storing the latest ULL-RUDP telemetry snapshot."""
+        self._latest_telemetry = tel
+
     def process_log_queue(self):
-        """Drain the log queue and append messages to respective log areas in batches."""
+        """Drain the log queue and update telemetry & log panes on the main UI thread."""
         try:
             sys_chunks = []
             data_chunks = []
@@ -1168,7 +1637,6 @@ class TuningBridgeApp:
                 except queue.Empty:
                     break
 
-                # Support both legacy string messages and payload dicts
                 if isinstance(item, dict):
                     msg = item.get('msg', '')
                     category = item.get('category')
@@ -1179,7 +1647,6 @@ class TuningBridgeApp:
                 else:
                     sys_chunks.append(str(item))
 
-            # 1. Update System & Event Log Pane
             if sys_chunks and hasattr(self, 'sys_log_area') and tk.Text.winfo_exists(self.sys_log_area):
                 combined_sys = "".join(sys_chunks)
                 self.sys_log_area.config(state='normal')
@@ -1194,31 +1661,54 @@ class TuningBridgeApp:
                     self.sys_log_area.see(tk.END)
                 self.sys_log_area.config(state='disabled')
 
-            # 2. Update Data Traffic Log Pane
             if data_chunks and hasattr(self, 'data_log_area') and tk.Text.winfo_exists(self.data_log_area):
+                if len(data_chunks) > 40:
+                    data_chunks = data_chunks[-40:]
                 combined_data = "".join(data_chunks)
                 self.data_log_area.config(state='normal')
                 self.data_log_area.insert(tk.END, combined_data)
                 try:
                     line_count = int(float(self.data_log_area.index('end-1c')))
-                    if line_count > 5000:
-                        self.data_log_area.delete('1.0', f'{line_count - 4000}.0')
+                    if line_count > 1500:
+                        self.data_log_area.delete('1.0', f'{line_count - 1000}.0')
                 except Exception:
                     pass
                 if getattr(self, 'data_autoscroll_var', None) is None or self.data_autoscroll_var.get():
                     self.data_log_area.see(tk.END)
                 self.data_log_area.config(state='disabled')
+
+            # Refresh ULL-RUDP live telemetry bar
+            if hasattr(self, 'telemetry_label') and self.telemetry_label.winfo_exists():
+                if self.engine and self.engine.is_connected():
+                    t = self.engine.get_telemetry()
+                    last_ms = t['last_rtt_ms']
+                    avg_ms = t['avg_rtt_ms']
+                    max_ms = t['max_rtt_ms']
+                    fec = t['fec_recoveries']
+                    retries = t['arq_retries']
+                    color = ACCENT_GREEN if avg_ms < 20.0 else (ACCENT_AMBER if avg_ms < 40.0 else ACCENT_RED)
+                    self.telemetry_label.config(
+                        text=(
+                            f"UDP Active | RTT: {last_ms:4.1f} ms "
+                            f"(Avg: {avg_ms:4.1f} ms, Max: {max_ms:4.1f} ms) | "
+                            f"FEC: {fec} | Fast-ARQ: {retries}"
+                        ),
+                        fg=color
+                    )
+                elif self.engine:
+                    self.telemetry_label.config(text="UDP Telemetry: Handshaking with ESP...", fg=ACCENT_AMBER)
+                else:
+                    self.telemetry_label.config(text="UDP Telemetry: Standby", fg=FG_SECONDARY)
         except Exception:
             pass
 
         try:
             if hasattr(self, 'root') and self.root and tk.Tk.winfo_exists(self.root):
-                self.root.after(50, self.process_log_queue)
+                self.root.after(100, self.process_log_queue)
         except Exception:
             pass
 
     def log(self, msg):
-        """Direct-write a message to the system log area (used as callback by BridgeEngine)."""
         try:
             target = getattr(self, 'sys_log_area', getattr(self, 'log_area', None))
             if target and tk.Text.winfo_exists(target):
@@ -1234,12 +1724,10 @@ class TuningBridgeApp:
     # =========================================================================
 
     def _get_parity_code(self):
-        """Convert the GUI parity selection to a serial parity code letter."""
         mapping = {'None': 'N', 'Even': 'E', 'Odd': 'O'}
         return mapping.get(self.com_parity_option.get(), 'N')
 
     def _get_bytesize_code(self):
-        """Convert the GUI bytesize selection to an integer supported by ESP (5..8)."""
         try:
             val = int(self.com_bytesize_option.get())
             return val if val in (5, 6, 7, 8) else 8
@@ -1247,7 +1735,6 @@ class TuningBridgeApp:
             return 8
 
     def _get_stopbits_code(self):
-        """Convert the GUI stop bits selection to a numeric value supported by ESP (1 or 2)."""
         try:
             val = int(float(self.com_stopbits_option.get()))
             return val if val in (1, 2) else 1
@@ -1255,7 +1742,6 @@ class TuningBridgeApp:
             return 1
 
     def _get_baud_range(self):
-        """Return the (low, high) baud range from the GUI entries, clamped to ESP limits."""
         try:
             low = int(self.baud_min_var.get())
             high = int(self.baud_max_var.get())
@@ -1268,7 +1754,6 @@ class TuningBridgeApp:
             return (1200, 115200)
 
     def _get_baud_force(self):
-        """Return the forced baud rate from the GUI entry, validated against ESP limits."""
         try:
             val = int(self.force_baud_var.get())
             return val if (ESP_BAUD_MIN <= val <= ESP_BAUD_MAX) else 9600
@@ -1276,7 +1761,6 @@ class TuningBridgeApp:
             return 9600
 
     def _get_whitelist_default_baud(self):
-        """Return the default baud rate for whitelist mode, validated against ESP limits."""
         try:
             val = int(self.whitelist_default_baud_var.get())
             return val if (ESP_BAUD_MIN <= val <= ESP_BAUD_MAX) else 9600
@@ -1284,7 +1768,6 @@ class TuningBridgeApp:
             return 9600
 
     def _get_whitelist_parity(self):
-        """Return the set of allowed parity codes from the whitelist checkboxes."""
         mapping = {'None': 'N', 'Even': 'E', 'Odd': 'O'}
         return {
             mapping[key]
@@ -1293,7 +1776,6 @@ class TuningBridgeApp:
         }
 
     def _get_whitelist_bytesize(self):
-        """Return the set of allowed byte sizes from the whitelist checkboxes."""
         return {
             int(key)
             for key, var in self.whitelist_bytesize_vars.items()
@@ -1301,7 +1783,6 @@ class TuningBridgeApp:
         }
 
     def _get_whitelist_stopbits(self):
-        """Return the set of allowed stop bits from the whitelist checkboxes."""
         return {
             int(key)
             for key, var in self.whitelist_stopbits_vars.items()
@@ -1313,7 +1794,6 @@ class TuningBridgeApp:
     # =========================================================================
 
     def connect_to_com(self):
-        """Handle the Connect/Disconnect button click."""
         if self.connected_to_com:
             self.disconnect_com()
             return
@@ -1328,9 +1808,8 @@ class TuningBridgeApp:
             self.update_settings_window()
 
     def _connect_cng_port(self):
-        """Attempt to create/verify the CNG1 virtual port via com0com asynchronously."""
         self.connect_btn.config(state='disabled', text="Connecting...")
-        self.port_info.config(text="Setting up virtual CNG1 port...")
+        self.port_info.config(text="Setting up virtual CNG1 port...", fg=ACCENT_AMBER)
         self.logger.info("Requested: Ensure CNG1 (com0com) mapping", extra={"category": log_helpers.PORT})
 
         def _do_connect():
@@ -1343,8 +1822,8 @@ class TuningBridgeApp:
             def _done():
                 self.connect_btn.config(state='normal')
                 if not (n and port):
-                    self.connect_btn.config(text="Connect to COM", bg=self.root.cget('bg'))
-                    self.port_info.config(text="Port: Not connected")
+                    self.connect_btn.config(text="Connect to COM", bg=ACCENT_BLUE, activebackground=ACCENT_BLUE_ACTIVE)
+                    self.port_info.config(text="Port: Not connected", fg=FG_ACCENT)
                     self._show_cng_error()
                     return
 
@@ -1353,8 +1832,8 @@ class TuningBridgeApp:
                 self.created_cng = created
                 self.use_com0com = True
                 self.connected_to_com = True
-                self.connect_btn.config(text="Disconnect COM", bg="orange")
-                self.port_info.config(text=f"{port} created, start the bridge to use it.")
+                self.connect_btn.config(text="Disconnect COM", bg=ACCENT_AMBER, activebackground=ACCENT_AMBER_ACTIVE)
+                self.port_info.config(text=f"Port: {port} ⇄ CNG1 (Ready — Start bridge to use)", fg=ACCENT_GREEN)
                 self.logger.info(f"System Ready. CNCB{n} mapped to {port} (created_now={created})", extra={"category": log_helpers.PORT})
                 self.update_settings_window()
 
@@ -1364,7 +1843,6 @@ class TuningBridgeApp:
         return True
 
     def _show_cng_error(self):
-        """Display the appropriate error dialog when CNG1 setup fails."""
         err = getattr(port_manager, 'last_error', None)
         if err:
             self.logger.error(f"Could not create/verify CNG1: {err}", extra={"category": log_helpers.ERR})
@@ -1374,9 +1852,6 @@ class TuningBridgeApp:
             messagebox.showerror("Error", "Could not verify or create CNG1 port. Check logs for details.")
 
     def _connect_existing_port(self):
-        """Use a user-selected existing COM port.
-        Returns True on success, False on failure.
-        """
         com = self.selected_com.get()
         if not com:
             messagebox.showwarning("Select port", "Please select an existing COM port from the list.")
@@ -1386,18 +1861,17 @@ class TuningBridgeApp:
         self.created_cng = False
         self.use_com0com = False
         self.connected_to_com = True
-        self.connect_btn.config(text="Disconnect COM", bg="orange")
+        self.connect_btn.config(text="Disconnect COM", bg=ACCENT_AMBER, activebackground=ACCENT_AMBER_ACTIVE)
         self.logger.info(f"Using existing COM port: {com}", extra={"category": log_helpers.PORT})
-        self.port_info.config(text=f"Using existing port: {com}")
+        self.port_info.config(text=f"Using existing port: {com}", fg=ACCENT_GREEN)
         return True
 
     def disconnect_com(self):
-        """Stop the bridge engine and release the COM port."""
         if self.engine:
             eng = self.engine
             self.engine = None
             eng.stop()
-            self.btn.config(text="START BRIDGE", bg="green")
+            self.btn.config(text="START BRIDGE", bg=ACCENT_GREEN, activebackground=ACCENT_GREEN_ACTIVE)
             self.logger.info("Bridge stopped", extra={"category": log_helpers.SYS})
 
         if self.created_cng and self.pair_id:
@@ -1412,8 +1886,8 @@ class TuningBridgeApp:
         self.mapped_port = None
         self.use_com0com = True
         self.connected_to_com = False
-        self.connect_btn.config(text="Connect to COM", bg=self.root.cget('bg'))
-        self.port_info.config(text="Port: Not connected")
+        self.connect_btn.config(text="Connect to COM", bg=ACCENT_BLUE, activebackground=ACCENT_BLUE_ACTIVE)
+        self.port_info.config(text="Port: Not connected", fg=FG_ACCENT)
         self.update_settings_window()
 
     # =========================================================================
@@ -1421,14 +1895,12 @@ class TuningBridgeApp:
     # =========================================================================
 
     def toggle(self):
-        """Start or stop the bridge engine."""
         if not self.engine:
             self._start_bridge()
         else:
             self._stop_bridge()
 
     def _start_bridge(self):
-        """Validate state, build settings, and start the bridge engine."""
         if not self.mapped_port:
             messagebox.showerror("No Port", "No port selected. Press 'Connect to COM' or choose an existing port first.")
             return
@@ -1463,23 +1935,22 @@ class TuningBridgeApp:
             esp_host=target_esp_host,
             auto_discover=self.esp_auto_discover_var.get(),
             on_esp_discovered=lambda ip: self.root.after(0, lambda: self.esp_host_var.set(ip)),
-            on_esp_status=self._handle_esp_status
+            on_esp_status=self._handle_esp_status,
+            on_telemetry=self._on_engine_telemetry,
         )
         self.engine.start()
-        self.btn.config(text="STOP BRIDGE", bg="red")
-        self.logger.info(f"Bridge started (Target ESP: {target_esp_host})", extra={"category": log_helpers.SYS})
+        self.btn.config(text="STOP BRIDGE", bg=ACCENT_RED, activebackground=ACCENT_RED_ACTIVE)
+        self.logger.info(f"Bridge started (Target ESP: {target_esp_host}, Transport: ULL-RUDP)", extra={"category": log_helpers.SYS})
 
     def _stop_bridge(self):
-        """Stop the running bridge engine."""
         if self.engine:
             eng = self.engine
             self.engine = None
             eng.stop()
-            self.btn.config(text="START BRIDGE", bg="green")
+            self.btn.config(text="START BRIDGE", bg=ACCENT_GREEN, activebackground=ACCENT_GREEN_ACTIVE)
             self.logger.info("Bridge stopped", extra={"category": log_helpers.SYS})
 
     def reset_esp(self):
-        """Send a restart/reset command to the ESP in a background thread."""
         def _do_reset():
             if self.engine and hasattr(self.engine, 'is_connected') and self.engine.is_connected():
                 self.logger.info("Sending restart command to ESP...", extra={"category": log_helpers.SYS})
@@ -1504,7 +1975,6 @@ class TuningBridgeApp:
     # =========================================================================
 
     def on_exit(self):
-        """Handle window close: stop the bridge, clean up, and destroy the window."""
         try:
             self.disconnect_com()
         except Exception as e:

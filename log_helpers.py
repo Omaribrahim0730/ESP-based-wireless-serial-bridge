@@ -38,7 +38,6 @@ class CategoryFormatter(logging.Formatter):
         if not hasattr(record, 'category') or record.category is None:
             record.category = ''
 
-        # Fast local time formatting using the record's existing creation timestamp
         t = time.localtime(record.created)
         msec = int(record.msecs)
         ts = f"{t.tm_hour:02d}:{t.tm_min:02d}:{t.tm_sec:02d}.{msec:03d}"
