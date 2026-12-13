@@ -1,0 +1,367 @@
+================================================================================
+WIRELESS SERIAL BRIDGE (ULL-RUDP) — v6.x CHANGELOG
+================================================================================
+Format: Newest changes at the top. EVERY code, firmware, script, or config
+change MUST be logged here briefly — even when VERSION is not bumped.
+================================================================================
+
+[v6.9.4] - 2026-12-13
+- Clean Brief Logging, Color-Coded Data Traffic & Lightweight O(1) GUI/Graph
+  (`bridge_engine.py`, `core/com0com_parser.py`, `log_helpers.py`, `main_gui.py`,
+  `gui/settings_window.py`, `gui/telemetry_graph.py`, `tests/test_ultimate_bridge_suite.py`):
+  - **Clean System Logs & Setup Noise Suppression:** Demoted development/thread lifecycle scars
+    and raw PowerShell stdout lines (Low-Latency Wi-Fi & PC Hotspot) to `DEBUG`; condensed
+    connect, ESP boot status, UART switches, Wi-Fi/Hotspot toggles, and session health into
+    crisp single-line `INFO` summaries. Added a forensic quiet period (`_is_forensic_quiet_period()`)
+    that silences noisy WLAN/RTT/DUP warnings during disconnect, control commands, and the
+    initial 3 s connect warmup, and demoted isolated single `DUP_ACK`s to `DEBUG` (warning
+    only on real retry bursts `>= 4` in 5 s). Added a persisted `Verbose / Debug Logs` toggle
+    in **Settings -> Diagnostics** (`gui_settings.json`, default OFF) with thread-safe gating.
+  - **Color-Coded Data Traffic & 1-Click Pause:** Reformatted Data Traffic lines with aligned
+    visual arrows and distinct color tags — `TX ▸` (blue), `RX ◂` (green), and inline
+    `── UART <baud> <cfg> ──` framing markers (bold amber) whenever UART settings apply or
+    change. Added a 1-click `Pause` / `Resume (Paused)` button in the Data Traffic header that
+    disables per-packet hex formatting in `BridgeEngine.log_hex_traffic` (0% CPU when paused)
+    while tightening log caps (`300` Data lines / `800` System lines) and coalescing tagged
+    Tkinter inserts at 4 Hz (`250 ms`).
+  - **O(1) Oscilloscope-Style Latency Graph & Lighter Engine Telemetry:** Redesigned
+    `TelemetryGraphWindow` to run at 2 Hz (`500 ms`) with 0.5 s Min/Median/Max time bucketing
+    (`<= 120` points across 60 s = constant CPU regardless of packet rate), rendering a soft
+    shaded Min-Max jitter band, a crisp thin `1 px` (`2 px` on 4K) median baseline curve,
+    color-coded spike stems + peak dots (`>= 25 ms` amber, `>= 40 ms`/retried red), and
+    deduplicated forensic markers. Bounded `BridgeEngine._rtt_window` (`maxlen=1500`) with a
+    `0.35 s` sorted P99 cache and 4 Hz telemetry callback throttle, and skipped redundant
+    `telemetry_label.config()` redraws when text/color is unchanged.
+  - Added `test_b29_clean_logging_gui_pause_verbose_and_bucketed_graph` (47 tests total).
+  - Hardening fixes: preserved inline `DATA_UART` markers across >30-frame GUI bursts,
+    guarded `_fetch_boot_status_async()` VCC parsing with `VCC_BOOT`/`AP_CH` fallbacks,
+    capped spike-bucket jitter band ceiling & clamped rightmost bucket timestamp in
+    `TelemetryGraphWindow`, aligned Pause button colors to `BTN_SLATE_BG`/`BTN_SLATE_ACTIVE`,
+    cancelled `_log_poll_after_id` on exit, and removed duplicate file log filter.
+- Low-Latency Wi-Fi Intel PROSet & 2.4 GHz Lock Fixes (`wifi_tuning_mode.ps1`, `config.py`):
+  - Added `ZeroConfigService` (`Intel(R) PROSet/Wireless Zero Configuration Service`) to
+    `bg_services` backup/stop/restore (bench forensics proved `ZeroConfigService` continued
+    running private 100-135 ms off-channel scan bursts every ~50-65 s even when Windows
+    `autoconfig=no` was active).
+  - Fixed `lock_24ghz_band` ordering on Intel dual-band cards (`IEEE11nMode` -> `802.11n`
+    applied before `WirelessMode` -> `2.4GHz 802.11b/g` plus Intel-gated, bounds-checked
+    direct registry fallback) so `WirelessMode` no longer stays stuck on `Dual Band` (`34`).
+    Re-stops `ZeroConfigService` after `Restart-NetAdapter` and restores it cleanly even if
+    the backup file is missing (`StartType -eq 'Automatic'`).
+- Exact Frame-Bit & Idle-Aware TSR Drain (`esp_firmware/src/main.cpp`,
+  `tests/test_ultimate_bridge_suite.py`, `PROJECT_ARCHITECTURE_AND_AI_GUIDE.md`):
+  - Replaced hardcoded 12-bit TSR drain with `computeUartFrameBits()` (`1 + dataBits +
+    parityBit + stopBits`: `10` bits for `8N1`, `11` for `8E1`/`8O1`, `12` for `8E2`/`8O2`,
+    plus `50 us`), saving `5.56 ms` at 360 baud, `10 ms` at 200 baud, and `20 ms` at 100 baud.
+  - Added idle-aware TSR tracker (`markUartTxStarted()`, `updateUartTxTsrState()`) and
+    `hardwareTxFifoCount()` multi-byte drain estimation: switches complete in `0 us` when
+    TX is already idle, wait only the remaining microseconds mid-frame, and automatically
+    use the non-blocking state machine whenever `(SW ring + HW TX FIFO + TSR) > 5 ms`
+    (even at `2400..115200` baud).
+  - Bypassed Arduino-ESP8266 `HardwareSerial::flush()` in `applySerialConfig()` (discovered
+    on live bench silicon): `HardwareSerial::flush()` unconditionally calls
+    `delayMicroseconds(bit_length * 1e6 / baud + 1)` even when TX is idle (blocking `loop()`
+    50-100 ms at 100-200 baud and doubling TSR waits). Now polls `isHardwareTxFifoEmpty()`
+    directly only when `hadFifoData` is true.
+  - Updated `test_b07` to verify `0 us` idle switches, `8N1` (10-bit) vs `8E2` (12-bit)
+    scaling, partial remaining drain at `200` baud, and exact `360`/`300`/`100` baud timing.
+- Lowered Minimum Supported Baud Rate to `100` (`core/protocol.py`, `bridge_engine.py`,
+  `esp_firmware/src/main.cpp`, `tests/test_ultimate_bridge_suite.py`, docs):
+  - Lowered `ESP_BAUD_MIN` from `300` to `100` (within ESP8266 UART0 20-bit divider floor
+    of `77` baud) and updated the default GUI/engine/parser Whitelist `Min Baud` from
+    `1200` to `ESP_BAUD_MIN` (`100`) across `main_gui.py`, `gui/settings_window.py`,
+    `bridge_engine.py`, and `core/com0com_parser.py`.
+  - Updated ESP `validateAndApplyUartParams()` & UART RX coalescer floor to `100` baud,
+    scaled `BridgeEngine` TX stall watchdog with `ESP_BAUD_MIN`, and added `100` baud
+    (`120.05 ms` dynamic TSR drain) + `99` baud rejection tests in `test_b07`.
+- Dynamic Non-Blocking Low-Baud TSR Switch (`esp_firmware/src/main.cpp`,
+  `tests/test_ultimate_bridge_suite.py`, `PROJECT_ARCHITECTURE_AND_AI_GUIDE.md`):
+  - Replaced the 5 ms `delayMicroseconds()` TSR drain clamp with a dynamic non-blocking
+    baud-switch state machine (`servicePendingBaudSwitch()`, `computeTsrDrainDelayUs()`,
+    `isHardwareTxFifoEmpty()`) for in-session switches away from `< 2400 baud`
+    (e.g., 1200 baud, 360-baud KWP2000 fast-init `0x00`, 300 baud).
+  - For `tsrDrainDelayUs <= 5000 us` (`>= 2400 baud`), preserves the fast synchronous path;
+    for `> 5000 us`, returns immediately (`0 us` blocking in `loop()`), waits for hardware
+    TX FIFO empty + full unclamped `12 bit-times + 50 us`, pauses new-baud `PKT_DATA` in
+    `rxReorderBuf` (without triggering the 250 ms gap-skipper), suppresses old-baud K-line
+    RX echo when `UART_CTL_PURGE_RX` is requested, and emits `PKT_UART_ACK` once complete.
+  - Updated `test_b07_esp_tsr_drain_delay_and_low_baud_5ms_clamp` to verify fast sync bauds,
+    KWP2000 `360 -> 10400` with deferred `PURGE_RX`, mid-switch ARQ retry & Tier-1 FEC
+    recovery, and `300 -> 115200` with non-empty HW TX FIFO (>250 ms drain without premature
+    gap-skipping).
+  - Hardened the dynamic TSR state machine against 4 edge-case bugs (`esp_firmware/src/main.cpp`):
+    gated Tier-1 FEC (`diff == 1`) with `!baudSwitchPending` (recovering `d == 2` `prevData`
+    into `rxReorderBuf` without early UART writes), held `rxExpectedSeq` at `baudSwitchSeq`
+    until `finishPendingBaudSwitchNow()` completes (preventing premature `PKT_UART_ACK` or
+    early PC stale-RX guard clearing), paused the 250 ms gap-skipper during `baudSwitchPending`,
+    and gated idle `sampleVccRail()` + post-timeout `uartSetApplied` with `!baudSwitchPending`
+    / `udpSessionActive`.
+
+[v6.9.3 - post-bump additions] - 2026-12-11
+- Automated Quality & Anomaly Detection (`verify_release.py`, `bridge_engine.py`):
+  - Added `verify_release.py`: 4-gate pre-ship verifier checking Python syntax + AST safety
+    rules (`GetLastError`, `windll.kernel32`, `except`-var `UnboundLocalError`, optional `ruff`),
+    PowerShell AST syntax on all `.ps1` scripts, ESP8266 firmware build & `VERSION` parity,
+    and the full 46-test unit/native-C++ suite.
+  - Added End-of-Session Health Scorecard (`[HEALTH]`) to `BridgeEngine`: tracks `SeqSkips`,
+    `SerialDrops`, `OSStalls`, `SessionDrops`, and `IOErrors` in `get_telemetry()['health']`
+    and logs a concise 1-line `CLEAN` or `ANOMALIES` summary automatically when a session stops.
+
+[v6.9.3] - 2026-12-11
+- Full-Project Audit & Hardening Fixes across Firmware, Engine, Win32/WLAN, GUI & Scripts:
+  - `bridge_engine.py` & `core/win32_utils.py`:
+    - Fixed critical `UnboundLocalError: e` crash on `_connect_esp()` and removed accidental
+      `_wlan_diag.stop()` on transient session drops in `_supervise_esp_sessions()`.
+    - Switched `_kernel32` to `ctypes.WinDLL("kernel32", use_last_error=True)` and
+      `ctypes.get_last_error()` everywhere; added RAII `_OwnedEventHandle` to prevent TLS
+      Win32 Event handle leaks per exited worker thread.
+    - Fixed `_setup_com0com()` overlapped IOCTL timeout to call `CancelIoEx` + blocking
+      `GetOverlappedResult(..., True)` before freeing stack buffers; cancelled pending serial
+      writes (`_purge_serial_tx()`) before joining `SerialDeliveryThread` and closing `self.ser`.
+    - Made `_send_uart_set` and `heartbeat_thread` UART_SET resends atomic under `_udp_lock`;
+      caught socket `OSError` in `heartbeat_thread`/`on_app_connected`/`flush_buffers`; fixed
+      `_connect_esp()` sender IP filtering + per-attempt deadline; moved `_app_open=False`
+      3-wire auto-connect into `send_data()` (no longer misfires on raw com0com DSR=0 escapes);
+      added `_parser_lock`, fixed `_ser_tx_stalled` stale-log throttling, and released `_stop_lock`
+      before thread joins.
+  - `core/wlan_diag.py`:
+    - Added explicit 64-bit-safe `ctypes` `.argtypes`/`.restype` for all 7 `wlanapi.dll` APIs.
+    - Fixed Microsoft `WLAN_PHY_FRAME_STATISTICS` indices (`phy[9]` = `ullACKFailureCount`,
+      `phy[17]` = `ullFCSErrorCount`), `wlanReasonCode` byte offsets (`560` ACM / `576` MSM),
+      handle cleanup on `start()` exception, callback lifetime & lock ordering in `stop()`,
+      background 2 s snapshot caching (`get_cached_snapshot`), and `deque(maxlen=24)` events.
+  - `esp_firmware/src/main.cpp`:
+    - Fixed `uartTxSpace()` not to over-report capacity when `uartTxCount > 0` (eliminating
+      silent tail drops under heavy backpressure); buffered backpressured `diff == 0` packets
+      (including `PKT_UART_SET`) in `rxReorderBuf` so the 250 ms gap-skipper never skips them.
+    - Tracked `rxReorderGapSeq` so distinct sequence holes get a full 250 ms recovery window.
+    - Broke out of the TCP Port 24 ASCII command loop immediately when `OTA_START` enables
+      `isOtaMode` so pipelined binary bytes are never eaten as ASCII; drained oversized tokens
+      in `extractToken()`; validated `SET_PHY` into temporaries (including PHY/rate match);
+      restored full `wifi_set_user_sup_rate()` range on live `AUTO`; isolated runtime STA
+      watchdog via `activeWifiMode` and cleaned up failed fallback scans.
+  - `core/com0com_parser.py` & `core/esp_control.py`:
+    - Passed `suppress_setting_send` into baud/line handlers so startup `IOCTL` snapshots with
+      DSR=0 never flip `_app_open` back to `True`; applied full whitelist clamping in `__init__`.
+    - Closed UDP socket in `finally:` in `discover_esp()` and used UTF-8 encoding/decoding for
+      non-ASCII Wi-Fi SSIDs/passwords.
+  - `port_manager.py`:
+    - Stopped silently substituting v2 `setupc.exe` when v3 is requested; checked `last_error`
+      immediately after `install` and `list`/`remove`; added `timeout=30` + `stdin=DEVNULL` to
+      `run_setupc()`; tightened `PortName=CNG1(?=,|\s|$)` regex and escaped `-LiteralPath`.
+  - `wifi_tuning_mode.ps1` & `pc_hotspot_mode.ps1`:
+    - Fixed `$hotspotStateFile`/`$hotspotScriptFile` scope bug so `-Disable` properly re-enables
+      PC Hotspot after adapter restore; fixed `$stList` child-scope bug (`vendor_driver_reg`),
+      multi-adapter `Invoke-CimMethod` piping, reconnect-failure rollback, and `SMPS`/`PreferredBand`
+      backup tracking.
+    - Fixed `Await-WinRTOp`/`Await-WinRTAction` timeout enforcement, restored
+      `PeerlessTimeoutEnabled` in `Fail-HotspotEnable`, fixed `SetupDiCreateDeviceInfoW` `ref`
+      marshaling, wrapped WinRT hotspot setup in `try/catch`, and fixed `Get-HotspotIPv4` polling.
+  - `main_gui.py`, `gui/settings_window.py` & `build.bat`:
+    - Unified all non-admin UAC calls behind UTF-16LE Base64 `_run_elevated_powershell()` with
+      `try/catch` so nested quotes never fail and UAC Cancel returns exit code `1`.
+    - Fixed worker-thread Tkinter violations across `main_gui.py` and `settings_window.py`,
+      added shared network busy guards, validated STA/AP inputs before sending `SET_PHY`,
+      wrapped OTA upload and `toggle_file_logging` in `try/except`, and fixed `build.bat`
+      `%USERPROFILE%` + quoted `%PIO_CMD%` invocation.
+
+[v6.9.2] - 2026-12-11
+- Slow-HDD Mitigations & Realtek/Legacy Wi-Fi `stats_supported` Guard (`core/win32_utils.py`,
+  `core/wlan_diag.py`, `bridge_engine.py`, `gui/telemetry_graph.py`, `main_gui.py`):
+  - Added `protect_process_from_paging()` / `release_execution_state()` in `core/win32_utils.py`
+    (called on bridge start/stop): pins the bridge working set in RAM via
+    `SetProcessWorkingSetSizeEx(QUOTA_LIMITS_HARDWS_MIN_ENABLE)` to prevent slow-HDD
+    pagefile swaps, disables Windows 10/11 background EcoQoS throttling
+    (`ProcessPowerThrottling`), and locks `ES_SYSTEM_REQUIRED` to deter idle OS disk bursts.
+  - Converted GUI File Logging (`main_gui.py`) to a non-blocking `QueueHandler` +
+    `QueueListener` (4096-record drop-on-full queue) so slow disk writes never block
+    bridge I/O threads or the UI even if File Logging is enabled.
+  - Added `heartbeat_thread` scheduler-overshoot watchdog (`>= 35 ms`) logging
+    `[FORENSIC] PC_OS_OR_DISK_STALL` and plotting an `OS/DISK` marker on the live graph
+    to separate laptop OS/disk freezes from Wi-Fi stalls.
+  - Added `stats_supported` detection in `core/wlan_diag.py` so Wi-Fi drivers that do not
+    expose `WLAN_STATISTICS` (e.g., older Realtek NDIS drivers) log `OUTBOUND_PC_TX_STALL` /
+    `Stats=N/A` instead of falsely assuming `dRetry=0`.
+- Rolling 60s `1% Worst (P99)` Telemetry, Pop-Out Live Latency Graph, Drive Forensic
+  Logger & Regrouped Quick Actions (`esp_firmware/src/main.cpp`, `core/protocol.py`,
+  `core/wlan_diag.py`, `bridge_engine.py`, `gui/telemetry_graph.py`, `main_gui.py`, `tests/`):
+  - ESP8266 now records first-arrival timestamps in `rxSeqTimeRing[32]` and attaches a
+    2-byte `Δt_esp` (`0.1 ms` units, `DUP_ACK_TELEM_STRUCT`) to `PKT_ACK` when
+    `FLAG_DUP_ACK` is set so the PC can prove outbound PC TX freeze vs return delay.
+  - Added `core/wlan_diag.py` (`WlanDiagnosticMonitor`) querying Windows `wlanapi.dll`
+    802.11 MAC/PHY hardware counters (`dTx`, `dRetry`, `dAckFail`, `dFCS`, `RSSI`,
+    `Tx/Rx Mbps`) and subscribing to real-time ACM/MSM kernel Wi-Fi notifications
+    (`ScanComplete`, `RoamingStart`, `Disconnected`), plus `classify_dup_forensic()`.
+  - Updated `bridge_engine.py` to capture true end-to-end delivery latency (including
+    retried `PKT_DATA` packets, previously excluded from RTT stats) into a rolling 60 s
+    window (`p99_rtt_ms`, `avg_60s_rtt_ms`, `max_60s_rtt_ms`), emit rate-limited
+    `[FORENSIC]` verdicts, and expose `get_telemetry_graph_snapshot()` / `clear_telemetry_history()`.
+  - Added pure-Tkinter pop-out `TelemetryGraphWindow` (`gui/telemetry_graph.py`, 0% CPU
+    when closed) plotting 60 s delivery latency, dashed `1% Worst (P99)` and `40 ms`
+    warning lines, live Wi-Fi RSSI/link rate, and `PC-ARQ`/`DUP`/`ESP-ARQ`/`FEC`/`WLAN`/`DROP`
+    markers; updated top telemetry bar to display `1% Worst` and open the graph on click.
+  - Regrouped `Quick Actions ▾` into 3 logical groups: (1) `Live Latency Graph`,
+    `Live Data Rate ▸`; (2) `Reconnect Wi-Fi`, `Unlock Wi-Fi Scan (20s)`;
+    (3) `Flush Buffers`, `Reset ESP`, `Query ESP`; verified via `test_b21` and `test_b28`.
+- Real-Time Live RF Data Rate & TX Power Switching (`esp_firmware/src/main.cpp`,
+  `main_gui.py`, `gui/settings_window.py`, `tests/`):
+  - Split `applyPhySettings()` to introduce `applyRateAndPowerLive()` using
+    per-packet `wifi_set_user_fixed_rate()` across all 3 PHY modes (`11B` `0x00..0x03`,
+    `11G` `0x08..0x0F`, `11N` `0x10..0x17`/`0x1F`) + `system_phy_set_max_tpw()`.
+  - Added TCP Port 24 `SET_LIVE_RF <rate|KEEP> [power|KEEP] [SAVE]` (alias `SET_RATE`)
+    to switch Data Rate and/or RF TX Power instantaneously (< 5 ms) with zero reboot,
+    zero Wi-Fi disconnect, and zero EEPROM flash stall unless `SAVE` is passed.
+  - Added `Apply Live (No Reboot)` button in Settings -> ESP Wi-Fi & RF (guards
+    against PHY standard changes that require reboot) and `Quick Actions -> Live Data Rate`
+    submenu for 2-click live rate switching while driving; verified via `test_b27`.
+- Windows 10 Offline PC Mobile Hotspot NCSI Fixes (`pc_hotspot_mode.ps1`, `main_gui.py`):
+  - Fixed RFC 4074 `AAAA` DNS response bug: known NCSI domains now return `NOERROR`
+    (`ANCOUNT=0`) instead of `NXDOMAIN` for non-`A` queries so Windows 10 `DnsCache`
+    never negatively caches `www.msftconnecttest.com` / `dns.msftncsi.com`.
+  - Fixed bind-before-gateway race by assigning `10.254.254.1/30` first, adding scoped
+    local firewall allow rules (`10.254.254.1 <-> 10.254.254.1` UDP:53 & TCP:80) and
+    marking `*MSLOOP` `Private`, starting `OfflineNcsiResponderV2` (with retry & bind/hit
+    diagnostics), and only then adding the `0.0.0.0/0` route to trigger a fresh probe.
+  - Temporarily ensures `EnableActiveProbing = 1` during offline `*MSLOOP` probing and
+    restores the original registry value + removes temporary firewall rules on Disable/fail.
+- Fast Wi-Fi Reconnect & 20s Scan Unlock in Low-Latency Mode (`wifi_tuning_mode.ps1`, `main_gui.py`):
+  - Added zero-adapter-restart `-Reconnect`, `-UnlockScan`, and `-LockScan` modes to
+    `wifi_tuning_mode.ps1`.
+  - Added `Quick Actions -> Reconnect Wi-Fi` and `Quick Actions -> Unlock Wi-Fi Scan (20s)`
+    (toggles to `Lock Wi-Fi Scan Now` with live countdown and early auto-relock on connect),
+    strictly disabled/no-op whenever Low-Latency Wi-Fi is OFF, PC Hotspot is ON/busy, or
+    `wlan_autoconfig_lock` is skipped, and safely aborted without re-locking on mode switch/exit;
+    plus an automatic background Wi-Fi reconnect watchdog when Low-Latency mode is ON.
+- VCC Check Default OFF with Boot-Time VDD33 PA Calibration (`esp_firmware/src/main.cpp`,
+  `main_gui.py`, `core/esp_control.py`, `gui/settings_window.py`):
+  - Changed default `vccMonitorEnabled` / `vcc_monitor_var` to OFF to eliminate periodic
+    SAR-ADC `InterruptLock` Wi-Fi jitter while keeping unconditional boot-time
+    `sampleVccRail(true)` -> `system_phy_set_tpw_via_vdd33()` PA calibration on startup/restart
+    and showing `Boot V (Live Check: Off)` in `Query ESP`.
+
+[v6.9.1] - 2026-12-10
+- Live RF PLL & Crystal Drift Telemetry in `Query ESP` (`esp_firmware/src/main.cpp`,
+  `core/esp_control.py`, `tests/`):
+  - Exposed live ESP8266 SDK RAM globals `PLL_OFF` (`phy_freq_offset`), `FREQ_FILT`
+    (`TestStaFreqCalValFilter`), and `FREQ_RAW` (`avg_freqoffset_sta_freqcal` /
+    `AvgFreqOffsetInOneChk`) in TCP Port 24 `QUERY` (`+STATUS:`) with zero runtime
+    overhead or RF jitter.
+  - Formatted `RF PLL & Drift` line in `format_esp_status_report()` showing kHz,
+    approx. ppm, and status (`Within +-40 kHz deadband`, `Compensating`, or
+    `CLAMPED AT 0 - uncompensated +drift!`), verified via `test_b25`.
+- Documentation (`USER_AND_TUNING_GUIDE.md`, `PROJECT_ARCHITECTURE_AND_AI_GUIDE.md`):
+  - Added `USER_AND_TUNING_GUIDE.md` documenting every Settings tab option (all 5 tabs,
+    13 Low-Latency Wi-Fi switches, dual com0com drivers, PC Hotspot vs SoftAP, PHY/Rate/TX Power,
+    VCC Check), recommended field presets, telemetry troubleshooting matrix, and verified
+    ESP8266 `NONOSDK22x_190703` RF calibration & `phy_init_data[112]` / `change_bbpll160` internals.
+  - Added the verified `NONOSDK22x_190703` `phy_init_data[112]` / `freq_trace_enable` /
+    `change_bbpll160` constraint to Section 5.4 (`BUG-65-06`) of `PROJECT_ARCHITECTURE_AND_AI_GUIDE.md`.
+- Fixed com0com v3.0.0.0 Ports-class binding conflict (`port_manager.py`):
+  - Root cause: leftover v2.2.2.0 `com0com.inf` (`Akeo Consulting`, Rank `0x00FF0000`
+    for `com0com\port`) in Windows DriverStore outranked v3.0.0.0's `comport.inf`
+    (`com0com\comport`, Rank `0x00FF0001`), hijacking `CNCB0` back to `CNCPorts`
+    and preventing `MsPorts.dll` from assigning `RealPortName=COMx`.
+  - Now removes present/phantom `ROOT\CNCPORTS` PnP devices and purges legacy v2
+    OEM INFs before `v3` preinstall/install, passes `--wait 10` to `setupc.exe`,
+    cleans partial broken `CNG1` pairs, and polls up to 6 s for `RealPortName`.
+- Removed unnecessary "may require Administrator privileges" text from `_show_cng_error()`
+  in `main_gui.py` since the `.exe` already runs elevated.
+- UI polish (`main_gui.py`, `gui/settings_window.py`):
+  - Removed the post-switch `messagebox.showinfo` popup after switching com0com
+    drivers (status is logged cleanly to the System Log; warnings remain on error).
+  - Replaced the static "Installed on Windows: ..." text under Virtual Driver in
+    Settings -> Connection with a concise guide explaining when to choose v3.0.0.0
+    vs v2.2.2.0.
+  - Reordered Quick Actions menu so `Query ESP` sits at the bottom (`Reset ESP`,
+    `Flush Buffers`, separator, `Query ESP`).
+  - Widened `SettingsWindow.WINDOW_WIDTH` so the 5th tab header (`Low-Latency Wi-Fi`)
+    renders without cropping.
+  - Swapped `Factory Reset ESP` (left) and `Apply to ESP & Reboot` (right) in
+    Settings -> ESP Wi-Fi & RF to align destructive actions left and primary actions right.
+  - Enabled Windows High-DPI awareness (`shcore.SetProcessDpiAwareness(1)` before
+    `tk.Tk()`), migrated all checkboxes/radio buttons to native DPI-scaled
+    `ttk.Checkbutton`/`ttk.Radiobutton`, and DPI-scaled window geometry,
+    button/card/subcard/tab padding, and wraplengths (`gui/theme.py`,
+    `main_gui.py`, `gui/settings_window.py`) for consistent scaling on both
+    1080p (100%) and 4K (150%–250%) displays.
+
+[v6.9.0] - 2026-12-10
+- Dual com0com Virtual Driver Support (v3.0.0.0 Ports Class + v2.2.2.0 Legacy):
+  - Bundled signed com0com v3.0.0.0 x64 (`com0com_v3/`, Microsoft WHQL `com0com.sys`
+    + CyberCircuits `com0com.cat`) alongside proven v2.2.2.0 (`com0com/`).
+  - Updated `port_manager.py` to support both drivers: v3 installs `CNG1 <-> COM#`
+    under Windows Device Manager "Ports (COM & LPT)" class (`comport.inf`) with
+    `PlugInMode=no` so legacy ECU apps see the COM port immediately; parses both
+    `RealPortName=COMx` (v3) and `PortName=COMx` (v2); adds `switch_driver()` with
+    clean uninstall, OEM INF cleanup, and TrustedPublisher cert import.
+  - Added "Virtual Driver" dropdown & "Switch Driver" button with live installed
+    driver status in Settings -> Connection (`gui/settings_window.py`, `main_gui.py`),
+    persisted in `gui_settings.json`.
+  - Updated `build.bat` and `Wireless serial bridge v6.spec` to bundle `com0com_v3`.
+- Created `CHANGELOG.txt` and added mandatory changelog maintenance rule to
+  `PROJECT_ARCHITECTURE_AND_AI_GUIDE.md`.
+
+[v6.8.0 - post-bump fixes] - 2026-12-10
+- Offline PC Mobile Hotspot NCSI Fix (`pc_hotspot_mode.ps1`, `main_gui.py`):
+  - Configured `*MSLOOP` with fallback default gateway `10.254.254.2` (metric 9999),
+    permanent ARP neighbor `02-00-5E-00-00-02`, and DNS `10.254.254.1`.
+  - Added local `OfflineNcsiResponder` (ephemeral C# in `pc_hotspot_mode.ps1` +
+    session-lifetime Python daemon in `main_gui.py`) bound strictly to
+    `10.254.254.1:53` (UDP DNS) and `:80` (TCP HTTP) to satisfy Windows 10/11 NCSI
+    active probes with zero NCSI registry edits.
+  - Persisted `LastError` in `pc_hotspot_state.json` so UAC `RunAs` errors surface
+    in the GUI log and warning popup.
+- Low-Latency Wi-Fi + Hotspot Adapter Restart Coexistence (`wifi_tuning_mode.ps1`, `main_gui.py`):
+  - Protected `EnableActiveProbing` when PC Hotspot is active.
+  - Automatically waits for physical Wi-Fi adapter `Up` + settle time and re-enables
+    PC Mobile Hotspot after `Restart-NetAdapter` on both `-Enable` and `-Disable`
+    (skipped on intermediate `-Disable` during `Re-apply Now` via `-SkipHotspotRestart`).
+
+[v6.8.0] - 2026-12-09
+- UI & Settings Reorganization (`main_gui.py`, `gui/settings_window.py`):
+  - Reorganized Settings into 5 tabs: Connection, Serial Framing, ESP Wi-Fi & RF,
+    Diagnostics & Firmware, and Low-Latency Wi-Fi.
+  - Bundled `Query ESP`, `Flush Buffers`, and `Reset ESP` into a `Quick Actions`
+    popup menu in the main bottom bar.
+  - Added `Reset All (App & ESP)` button in the Settings footer.
+  - Routed background-thread UI callbacks through thread-safe `_safe_ui()` queue.
+- Configurable Low-Latency Wi-Fi Profile (`config.py`, `wifi_tuning_mode.ps1`):
+  - Renamed Wi-Fi Tuning Mode to `Low-Latency Wi-Fi` with 13 individual ON/OFF
+    switches, per-option status badges, `Restore Defaults`, and `Re-apply Now`.
+- Offline 2.4 GHz PC Mobile Hotspot (`pc_hotspot_mode.ps1`, `main_gui.py`):
+  - Added `PC Hotspot: OFF / ON` button, Tab 1 Hotspot credentials card, `Copy to ESP STA`,
+    coupled Hotspot-OFF -> Low-Latency-OFF teardown, automatic `on_exit()` cleanup,
+    and startup crash recovery for stranded Hotspot/Loopback/Low-Latency states.
+
+[v6.7.0] - 2026-12-09
+- Early-Boot RF Calibration & Thermal Tracking (`esp_firmware/src/main.cpp`):
+  - Added `RF_MODE(RF_CAL)` and `RF_PRE_INIT()` calling `system_phy_set_powerup_option(3)`
+    and `system_phy_freq_trace_enable(true)` for full RF cal on boot/restart and
+    thermal RFPLL tracking without disturbing UART0 baud clocks.
+  - Added live `system_phy_set_tpw_via_vdd33(raw)` PA power compensation in
+    `sampleVccRail()` gated by a 25 mV deadband and preserving `system_phy_set_max_tpw`.
+- Symmetric Fast-ARQ Timing Optimization (`config.py`, `core/protocol.py`, `esp_firmware/src/main.cpp`):
+  - Tuned PC and ESP graded Fast-ARQ RTO schedule to `[12, 18, 24, 36, 54, 80] ms`
+    (cumulative 224 ms < 250 ms gap-skipper), eliminating spurious 7 ms retries.
+
+[v6.5.0] - 2026-12-09
+- ESP Supply Rail Monitoring (`esp_firmware/src/main.cpp`, `core/protocol.py`, `bridge_engine.py`, `main_gui.py`):
+  - Fixed `ESP.getVcc()` `1/1024 V` scaling (`((raw * 1000 + 512) >> 10)`).
+  - Embedded live `(vcc_now_mv, vcc_min_mv)` into 8-byte `PKT_PONG` telemetry and
+    added `VCC_MON 0/1` toggle (persistent across sessions, auto-synced on connect).
+- Single-Source Versioning (`VERSION`, `bump_version.py`, `build.bat`, `esp_firmware/inject_version.py`):
+  - Unified PC GUI, ESP firmware, and PyInstaller build versions from root `VERSION`.
+- Core Reliability & Architecture Cleanup (`bridge_engine.py`, `esp_firmware/src/main.cpp`, `core/`):
+  - Fixed TX window backpressure (`TX_WINDOW_HIGH = 8`, 256 B sliced reads, never
+    evicting unacked slots), atomic `_udp_lock` RX delivery, non-blocking async
+    `SCAN_WIFI`, strict `SET_STA_CFG` validation, and EEPROM preservation on OTA
+    unless `WIPE` is requested.
+  - Extracted `core/protocol.py`, `core/esp_control.py`, `core/serial_win32.py`,
+    and `gui/settings_window.py`; removed legacy dead code.
+
+[v6.0.0 - v6.4.x] - Earlier Baseline
+- Migrated serial transport to ULL-RUDP (UDP Port 23 + TCP Port 24 admin/OTA)
+  with Tier-1 N-1 piggybacked FEC, Tier-2 NACK, Tier-3 Fast-ARQ, zero-byte
+  sequence tombstones on purge/baud-switch, 3-wire tri-state `_app_open`,
+  SoftAP `0.0.0.0` gateway / `127.0.0.1` DNS isolation, and native C++ ESP
+  test harness (`tests/native_esp_harness.py`, `tests/test_ultimate_bridge_suite.py`).

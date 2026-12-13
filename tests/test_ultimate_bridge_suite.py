@@ -1,0 +1,3690 @@
+"""Ultimate End-to-End Functional Test Suite (tests/test_ultimate_bridge_suite.py).
+
+Executes real functional tests across:
+1. The actual compiled C++ ESP8266 firmware (`esp_firmware/src/main.cpp` via `NativeEspFirmware`).
+2. The real Python `BridgeEngine`, `InBandParser`, `win32_utils`, and `TuningBridgeApp` / `SettingsWindow`.
+3. Simulated lossy, jittery, reordering UDP links and automotive ECU request/response workloads.
+
+Strictly adheres to `hard_invariants.md` Section 6:
+- Zero source-code string matching (`assertIn` on `.py`/`.cpp` text is forbidden).
+- Version-agnostic assertions synchronized with `config.APP_VERSION`.
+"""
+
+import gc
+import os
+import sys
+import time
+import random
+import socket
+import struct
+import tempfile
+import threading
+import subprocess
+import unittest
+from unittest.mock import MagicMock, patch
+
+_TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+_PROJECT_ROOT = os.path.abspath(os.path.join(_TESTS_DIR, ".."))
+if _PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, _PROJECT_ROOT)
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
+
+import config
+from bridge_engine import BridgeEngine
+from core.protocol import (
+    APP_VERSION,
+    BRIDGE_VERSION,
+    FIRMWARE_VERSION,
+    ULL_MAGIC,
+    PKT_SYN,
+    PKT_SYN_ACK,
+    PKT_DATA,
+    PKT_ACK,
+    PKT_PING,
+    PKT_PONG,
+    PKT_UART_SET,
+    PKT_UART_ACK,
+    PKT_RST,
+    FLAG_NONE,
+    FLAG_NACK,
+    ULL_HEADER_STRUCT,
+    UART_CFG_V2_STRUCT,
+    UART_CTL_PURGE_RX,
+    PING_PAYLOAD_STRUCT,
+    PONG_TELEM_STRUCT,
+    TX_WINDOW_HIGH,
+    compute_arq_rto,
+)
+from native_esp_harness import NativeEspFirmware
+
+
+def pack_ull(pkt_type: int, seq: int = 0, ack: int = 0, flags: int = FLAG_NONE,
+             prev_data: bytes = b"", payload: bytes = b"") -> bytes:
+    """Assemble a wire-valid ULL-RUDP datagram."""
+    hdr = ULL_HEADER_STRUCT.pack(
+        ULL_MAGIC, pkt_type, seq & 0xFFFF, ack & 0xFFFF, len(prev_data), flags
+    )
+    return hdr + prev_data + payload
+
+
+def unpack_ull(datagram: bytes):
+    """Unpack an 8-byte ULL-RUDP header and return `(magic, pkt_type, seq, ack, prev_len, flags, prev_data, cur_data)`."""
+    magic, pkt_type, seq, ack, prev_len, flags = ULL_HEADER_STRUCT.unpack_from(datagram, 0)
+    hdr_sz = ULL_HEADER_STRUCT.size
+    prev_data = datagram[hdr_sz:hdr_sz + prev_len]
+    cur_data = datagram[hdr_sz + prev_len:]
+    return magic, pkt_type, seq, ack, prev_len, flags, prev_data, cur_data
+
+
+def make_c0c_baud_event(baud: int) -> bytes:
+    return b"\xff\x10" + struct.pack("<I", baud)
+
+
+def make_c0c_line_event(databits: int = 8, parity_code: int = 0, stop_code: int = 0) -> bytes:
+    return b"\xff\x11" + struct.pack("<BBB", databits, parity_code, stop_code)
+
+
+def make_c0c_modem_event(dsr: bool) -> bytes:
+    return b"\xff\x03" + bytes([0x20 if dsr else 0x00])
+
+
+class DirectBridgeEspLink:
+    """Couples a real `BridgeEngine` instance to the compiled C++ `NativeEspFirmware` (`main.cpp`).
+
+    Allows deterministic packet-by-packet delivery, selective packet drops, reordering,
+    and simulated time advancement on both PC and ESP sides.
+    """
+
+    def __init__(self, engine: BridgeEngine, fw: NativeEspFirmware, pc_ip: str = "192.168.4.2", pc_port: int = 55000):
+        self.engine = engine
+        self.fw = fw
+        self.pc_ip = pc_ip
+        self.pc_port = pc_port
+        self.pc_to_esp_wire = collections.deque()
+        self.esp_to_pc_wire = collections.deque()
+
+        # Intercept engine socket sends and route into pc_to_esp_wire
+        self.mock_sock = MagicMock()
+        self.mock_sock.sendto.side_effect = self._on_pc_sendto
+        self.engine.sock = self.mock_sock
+        self.engine._target_addr = ("192.168.4.1", 23)
+
+    def _on_pc_sendto(self, data: bytes, addr):
+        self.pc_to_esp_wire.append(bytes(data))
+        return len(data)
+
+    def establish_syn_session(self, baud: int = 9600):
+        """Perform a real PKT_SYN -> PKT_SYN_ACK handshake between PC and compiled C++ ESP."""
+        self.pc_to_esp_wire.clear()
+        self.esp_to_pc_wire.clear()
+        self.engine._reset_ull_state()
+        self.engine.parser = self.engine._create_parser()
+        self.engine.parser.current_settings['baudrate'] = baud
+        cfg_payload = self.engine._pack_uart_cfg(self.engine.parser.current_settings)
+        syn_pkt = pack_ull(PKT_SYN, seq=0, ack=0, payload=cfg_payload)
+        self.fw.push_udp_rx(syn_pkt, ip=self.pc_ip, port=self.pc_port)
+        self.fw.step()
+        replies = self.fw.pop_all_udp_tx()
+        assert len(replies) == 1, f"Expected SYN_ACK from ESP, got {len(replies)}"
+        _, _, raw_syn_ack = replies[0]
+        magic, pkt_type, _, _, _, _, _, _ = unpack_ull(raw_syn_ack)
+        assert magic == ULL_MAGIC and pkt_type == PKT_SYN_ACK
+        self.engine._confirmed_settings = dict(self.engine.parser.current_settings)
+        self.engine._connected.set()
+        self.engine._last_alive_time = time.time()
+        self.engine._last_traffic_time = time.time()
+        self.engine._last_ack_progress = time.perf_counter()
+
+    def step_pc_to_esp(self, drop_predicate=None):
+        """Deliver queued PC->ESP UDP datagrams into compiled C++ ESP firmware and run `fw.step()`."""
+        delivered = 0
+        while self.pc_to_esp_wire:
+            pkt = self.pc_to_esp_wire.popleft()
+            if drop_predicate and drop_predicate(pkt):
+                continue
+            self.fw.push_udp_rx(pkt, ip=self.pc_ip, port=self.pc_port)
+            delivered += 1
+        self.fw.step()
+        self.fw.drain_hw_tx_fifo(4096)
+        self.fw.step()
+        for _, _, resp in self.fw.pop_all_udp_tx():
+            self.esp_to_pc_wire.append(resp)
+        return delivered
+
+    def feed_pc_rx_datagram(self, datagram: bytes):
+        """Feed a single ESP->PC UDP datagram through `BridgeEngine`'s exact RX state machine."""
+        sock_rx, sock_tx = socket.socketpair() if hasattr(socket, "socketpair") else (None, None)
+        # Use a fast local UDP loopback socket to exercise `engine.rx_thread` or feed directly
+        s_engine = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s_engine.bind(("127.0.0.1", 0))
+        s_engine.settimeout(0.05)
+        s_peer = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s_peer.bind(("127.0.0.1", 0))
+        try:
+            if sock_rx:
+                sock_rx.close()
+                sock_tx.close()
+            self.engine._target_addr = s_peer.getsockname()
+            self.engine.sock = s_engine
+
+            # Intercept outgoing ACKs/NACKs sent by rx_thread on s_engine
+            stop_ev = threading.Event()
+
+            def _one_shot_rx():
+                # Run rx_thread until it processes the datagrams and times out
+                self.engine.rx_thread(session_sock=s_engine, session_stop=stop_ev)
+
+            s_peer.sendto(datagram, s_engine.getsockname())
+            t = threading.Thread(target=_one_shot_rx, daemon=True)
+            t.start()
+            time.sleep(0.02)
+            stop_ev.set()
+            t.join(timeout=0.2)
+
+            # Collect any UDP packets sent by rx_thread back to s_peer
+            s_peer.setblocking(False)
+            while True:
+                try:
+                    resp, _ = s_peer.recvfrom(2048)
+                    self.pc_to_esp_wire.append(resp)
+                except BlockingIOError:
+                    break
+                except Exception:
+                    break
+        finally:
+            self.engine.sock = self.mock_sock
+            self.engine._target_addr = ("192.168.4.1", 23)
+            self.engine._session_down.clear()
+            s_engine.close()
+            s_peer.close()
+
+    def step_esp_to_pc(self, drop_predicate=None):
+        """Deliver queued ESP->PC UDP datagrams into `BridgeEngine.rx_thread`."""
+        while self.esp_to_pc_wire:
+            pkt = self.esp_to_pc_wire.popleft()
+            if drop_predicate and drop_predicate(pkt):
+                continue
+            self.feed_pc_rx_datagram(pkt)
+
+
+import collections
+
+
+class TestUltimateBridgeSuite(unittest.TestCase):
+    """Master functional verification suite for Wireless Serial Bridge (PC + Native C++ ESP)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._initial_threads = set(threading.enumerate())
+        # Ensure C++ firmware compiles cleanly
+        cls.fw = NativeEspFirmware()
+
+    @classmethod
+    def tearDownClass(cls):
+        time.sleep(0.05)
+        leaked = [
+            t.name for t in threading.enumerate()
+            if t not in cls._initial_threads and t.is_alive()
+        ]
+        assert len(leaked) == 0, f"Thread leak detected: {leaked}"
+
+    def setUp(self):
+        self.fw.reset()
+        self.engine = BridgeEngine(
+            serial_port=None,
+            use_com0com=True,
+            com_setting_policy='whitelist',
+            whitelist_settings={
+                'baud_range': (1200, 115200),
+                'default_baud': 9600,
+                'parity': {'N', 'E', 'O'},
+                'bytesize': {5, 6, 7, 8},
+                'stopbits': {1, 2},
+            },
+            auto_discover=False,
+        )
+        self.link = DirectBridgeEspLink(self.engine, self.fw)
+
+    def tearDown(self):
+        try:
+            self.engine.close()
+        except Exception:
+            pass
+
+    def _drain_pc_serial_queue_bytes(self) -> bytes:
+        out = bytearray()
+        while not self.engine._serial_tx_queue.empty():
+            item = self.engine._serial_tx_queue.get_nowait()
+            if isinstance(item, tuple) and len(item) == 3:
+                gen, _, data = item
+                if gen == self.engine._write_gen:
+                    out.extend(data)
+            elif isinstance(item, (bytes, bytearray)):
+                out.extend(item)
+        return bytes(out)
+
+    # =========================================================================
+    # SECTION A: HIGH/CRITICAL BUG REGRESSION & EDGE-CASE TESTS
+    # =========================================================================
+
+    def test_a01_scenario1_rapid_open_probe_close_reopen_baud_switch_zero_leakage(self):
+        """Scenario 1: App opens port at 9600, sends handshake, closes on 100ms timeout while
+        late 9600-baud bytes are in ESP RX FIFO and in-flight on UDP, then reopens at 57600
+        and sends new handshake. Verify 0 stale bytes leak into the 57600 session.
+        """
+        self.link.establish_syn_session(baud=9600)
+
+        # 1. App opens COM port (DSR=1), sets 9600 baud, writes handshake
+        stream_session1 = (
+            make_c0c_modem_event(dsr=True)
+            + make_c0c_baud_event(9600)
+            + b"HANDSHAKE_9600"
+        )
+        self.engine.parser.parse_and_forward(stream_session1)
+        self.link.step_pc_to_esp()
+        self.link.step_esp_to_pc()
+
+        self.assertEqual(self.fw.baud_rate, 9600)
+        self.assertEqual(self.fw.pop_uart_wire_tx(), b"HANDSHAKE_9600")
+
+        # 2. ECU responds late: part 1 is already transmitted over UDP as COM closes,
+        #    part 2 is still sitting in ESP hardware UART RX FIFO!
+        self.fw.push_uart_rx(b"STALE_IN_FLIGHT_9600")
+        self.fw.advance_time_ms(3.0)
+        self.fw.step()  # ESP packages b"STALE_IN_FLIGHT_9600" into UDP TX queue
+
+        # App closes COM port (DSR=0) before reading
+        self.engine.parser.parse_and_forward(make_c0c_modem_event(dsr=False))
+        self.assertIs(self.engine._app_open, False)
+
+        # In-flight UDP packet arrives while app is closed
+        self.link.step_esp_to_pc()
+        self.assertEqual(self._drain_pc_serial_queue_bytes(), b"")
+
+        # More stale 9600-baud bytes arrive in ESP hardware UART RX FIFO while closed
+        self.fw.push_uart_rx(b"STALE_IN_ESP_FIFO_9600")
+        self.assertGreater(self.fw.uart_rx_avail, 0)
+
+        # 3. App reopens COM port (DSR=1), switches to 57600 baud, and writes new handshake
+        stream_session2 = (
+            make_c0c_modem_event(dsr=True)
+            + make_c0c_baud_event(57600)
+            + b"HANDSHAKE_57600"
+        )
+        self.engine.parser.parse_and_forward(stream_session2)
+        self.link.step_pc_to_esp()
+        self.link.step_esp_to_pc()
+
+        # ESP must now be at 57600 baud, its stale RX FIFO must have been purged,
+        # and the new handshake must have been written to the ECU wire!
+        self.assertEqual(self.fw.baud_rate, 57600)
+        self.assertEqual(self.fw.uart_rx_avail, 0)
+        self.assertEqual(self.fw.pop_uart_wire_tx(), b"HANDSHAKE_57600")
+
+        # 4. ECU replies at 57600 baud
+        self.fw.push_uart_rx(b"ECU_REPLY_57600_OK")
+        self.fw.advance_time_ms(3.0)
+        self.fw.step()
+        for _, _, resp in self.fw.pop_all_udp_tx():
+            self.link.esp_to_pc_wire.append(resp)
+        self.link.step_esp_to_pc()
+
+        delivered = self._drain_pc_serial_queue_bytes()
+        self.assertEqual(delivered, b"ECU_REPLY_57600_OK")
+
+    def test_a02_bug_63_01_esp_purge_preserves_seq_continuity_zero_byte_tombstone(self):
+        """BUG-63-01 (HIGH): If an ESP->PC packet (seq=1) from the old baud session was lost
+        on Wi-Fi right before PKT_UART_SET(PURGE_RX) arrived at the ESP, the new session's
+        first response (seq=2) MUST NOT be stalled for 30ms waiting for a deleted seq=1 slot!
+        `purgeUartRxPath()` must convert unacked `txWindow` slots into 0-byte tombstones (`len=0`)
+        while keeping `active=true` so NACK/Fast-ARQ bridges seq=1 immediately with 0 stale bytes.
+        """
+        self.link.establish_syn_session(baud=9600)
+        self.engine.on_app_connected()
+        self.link.step_pc_to_esp()
+        self.link.step_esp_to_pc()
+
+        # 1. Old 9600-baud noise arrives at ESP UART and is transmitted as ESP->PC seq=1,
+        #    but seq=1 is LOST on Wi-Fi!
+        self.fw.push_uart_rx(b"OLD_9600_NOISE_PACKET")
+        self.fw.advance_time_ms(3.0)
+        self.fw.step()
+        dropped_pkts = self.fw.pop_all_udp_tx()
+        self.assertEqual(len(dropped_pkts), 1)
+        _, _, raw_seq1 = dropped_pkts[0]
+        _, pkt_type1, seq1, _, _, _, _, _ = unpack_ull(raw_seq1)
+        self.assertEqual(pkt_type1, PKT_DATA)
+        self.assertEqual(seq1, 1)
+        # Drop seq=1 on Wi-Fi (do not deliver to PC)
+
+        # 2. App switches baud to 57600 -> sends PKT_UART_SET(purge=True)
+        self.engine.parser.parse_and_forward(make_c0c_baud_event(57600) + b"PROBE_57600")
+        self.link.step_pc_to_esp()
+        self.link.step_esp_to_pc()
+        self.assertEqual(self.fw.baud_rate, 57600)
+
+        # 3. ECU immediately responds to PROBE_57600 at 57600 baud (ESP sends seq=2)
+        self.fw.push_uart_rx(b"VALID_57600_RESPONSE")
+        self.fw.advance_time_ms(3.0)
+        self.fw.step()
+        for _, _, resp in self.fw.pop_all_udp_tx():
+            self.link.esp_to_pc_wire.append(resp)
+
+        # PC receives seq=2 while expecting seq=1 -> stores seq=2 in reorder buf and sends NACK for seq=1
+        self.link.step_esp_to_pc()
+
+        # 4. Advance ESP time by 2ms (> NACK_MIN_INTERVAL_US = 1.5ms) and deliver PC's NACK to ESP
+        self.fw.advance_time_ms(2.0)
+        self.link.step_pc_to_esp()
+        self.link.step_esp_to_pc()
+
+        # Assert: WITHOUT waiting 30ms for desync_gap_timeout_s, seq=1 was retransmitted as a
+        # 0-byte tombstone, bridging the sequence gap in <5ms so VALID_57600_RESPONSE is delivered!
+        delivered = self._drain_pc_serial_queue_bytes()
+        self.assertEqual(
+            delivered,
+            b"VALID_57600_RESPONSE",
+            "New session response was held hostage in _rx_reorder_buf because ESP deleted seq=1 instead of keeping a 0-byte tombstone!",
+        )
+
+    def test_a03_bug_63_01b_pc_flush_buffers_preserves_seq_continuity_zero_byte_tombstone(self):
+        """BUG-63-01b (HIGH): If a PC->ESP PKT_DATA(seq=1) is lost on Wi-Fi and the user/app
+        calls `flush_buffers()`, followed by sending new data, `flush_buffers()` must convert
+        unacked PKT_DATA entries in `_tx_window` into 0-byte tombstones (`payload=b""`) instead
+        of deleting the sequence numbers from `_tx_window`.
+        """
+        self.link.establish_syn_session(baud=115200)
+
+        # 1. PC sends seq=1 (200 bytes > MAX_REDUNDANT_LEN), which is dropped on Wi-Fi
+        self.engine.send_data(b"A" * 200)
+        self.assertEqual(len(self.link.pc_to_esp_wire), 1)
+        self.link.pc_to_esp_wire.clear()  # Drop seq=1 on Wi-Fi
+
+        # 2. User calls flush_buffers() (which queues PKT_UART_SET(purge=True) at seq=2)
+        self.engine.flush_buffers()
+        # 3. App sends new command at seq=3 (200 bytes)
+        self.engine.send_data(b"NEW_POST_FLUSH_CMD" * 10)
+
+        # Deliver seq=2 and seq=3 to ESP -> ESP sees gap at seq=1 and emits FLAG_NACK
+        self.link.step_pc_to_esp()
+        self.assertEqual(self.fw.rx_expected_seq, 1)
+
+        # Wait 2ms (> NACK_MIN_INTERVAL_S) and deliver ESP's NACK to PC
+        time.sleep(0.003)
+        self.link.step_esp_to_pc()
+
+        # PC must retransmit seq=1 as a 0-byte tombstone so ESP advances immediately without 30ms stall!
+        self.link.step_pc_to_esp()
+        self.assertEqual(
+            self.fw.rx_expected_seq,
+            4,
+            "ESP rxExpectedSeq remained stuck at 1 because flush_buffers() deleted seq=1 from _tx_window!",
+        )
+        self.assertEqual(
+            self.fw.pop_uart_wire_tx(),
+            b"NEW_POST_FLUSH_CMD" * 10,
+            "ESP should receive only the post-flush command with 0 bytes from flushed seq=1!",
+        )
+
+    def test_a04_bug_63_02_pc_queue_full_backpressure_never_skips_packets(self):
+        """BUG-63-02 (HIGH): When PC `_serial_tx_queue` is full (backpressure), out-of-order
+        packets arriving from ESP must NOT start the 30ms hole-skipper timer and skip the
+        backpressured in-order packet!
+        """
+        self.link.establish_syn_session(baud=115200)
+        self.engine._app_open = True
+
+        # Fill _serial_tx_queue to capacity (1024)
+        for i in range(config.SERIAL_DELIVERY_QUEUE_MAXSIZE):
+            self.engine._serial_tx_queue.put_nowait((self.engine._write_gen, time.perf_counter(), b"X"))
+        self.assertTrue(self.engine._serial_tx_queue.full())
+
+        # ESP sends seq=1 (160B) and seq=2 (160B, prev_len=0) while PC queue is full
+        pkt1 = pack_ull(PKT_DATA, seq=1, ack=0, payload=b"PACKET_ONE_" * 15)
+        pkt2 = pack_ull(PKT_DATA, seq=2, ack=0, payload=b"PACKET_TWO_" * 15)
+        self.link.feed_pc_rx_datagram(pkt1)
+        self.link.feed_pc_rx_datagram(pkt2)
+
+        # Simulate 300ms passing while app is still paused (> 250ms desync_gap_timeout_s)
+        # Run the gap-skipping check from heartbeat_thread
+        if self.engine._rx_reorder_gap_start > 0.0:
+            self.engine._rx_reorder_gap_start -= 0.300
+        stop_hb = threading.Event()
+        t_hb = threading.Thread(
+            target=self.engine.heartbeat_thread,
+            args=(self.link.mock_sock, stop_hb),
+            daemon=True,
+        )
+        t_hb.start()
+        time.sleep(0.015)
+        stop_hb.set()
+        t_hb.join(timeout=0.2)
+
+        # _rx_expected_seq MUST still be 1 (NOT skipped to 2!)
+        self.assertEqual(
+            self.engine._rx_expected_seq,
+            1,
+            "PC 30ms hole-skipper falsely skipped seq=1 while seq=1 was held back by local _serial_tx_queue backpressure!",
+        )
+
+        # Now app resumes reading (drain filler items) and ESP retransmits seq=1 and seq=2
+        self._drain_pc_serial_queue_bytes()
+        self.link.feed_pc_rx_datagram(pkt1)
+        self.link.feed_pc_rx_datagram(pkt2)
+
+        received = self._drain_pc_serial_queue_bytes()
+        self.assertEqual(received, (b"PACKET_ONE_" * 15) + (b"PACKET_TWO_" * 15))
+
+    def test_a05_bug_63_03_esp_gross_desync_and_gap_skip_under_backpressure_never_falsely_ack(self):
+        """BUG-63-03 (HIGH): On ESP, neither Gross Desync (d > 40) nor the 30ms reorder gap-skipper
+        may advance `rxExpectedSeq` and emit a cumulative ACK if `applyInOrderPacket()` returns `false`
+        due to local UART TX backpressure (`uartTxSpace() < len` or `uartTxCount > 0`).
+        """
+        self.link.establish_syn_session(baud=9600)
+
+        # Fill ESP hardware FIFO (128B) and software ring (2048B) leaving only 50 bytes of space
+        self.fw.set_hw_tx_fifo_cap(128)
+        fill_chunks = 8  # 8 * 256 = 2048 bytes + 80 bytes = 2128 bytes (total cap = 2176, leaving 48B)
+        for seq_i in range(1, fill_chunks + 1):
+            pkt = pack_ull(PKT_DATA, seq=seq_i, ack=0, payload=b"F" * 256)
+            self.fw.push_udp_rx(pkt, ip=self.link.pc_ip, port=self.link.pc_port)
+            self.fw.step()
+        pkt_extra = pack_ull(PKT_DATA, seq=fill_chunks + 1, ack=0, payload=b"F" * 80)
+        self.fw.push_udp_rx(pkt_extra, ip=self.link.pc_ip, port=self.link.pc_port)
+        self.fw.step()
+        self.fw.pop_all_udp_tx()
+
+        expected_before = self.fw.rx_expected_seq
+        self.assertEqual(expected_before, fill_chunks + 2)
+        self.assertLess(self.fw.uart_tx_space, 100)
+        self.assertGreater(self.fw.uart_tx_ring_count, 0)
+
+        # Case 1: Send a packet with d > 40 (seq = expected_before + 45) with 200B payload (> uartTxSpace)
+        gross_seq = expected_before + 45
+        pkt_gross = pack_ull(PKT_DATA, seq=gross_seq, ack=0, payload=b"G" * 200)
+        self.fw.push_udp_rx(pkt_gross, ip=self.link.pc_ip, port=self.link.pc_port)
+        self.fw.step()
+
+        self.assertEqual(
+            self.fw.rx_expected_seq,
+            expected_before,
+            "ESP Gross Desync jumped rxExpectedSeq and falsely ACKed skipped packets even though applyInOrderPacket() returned false!",
+        )
+
+        # Case 2: Out-of-order PKT_UART_SET(seq = expected_before + 1) in reorder buffer while uartTxCount > 0
+        cfg_bytes = UART_CFG_V2_STRUCT.pack(57600, 8, ord('N'), 1, UART_CTL_PURGE_RX)
+        pkt_uart = pack_ull(PKT_UART_SET, seq=expected_before + 1, ack=0, payload=cfg_bytes)
+        self.fw.push_udp_rx(pkt_uart, ip=self.link.pc_ip, port=self.link.pc_port)
+        self.fw.step()
+        self.fw.pop_all_udp_tx()
+
+        # Advance 260ms so the 250ms gap skipper fires while uartTxCount is STILL > 0
+        self.fw.advance_time_ms(260.0)
+        self.fw.step()
+        self.assertEqual(
+            self.fw.rx_expected_seq,
+            expected_before,
+            "ESP 30ms gap-skipper advanced rxExpectedSeq onto a blocked PKT_UART_SET that could not be applied!",
+        )
+
+    def test_a06_bug_63_04_stale_data_discard_horizon_survives_skipped_uart_set_resend(self):
+        """BUG-63-04 (HIGH): If `PKT_UART_SET(purge=True)` at `seq=1` is skipped by the ESP's gap
+        timer (so ESP sends `ack=1` without `PKT_UART_ACK`) and the PC safety net resends `PKT_UART_SET`
+        at `seq=2`, the PC MUST NOT clear `_rx_discard_until_seq` and deliver stale old-baud data
+        before the baud switch is actually applied (`ack >= 2` / `PKT_UART_ACK`)!
+        """
+        self.link.establish_syn_session(baud=9600)
+        self.engine._app_open = True
+
+        # 1. PC sends PKT_UART_SET(57600, purge=True) at seq=1
+        self.engine.apply_uart_config({'baudrate': 57600, 'bytesize': 8, 'parity': 'N', 'stopbits': 1})
+        self.assertEqual(self.engine._rx_discard_until_seq, 1)
+        self.assertIsNotNone(self.engine._uart_pending)
+        self.assertEqual(self.engine._uart_pending['seq'], 1)
+        self.link.pc_to_esp_wire.clear()
+
+        # 2. Simulate ESP having skipped seq=1 without applying UART_SET (so ESP sends PKT_ACK with ack=1,
+        #    NOT PKT_UART_ACK), and 100ms elapses so the PC safety net resends PKT_UART_SET at seq=2
+        self.engine._process_incoming_ack(peer_ack=1, flags=FLAG_NONE)
+        self.engine._uart_pending['t_cum_acked'] = time.perf_counter() - 0.150
+
+        stop_hb = threading.Event()
+        t_hb = threading.Thread(
+            target=self.engine.heartbeat_thread,
+            args=(self.link.mock_sock, stop_hb),
+            daemon=True,
+        )
+        t_hb.start()
+        time.sleep(0.015)
+        stop_hb.set()
+        t_hb.join(timeout=0.2)
+
+        # Verify safety net resent PKT_UART_SET at seq=2
+        self.assertIsNotNone(self.engine._uart_pending)
+        self.assertEqual(self.engine._uart_pending['seq'], 2)
+
+        # 3. Now an old-baud PKT_DATA packet arrives from ESP with ack=1 (before seq=2 is ACKed!)
+        stale_pkt = pack_ull(PKT_DATA, seq=1, ack=1, payload=b"STALE_OLD_BAUD_BYTES")
+        self.link.feed_pc_rx_datagram(stale_pkt)
+
+        delivered = self._drain_pc_serial_queue_bytes()
+        self.assertEqual(
+            delivered,
+            b"",
+            "Stale old-baud data leaked to the app because _rx_discard_until_seq remained at 1 after UART_SET was resent at seq=2!",
+        )
+
+    def test_a07_bug_63_05_whitelist_policy_live_update_revalidates_current_settings(self):
+        """BUG-63-05 (HIGH): Updating whitelist settings while already in `'whitelist'` mode
+        must revalidate `current_settings` against the new whitelist (baud range, default baud,
+        parity, bytesize, stopbits) and push any required change to the ESP via `apply_uart_config`.
+        """
+        self.link.establish_syn_session(baud=9600)
+
+        # App switches to 115200 baud, Even parity, 7 data bits, 2 stop bits (all currently whitelisted)
+        self.engine.parser.parse_and_forward(
+            make_c0c_baud_event(115200)
+            + make_c0c_line_event(databits=7, parity_code=2, stop_code=2)
+        )
+        self.assertEqual(self.engine.parser.current_settings['baudrate'], 115200)
+        self.assertEqual(self.engine.parser.current_settings['parity'], 'E')
+        self.assertEqual(self.engine.parser.current_settings['bytesize'], 7)
+        self.assertEqual(self.engine.parser.current_settings['stopbits'], 2)
+
+        # User updates whitelist in GUI while still in 'whitelist' mode:
+        # Restricts max baud to 57600 (default 38400), allows ONLY 'N' parity, 8 data bits, 1 stop bit
+        self.engine.update_settings(
+            com_setting_policy='whitelist',
+            whitelist_settings={
+                'baud_range': (1200, 57600),
+                'default_baud': 38400,
+                'parity': {'N'},
+                'bytesize': {8},
+                'stopbits': {1},
+            },
+            parity_policy='N',
+            bytesize_policy=8,
+            stopbits_policy=1,
+            baud_range=(1200, 57600),
+        )
+
+        self.assertLessEqual(
+            self.engine.parser.current_settings['baudrate'],
+            57600,
+            "Whitelist baud_range update failed to clamp/update active baudrate!",
+        )
+        self.assertEqual(
+            self.engine.parser.current_settings['parity'],
+            'N',
+            "Whitelist parity update failed to switch active disallowed parity 'E' to 'N'!",
+        )
+        self.assertEqual(self.engine.parser.current_settings['bytesize'], 8)
+        self.assertEqual(self.engine.parser.current_settings['stopbits'], 1)
+
+    def test_a08_bug_63_06_settings_window_syncs_live_engine_on_entry_and_close(self):
+        """BUG-63-06 (MEDIUM): Changing Force Baud or Framing dropdowns in SettingsWindow
+        and closing the Settings window must synchronize the new settings to the live engine.
+        """
+        import json
+        import logging
+        import tkinter as tk
+        from main_gui import TuningBridgeApp
+
+        orig_stdout, orig_stderr = sys.stdout, sys.stderr
+        logger = logging.getLogger("tuning_bridge")
+        orig_handlers = list(logger.handlers)
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            app = TuningBridgeApp(root)
+            mock_engine = MagicMock()
+            mock_engine.ser = None
+            app.engine = mock_engine
+
+            app.settings_dialog.prebuild()
+            app.com_setting_policy.set('force')
+            app.force_baud_var.set('57600')
+            app.com_parity_option.set('Even')
+            app.com_bytesize_option.set('7')
+            app.com_stopbits_option.set('2')
+
+            mock_engine.update_settings.reset_mock()
+            app.settings_dialog.close()
+
+            self.assertTrue(
+                mock_engine.update_settings.called,
+                "Closing SettingsWindow did not call _sync_live_engine_settings() / engine.update_settings()!",
+            )
+            _, kwargs = mock_engine.update_settings.call_args
+            self.assertEqual(kwargs['com_setting_policy'], 'force')
+            self.assertEqual(kwargs['force_settings']['baud'], 57600)
+            self.assertEqual(kwargs['force_settings']['parity'], 'E')
+            self.assertEqual(kwargs['force_settings']['bytesize'], 7)
+            self.assertEqual(kwargs['force_settings']['stopbits'], 2)
+        finally:
+            sys.stdout, sys.stderr = orig_stdout, orig_stderr
+            logger.handlers = orig_handlers
+            try:
+                app = None
+                gc.collect()
+                for after_id in root.tk.call('after', 'info'):
+                    root.after_cancel(after_id)
+                root.destroy()
+            except Exception:
+                pass
+
+    def test_a09_bug_63_07_flush_com_fifo_uses_ctrl_lock_and_serial_lock(self):
+        """BUG-63-07 (MEDIUM): `TuningBridgeApp.flush_com_fifo()` must route the TCP `FLUSH`
+        command through `engine.send_control_command('FLUSH')` when the engine is connected so
+        that `engine._ctrl_lock` prevents aborting concurrent TCP Port 24 commands on the ESP.
+        """
+        import json
+        import logging
+        import tkinter as tk
+        from main_gui import TuningBridgeApp
+
+        orig_stdout, orig_stderr = sys.stdout, sys.stderr
+        logger = logging.getLogger("tuning_bridge")
+        orig_handlers = list(logger.handlers)
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            app = TuningBridgeApp(root)
+            mock_engine = MagicMock()
+            mock_engine.ser = None
+            mock_engine.is_connected.return_value = True
+            mock_engine.send_control_command.return_value = "OK FLUSHED"
+            app.engine = mock_engine
+
+            with patch("main_gui.send_esp_control_command", return_value="OK FLUSHED") as raw_ctrl_mock:
+                app.flush_com_fifo()
+                # Wait briefly for daemon thread
+                for _ in range(30):
+                    if mock_engine.send_control_command.called or raw_ctrl_mock.called:
+                        break
+                    time.sleep(0.01)
+
+                self.assertTrue(
+                    mock_engine.send_control_command.called,
+                    "flush_com_fifo() bypassed engine.send_control_command() and failed to acquire _ctrl_lock!",
+                )
+                self.assertFalse(
+                    raw_ctrl_mock.called,
+                    "flush_com_fifo() called raw send_esp_control_command while engine was active!",
+                )
+        finally:
+            sys.stdout, sys.stderr = orig_stdout, orig_stderr
+            logger.handlers = orig_handlers
+            try:
+                app = None
+                gc.collect()
+                for after_id in root.tk.call('after', 'info'):
+                    root.after_cancel(after_id)
+                root.destroy()
+            except Exception:
+                pass
+
+    def test_a10_bug_63_08_and_09_timer_balance_and_wifi_script_backup_path(self):
+        """BUG-63-08 & BUG-63-09 (LOW):
+        1. `heartbeat_thread` must balance `enable_high_resolution_timer()` with `disable_high_resolution_timer()`.
+        2. `wifi_tuning_mode.ps1` default backup path must match `main_gui.py` (`WirelessSerialBridgeV6`).
+        """
+        # 1. Verify timer Begin/End balance across heartbeat_thread lifecycle
+        begin_calls = []
+        end_calls = []
+        stop_hb = threading.Event()
+        with patch("bridge_engine.enable_high_resolution_timer", side_effect=lambda: begin_calls.append(1)), \
+             patch("bridge_engine.disable_high_resolution_timer", side_effect=lambda: end_calls.append(1)):
+            t = threading.Thread(
+                target=self.engine.heartbeat_thread,
+                args=(self.link.mock_sock, stop_hb),
+                daemon=True,
+            )
+            t.start()
+            time.sleep(0.01)
+            stop_hb.set()
+            t.join(timeout=0.2)
+
+        self.assertEqual(
+            len(begin_calls),
+            len(end_calls),
+            f"Unbalanced timeBeginPeriod/timeEndPeriod in heartbeat_thread: begin={len(begin_calls)}, end={len(end_calls)}",
+        )
+
+        # 2. Verify wifi_tuning_mode.ps1 default backup path uses WirelessSerialBridgeV6
+        from main_gui import get_wifi_tuning_backup_path, get_wifi_tuning_script_path
+        gui_backup_dir = os.path.basename(os.path.dirname(get_wifi_tuning_backup_path()))
+        script_path = get_wifi_tuning_script_path()
+        self.assertIsNotNone(script_path)
+        # Execute PowerShell AST/parameter default evaluation for $BackupFile when empty
+        ps_check = (
+            f"$env:LOCALAPPDATA = 'C:\\TempAppData'; "
+            f"$txt = Get-Content -Raw '{script_path}'; "
+            f"if ($txt -match 'Join-Path \\$appDataRoot ''([^'']+)''') {{ Write-Output $matches[1] }}"
+        )
+        proc = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-Command", ps_check],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        ps_default_dir = (proc.stdout or "").strip()
+        self.assertEqual(
+            ps_default_dir,
+            gui_backup_dir,
+            f"wifi_tuning_mode.ps1 default backup folder '{ps_default_dir}' mismatches main_gui.py '{gui_backup_dir}'!",
+        )
+
+    def test_a11_bug_63_10_zero_data_drop_on_15ms_delay_and_120ms_wifi_blackout_under_200ms(self):
+        """BUG-63-10 (CRITICAL): With a 15ms average RTT and a 120ms Wi-Fi blackout (< 200ms),
+        neither the PC nor the ESP may skip sequence holes or drop ANY bytes!
+        Currently fails because `desync_gap_timeout` is 30ms on both PC and ESP, so a 120ms
+        blackout with an out-of-order arrival triggers the 30ms hole-skipper and drops data!
+        """
+        self.link.establish_syn_session(baud=115200)
+        self.engine._app_open = True
+
+        # 1. ESP -> PC direction:
+        # ESP sends seq=1 (200B, lost at start of 120ms blackout) and seq=2 (200B, arrives just before blackout)
+        pkt1 = pack_ull(PKT_DATA, seq=1, ack=0, payload=b"ESP_BLK_PKT_1_" * 14)
+        pkt2 = pack_ull(PKT_DATA, seq=2, ack=0, payload=b"ESP_BLK_PKT_2_" * 14)
+        self.link.feed_pc_rx_datagram(pkt2)  # seq=2 arrives out-of-order, starting gap timer
+
+        # Simulate 150ms Wi-Fi blackout (< 200ms threshold: must NOT drop seq=1!)
+        if self.engine._rx_reorder_gap_start > 0.0:
+            self.engine._rx_reorder_gap_start -= 0.150
+        stop_hb = threading.Event()
+        t_hb = threading.Thread(
+            target=self.engine.heartbeat_thread,
+            args=(self.link.mock_sock, stop_hb),
+            daemon=True,
+        )
+        t_hb.start()
+        time.sleep(0.015)
+        stop_hb.set()
+        t_hb.join(timeout=0.2)
+
+        # Blackout ends at 150ms (< 200ms): ESP's retransmission of seq=1 arrives at PC!
+        self.link.feed_pc_rx_datagram(pkt1)
+        delivered_pc = self._drain_pc_serial_queue_bytes()
+        self.assertEqual(
+            delivered_pc,
+            (b"ESP_BLK_PKT_1_" * 14) + (b"ESP_BLK_PKT_2_" * 14),
+            "PC dropped seq=1 during a 150ms blackout (< 200ms) because desync_gap_timeout_s was 30ms!",
+        )
+
+        # 2. PC -> ESP direction:
+        # PC sends seq=1 (lost at start of 150ms blackout) and seq=2 (arrives before blackout)
+        pc_pkt1 = pack_ull(PKT_DATA, seq=1, ack=2, payload=b"PC_BLK_PKT_1_" * 14)
+        pc_pkt2 = pack_ull(PKT_DATA, seq=2, ack=2, payload=b"PC_BLK_PKT_2_" * 14)
+        self.fw.push_udp_rx(pc_pkt2, ip=self.link.pc_ip, port=self.link.pc_port)
+        self.fw.step()
+
+        # Simulate 150ms Wi-Fi blackout (< 200ms threshold: ESP must NOT skip seq=1!)
+        self.fw.advance_time_ms(150.0)
+        self.fw.step()
+
+        # Blackout ends at 150ms: PC's retransmission of seq=1 arrives at ESP!
+        self.fw.push_udp_rx(pc_pkt1, ip=self.link.pc_ip, port=self.link.pc_port)
+        self.fw.step()
+        self.fw.drain_hw_tx_fifo(4096)
+
+        self.assertEqual(
+            self.fw.pop_uart_wire_tx(),
+            (b"PC_BLK_PKT_1_" * 14) + (b"PC_BLK_PKT_2_" * 14),
+            "ESP dropped seq=1 during a 150ms blackout (< 200ms) because rxReorderGapStartMs timeout was 30ms!",
+        )
+
+    def test_a12_bug_63_11_esp_tx_window_slot_bloat_during_120ms_blackout_recovers_100_percent(self):
+        """BUG-63-11 (CRITICAL): When a 120ms Wi-Fi blackout occurs while the ECU is streaming
+        frames every 4ms (30 frames over 120ms > 16 TX_WINDOW_SIZE slots), the ESP must NOT
+        evict/overwrite unacknowledged `txWindow` slots! It must buffer incoming UART bytes in
+        `Serial` RX FIFO / coalesce larger frames once `txWindow` is full, and recover 100% of
+        all 30 frames with zero dropped bytes as soon as the 120ms blackout ends.
+        """
+        self.link.establish_syn_session(baud=115200)
+        self.engine._app_open = True
+
+        expected_stream = bytearray()
+        # Simulate a 120ms complete Wi-Fi blackout (all UDP packets in both directions dropped!)
+        # while the ECU sends a 25-byte frame every 4ms (30 frames = 750 bytes in 120ms).
+        for frame_idx in range(30):
+            frame = f"ECU_FRM_{frame_idx:02d}_0123456789ABCD".encode("ascii")
+            expected_stream.extend(frame)
+            self.fw.push_uart_rx(frame)
+            self.fw.advance_time_ms(4.0)
+            self.fw.step()
+            # Complete Wi-Fi blackout: all UDP packets transmitted during these 120ms are lost!
+            self.fw.pop_all_udp_tx()
+
+        # Now at t = 120ms, Wi-Fi blackout ends! Run recovery ticks for up to 80ms (still < 200ms total)
+        for _ in range(15):
+            self.fw.advance_time_ms(5.0)
+            self.fw.step()
+            for _, _, resp in self.fw.pop_all_udp_tx():
+                self.link.esp_to_pc_wire.append(resp)
+            self.link.step_esp_to_pc()
+            self.link.step_pc_to_esp()
+
+        delivered = self._drain_pc_serial_queue_bytes()
+        self.assertEqual(
+            delivered,
+            bytes(expected_stream),
+            f"ESP txWindow bloated and overwrote unacked slots during 120ms blackout! "
+            f"Expected {len(expected_stream)}B, got {len(delivered)}B",
+        )
+
+    def test_a13_bug_63_12_esp_reorder_buffer_8_slots_and_lowest_seq_priority(self):
+        """BUG-63-12 (HIGH): If PC->ESP packet `seq=1` is lost and `seq=2..8` (7 packets within
+        `TX_WINDOW_HIGH=8`) arrive out-of-order (e.g. `seq=5,6,7,8` arrive before `seq=2,3,4`),
+        the ESP must store all 7 out-of-order packets (or prioritize lower sequence numbers
+        closest to `rxExpectedSeq`) so that when `seq=1` is retransmitted, all `seq=1..8` drain
+        in-order without getting stuck or dropping `seq=2..4`!
+        """
+        self.link.establish_syn_session(baud=115200)
+
+        # PC sends seq=1..8; seq=1 is lost, and seq=5,6,7,8 arrive before seq=2,3,4
+        pkts = {
+            s: pack_ull(PKT_DATA, seq=s, ack=0, payload=f"BLK_{s}_".encode("ascii"))
+            for s in range(1, 9)
+        }
+        arrival_order = [5, 6, 7, 8, 2, 3, 4]
+        for s in arrival_order:
+            self.fw.push_udp_rx(pkts[s], ip=self.link.pc_ip, port=self.link.pc_port)
+            self.fw.step()
+        self.fw.pop_all_udp_tx()
+
+        # Now retransmitted seq=1 arrives 15ms later!
+        self.fw.advance_time_ms(15.0)
+        self.fw.push_udp_rx(pkts[1], ip=self.link.pc_ip, port=self.link.pc_port)
+        self.fw.step()
+        self.fw.drain_hw_tx_fifo(4096)
+
+        self.assertEqual(
+            self.fw.rx_expected_seq,
+            9,
+            f"ESP rxExpectedSeq stuck at {self.fw.rx_expected_seq} (expected 9) because 4-slot rxReorderBuf dropped seq=2..4!",
+        )
+        self.assertEqual(
+            self.fw.pop_uart_wire_tx(),
+            b"".join(f"BLK_{s}_".encode("ascii") for s in range(1, 9)),
+        )
+
+    def test_a14_bug_63_14_reorder_deferred_uart_set_auto_drains_on_tx_ring_empty(self):
+        """BUG-63-14 (CRITICAL): If `seq=1` (250B `PKT_DATA` at 9600 baud) is delayed on Wi-Fi
+        while `seq=2` (`PKT_UART_SET` to 57600 baud) and `seq=3` (60B `PKT_DATA` at 57600 baud)
+        arrive first into `rxReorderBuf`:
+        1. When `seq=1` arrives, 128B go to `Serial` and 122B go to `uartTxRing` (`uartTxCount=122`).
+        2. `seq=2` (`PKT_UART_SET`) cannot be applied yet (`uartTxCount > 0`), so it stays in
+           `rxReorderBuf` at `d == 0`. ESP must NOT emit a spurious `FLAG_NACK` for `seq=2`!
+        3. As soon as `serviceUartTxRing()` drains those 122B (with ZERO new UDP packets arriving),
+           `handleUdpData()` must automatically drain `seq=2` (switching baud to 57600), drain
+           `seq=3` (60B at 57600 baud), and emit `PKT_UART_ACK(ack=3)`!
+        """
+        self.link.establish_syn_session(baud=9600)
+        data_9600 = b"A" * 250
+        cfg_57600 = UART_CFG_V2_STRUCT.pack(57600, 8, ord('N'), 1, 0)
+        data_57600 = b"B" * 60
+
+        pkt1 = pack_ull(PKT_DATA, seq=1, ack=0, payload=data_9600)
+        pkt2 = pack_ull(PKT_UART_SET, seq=2, ack=0, payload=cfg_57600)
+        pkt3 = pack_ull(PKT_DATA, seq=3, ack=0, payload=data_57600)
+
+        # 1. seq=2 (PKT_UART_SET) and seq=3 (PKT_DATA) arrive first (seq=1 was lost on Wi-Fi)
+        self.fw.push_udp_rx(pkt2, ip=self.link.pc_ip, port=self.link.pc_port)
+        self.fw.push_udp_rx(pkt3, ip=self.link.pc_ip, port=self.link.pc_port)
+        self.fw.step()
+        self.fw.pop_all_udp_tx()
+        self.assertEqual(self.fw.baud_rate, 9600)
+        self.assertEqual(self.fw.rx_expected_seq, 1)
+
+        # 2. Now seq=1 (250B > 128B hardware FIFO) arrives!
+        self.fw.push_udp_rx(pkt1, ip=self.link.pc_ip, port=self.link.pc_port)
+        self.fw.step()
+        self.assertEqual(self.fw.rx_expected_seq, 2)
+        self.assertGreater(self.fw.uart_tx_ring_count, 0)
+        self.assertEqual(self.fw.baud_rate, 9600)
+
+        # ESP must NOT have sent a spurious FLAG_NACK for seq=2 (since seq=2 is already in rxReorderBuf)
+        spurious_nacks = [
+            unpack_ull(raw) for _, _, raw in self.fw.pop_all_udp_tx()
+            if (unpack_ull(raw)[5] & FLAG_NACK)
+        ]
+        self.assertEqual(len(spurious_nacks), 0, "ESP emitted spurious FLAG_NACK for seq=2 already in rxReorderBuf!")
+
+        # 3. Hardware UART finishes shifting out seq=1's bytes at 9600 baud, with ZERO new UDP packets
+        self.fw.drain_hw_tx_fifo(512)
+        self.fw.advance_time_ms(15.0)
+        self.fw.step()
+        self.fw.drain_hw_tx_fifo(512)
+
+        # Both seq=2 (baud switch to 57600) and seq=3 (60B data) must have auto-drained!
+        self.assertEqual(self.fw.baud_rate, 57600, "Deferred PKT_UART_SET in rxReorderBuf was never drained after uartTxRing emptied!")
+        self.assertEqual(self.fw.rx_expected_seq, 4)
+        self.assertEqual(self.fw.pop_uart_wire_tx(), data_9600 + data_57600)
+
+        tx_replies = [unpack_ull(raw) for _, _, raw in self.fw.pop_all_udp_tx()]
+        uart_acks = [u for u in tx_replies if u[1] == PKT_UART_ACK]
+        self.assertTrue(len(uart_acks) >= 1, "ESP did not send PKT_UART_ACK after auto-draining deferred PKT_UART_SET!")
+        self.assertEqual(uart_acks[-1][3], 3)
+
+    def test_a15_bug_63_15_first_rst_at_boot_time_zero_and_malformed_packet_fuzzing(self):
+        """BUG-63-15 (HIGH): Immediately after ESP boot (`millis() < 20ms`), an orphan non-SYN
+        packet must immediately elicit `PKT_RST` (not suppressed by `lastRstMs = 0`).
+        Also verifies active session resilience against malformed/truncated/corrupt/spoofed UDP packets.
+        """
+        self.fw.reset()
+        self.fw.set_clocks(ms=1, us=1000)  # 1ms after boot (< 20ms rate limit window!)
+        orphan_pkt = pack_ull(PKT_DATA, seq=10, ack=5, payload=b"ORPHAN_AT_1MS")
+        self.fw.push_udp_rx(orphan_pkt, ip=self.link.pc_ip, port=self.link.pc_port)
+        self.fw.step()
+        rst_pkts = self.fw.pop_all_udp_tx()
+        self.assertEqual(len(rst_pkts), 1, "First PKT_RST at millis()=1ms (<20ms) was suppressed by lastRstMs=0!")
+        self.assertEqual(unpack_ull(rst_pkts[0][2])[1], PKT_RST)
+
+        # Establish active session and fuzz with malformed/corrupt/spoofed packets
+        self.link.establish_syn_session(baud=115200)
+        # 1. Truncated packet (< 8B header)
+        self.fw.push_udp_rx(b"\xA5\x03\x01", ip=self.link.pc_ip, port=self.link.pc_port)
+        # 2. Wrong magic byte (0x5A != 0xA5)
+        self.fw.push_udp_rx(b"\x5A\x03\x01\x00\x00\x00\x00\x00BAD_MAGIC", ip=self.link.pc_ip, port=self.link.pc_port)
+        # 3. Corrupt prev_len > bodyLen (prev_len=200 on 5-byte body)
+        corrupt_hdr = ULL_HEADER_STRUCT.pack(ULL_MAGIC, PKT_DATA, 1, 0, 200, 0) + b"SHORT"
+        self.fw.push_udp_rx(corrupt_hdr, ip=self.link.pc_ip, port=self.link.pc_port)
+        # 4. Spoofed packet from rogue IP/port
+        rogue_pkt = pack_ull(PKT_DATA, seq=1, ack=0, payload=b"ROGUE_INJECTION")
+        self.fw.push_udp_rx(rogue_pkt, ip="10.99.99.99", port=9999)
+        # 5. Oversized PKT_PING payload (64B -> must be clamped to 16B in PKT_PONG)
+        big_ping = pack_ull(PKT_PING, seq=0, ack=0, payload=b"P" * 64)
+        self.fw.push_udp_rx(big_ping, ip=self.link.pc_ip, port=self.link.pc_port)
+        self.fw.step()
+
+        pongs = [unpack_ull(raw) for _, _, raw in self.fw.pop_all_udp_tx() if unpack_ull(raw)[1] == PKT_PONG]
+        self.assertEqual(len(pongs), 1)
+        self.assertEqual(pongs[0][7], b"P" * 16)
+
+        # Valid seq=1 packet must still be accepted cleanly with zero corruption
+        valid_pkt = pack_ull(PKT_DATA, seq=1, ack=0, payload=b"CLEAN_VALID_STREAM")
+        self.fw.push_udp_rx(valid_pkt, ip=self.link.pc_ip, port=self.link.pc_port)
+        self.fw.step()
+        self.assertEqual(self.fw.rx_expected_seq, 2)
+        self.assertEqual(self.fw.pop_uart_wire_tx(), b"CLEAN_VALID_STREAM")
+
+    def test_a16_micros_and_millis_32bit_uint_rollover_boundary(self):
+        """Verify ESP8266 32-bit unsigned `micros()` (71.5-minute `0xFFFFFFFF -> 0`) and
+        `millis()` (49.7-day `0xFFFFFFFF -> 0`) timer wrap-arounds do not cause any stuck
+        coalescer, delayed-ACK, Fast-ARQ, or reorder gap timers.
+        """
+        self.link.establish_syn_session(baud=115200)
+        self.engine._app_open = True
+
+        # Jump clocks to 50us before 32-bit unsigned rollover on micros() and 1ms before millis()
+        self.fw.set_clocks(ms=0xFFFFFFFF - 1, us=0xFFFFFFFF - 50)
+        # Touch session activity at new clock epoch so session doesn't time out
+        self.fw.push_udp_rx(pack_ull(PKT_PING, seq=0, ack=0, payload=b"1234"), ip=self.link.pc_ip, port=self.link.pc_port)
+        self.fw.step()
+        self.fw.pop_all_udp_tx()
+
+        # Push UART RX bytes 50us before `micros()` wraps `0xFFFFFFFF -> 0`, then step 100us (< 250us idleGapUs) across rollover!
+        self.fw.push_uart_rx(b"PRE_WRAP_")
+        self.fw.advance_time_us(100)  # Crosses 0xFFFFFFFF -> 0x00000031!
+        self.fw.step()
+        self.fw.push_uart_rx(b"POST_WRAP")
+        self.fw.advance_time_us(2000)  # Crosses millis() 0xFFFFFFFF -> 0 and triggers lineIdleAfterFrame!
+        self.fw.step()
+
+        # Verify coalesced frame flushed across the 32-bit micros() and millis() wrap-around!
+        tx_pkts = self.fw.pop_all_udp_tx()
+        self.assertEqual(len(tx_pkts), 1, "Coalescer got stuck across 32-bit micros() rollover!")
+        self.assertEqual(unpack_ull(tx_pkts[0][2])[7], b"PRE_WRAP_POST_WRAP")
+
+        # Drop that packet and verify Fast-ARQ retransmits across the rollover after 12.5ms
+        self.fw.advance_time_us(12500)
+        self.fw.step()
+        retry_pkts = self.fw.pop_all_udp_tx()
+        self.assertEqual(len(retry_pkts), 1, "Fast-ARQ timer failed across 32-bit micros() rollover!")
+        self.assertEqual(unpack_ull(retry_pkts[0][2])[7], b"PRE_WRAP_POST_WRAP")
+
+    def test_a17_bidirectional_simultaneous_blackout_at_seq_65535_wraparound(self):
+        """Verify simultaneous bidirectional 110ms Wi-Fi blackout right across the 16-bit
+        sequence wrap-around (`65533 -> 65534 -> 65535 -> 0 -> 1 -> 2`) recovers 100% of bytes
+        in both directions with zero drops.
+        """
+        self.link.establish_syn_session(baud=115200)
+        self.engine._app_open = True
+
+        # Advance both PC->ESP and ESP->PC sequence numbers to 65533 using signed-positive steps
+        self.engine._tx_next_seq = 65533
+        self.engine._rx_expected_seq = 65533
+        for jump_seq in (25000, 50000, 65532):
+            self.fw.push_udp_rx(pack_ull(PKT_DATA, seq=jump_seq, ack=0, payload=b""), ip=self.link.pc_ip, port=self.link.pc_port)
+            self.fw.step()
+        self.fw.pop_all_udp_tx()
+        self.assertEqual(self.fw.rx_expected_seq, 65533)
+
+        expected_pc_to_esp = bytearray()
+        # Send 6 packets from PC->ESP across 65533, 65534, 65535, 0, 1, 2 during a 110ms blackout
+        # where 65533 and 65535 are dropped, while 65534, 0, 1, 2 arrive out-of-order!
+        for i in range(6):
+            msg = f"WRAP_BLK_{i}_".encode("ascii")
+            expected_pc_to_esp.extend(msg)
+            self.engine.send_data(msg)
+
+        # Drop seq=65533 and seq=65535 (indices 0 and 2); strip prev_data on index 1 and 3 to force Tier-2/3 across wrap
+        wire_pkts = list(self.link.pc_to_esp_wire)
+        self.link.pc_to_esp_wire.clear()
+        for idx, raw in enumerate(wire_pkts):
+            if idx in (0, 2):
+                continue
+            _, pt, sq, ak, _, fl, _, pl = unpack_ull(raw)
+            self.fw.push_udp_rx(pack_ull(pt, seq=sq, ack=ak, flags=fl, prev_data=b"", payload=pl), ip=self.link.pc_ip, port=self.link.pc_port)
+            self.fw.step()
+
+        # Simulate 110ms blackout (< 200ms) across the 65535 -> 0 wrap boundary
+        self.fw.advance_time_ms(110.0)
+        self.fw.step()
+        self.fw.pop_all_udp_tx()
+
+        # Blackout ends at 110ms: PC retransmits all unacked packets in _tx_window
+        with self.engine._udp_lock:
+            for sq, entry in list(self.engine._tx_window.items()):
+                self.engine._send_raw_ull_packet(
+                    entry['pkt_type'], seq=entry['seq'], flags=FLAG_NONE,
+                    prev_data=entry['prev_data'], payload=entry['payload']
+                )
+        self.link.step_pc_to_esp()
+        self.fw.drain_hw_tx_fifo(4096)
+
+        self.assertEqual(self.fw.rx_expected_seq, 3)
+        self.assertEqual(self.fw.pop_uart_wire_tx(), bytes(expected_pc_to_esp))
+
+    def test_a18_bug_63_16_permanent_loss_over_250ms_skips_hole_and_emits_domino_nack(self):
+        """BUG-63-16 (MEDIUM): When a packet loss exceeds the 250ms `desync_gap_timeout` (e.g.,
+        `seq=1` is permanently lost, `seq=2` is buffered, `seq=3` is also missing, and `seq=4`
+        is buffered), after >= 250ms the receiver skips `seq=1`, drains `seq=2`, and MUST
+        immediately emit `FLAG_NACK` for the remaining gap (`seq=3`), and must NOT drain if
+        `_serial_tx_queue` is full.
+        """
+        self.link.establish_syn_session(baud=115200)
+        self.engine._app_open = True
+
+        # 1. Test ESP side: seq=1 and seq=3 missing, seq=2 and seq=4 in rxReorderBuf
+        self.fw.push_udp_rx(pack_ull(PKT_DATA, seq=2, ack=0, payload=b"PKT2_"), ip=self.link.pc_ip, port=self.link.pc_port)
+        self.fw.push_udp_rx(pack_ull(PKT_DATA, seq=4, ack=0, payload=b"PKT4_"), ip=self.link.pc_ip, port=self.link.pc_port)
+        self.fw.step()
+        self.fw.pop_all_udp_tx()
+
+        # Advance 260ms (>= 250ms REORDER_GAP_TIMEOUT_MS)
+        self.fw.advance_time_ms(260.0)
+        self.fw.step()
+        self.assertEqual(self.fw.rx_expected_seq, 3)
+        self.assertEqual(self.fw.pop_uart_wire_tx(), b"PKT2_")
+        esp_replies = [unpack_ull(raw) for _, _, raw in self.fw.pop_all_udp_tx()]
+        self.assertTrue(
+            any((u[5] & FLAG_NACK) and u[3] == 2 for u in esp_replies),
+            "ESP did not emit FLAG_NACK(ack=2) for remaining missing seq=3 after skipping seq=1!",
+        )
+
+        # 2. Test PC side: seq=1 and seq=3 missing, seq=2 and seq=4 in _rx_reorder_buf
+        self.link.feed_pc_rx_datagram(pack_ull(PKT_DATA, seq=2, ack=0, payload=b"PC_PKT2_"))
+        self.link.feed_pc_rx_datagram(pack_ull(PKT_DATA, seq=4, ack=0, payload=b"PC_PKT4_"))
+        self.link.pc_to_esp_wire.clear()
+
+        # Age gap past 250ms
+        self.engine._rx_reorder_gap_start -= 0.260
+        stop_hb = threading.Event()
+        t_hb = threading.Thread(target=self.engine.heartbeat_thread, args=(self.link.mock_sock, stop_hb), daemon=True)
+        t_hb.start()
+        time.sleep(0.015)
+        stop_hb.set()
+        t_hb.join(timeout=0.2)
+
+        self.assertEqual(self.engine._rx_expected_seq, 3)
+        self.assertEqual(self._drain_pc_serial_queue_bytes(), b"PC_PKT2_")
+        pc_acks = [unpack_ull(raw) for raw in self.link.pc_to_esp_wire]
+        self.assertTrue(
+            any((u[5] & FLAG_NACK) and u[3] == 2 for u in pc_acks),
+            "PC did not emit FLAG_NACK(ack=2) for remaining missing seq=3 after skipping seq=1!",
+        )
+
+    # =========================================================================
+    # SECTION B: CORE FUNCTIONAL & FTDI PARITY VERIFICATION SUITE
+    # =========================================================================
+
+    def test_b01_scenario2_continuous_100ms_polling_unplugged_then_ecu_connected(self):
+        """Scenario 2: App sends a 20-byte polling frame every 100ms while ECU is unplugged,
+        then ECU is plugged in and responds. Verify `_tx_window` remains bounded (0..1) and
+        first response arrives cleanly.
+        """
+        self.link.establish_syn_session(baud=38400)
+        self.engine.on_app_connected()
+        self.link.step_pc_to_esp()
+        self.link.step_esp_to_pc()
+
+        poll_frame = b"\xAA\x55\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0A\x0B\x0C\x0D\x0E\x0F\x10\x11\x12"
+        for cycle in range(25):
+            self.engine.send_data(poll_frame)
+            self.assertLessEqual(len(self.engine._tx_window), 2)
+            self.link.step_pc_to_esp()
+            # ESP shifts bytes out to unplugged wire and delayed-ACK fires after 2ms
+            self.fw.advance_time_ms(2.5)
+            self.fw.step()
+            for _, _, resp in self.fw.pop_all_udp_tx():
+                self.link.esp_to_pc_wire.append(resp)
+            self.link.step_esp_to_pc()
+            self.assertEqual(len(self.engine._tx_window), 0)
+
+        self.assertEqual(self.fw.pop_uart_wire_tx(), poll_frame * 25)
+
+        # Now ECU is plugged in on cycle 26 and responds immediately
+        self.engine.send_data(poll_frame)
+        self.link.step_pc_to_esp()
+        self.fw.push_uart_rx(b"\x55\xAAOK_ECU_CONNECTED")
+        self.fw.advance_time_ms(2.5)
+        self.fw.step()
+        for _, _, resp in self.fw.pop_all_udp_tx():
+            self.link.esp_to_pc_wire.append(resp)
+        self.link.step_esp_to_pc()
+
+        self.assertEqual(self._drain_pc_serial_queue_bytes(), b"\x55\xAAOK_ECU_CONNECTED")
+
+    def test_b02_3wire_app_without_dtr_auto_connects_and_streams(self):
+        """Verify 3-wire ECU apps that never assert DTR/DSR work on initial startup (`_app_open=None`)
+        and automatically reconnect (`_app_open: False -> True`) when writing bytes after a prior close.
+        """
+        self.link.establish_syn_session(baud=9600)
+        self.assertIsNone(self.engine._app_open)
+
+        # 1. Initial `_app_open=None` delivers ESP->PC bytes
+        self.fw.push_uart_rx(b"INITIAL_3WIRE_DATA")
+        self.fw.advance_time_ms(3.0)
+        self.fw.step()
+        for _, _, resp in self.fw.pop_all_udp_tx():
+            self.link.esp_to_pc_wire.append(resp)
+        self.link.step_esp_to_pc()
+        self.assertEqual(self._drain_pc_serial_queue_bytes(), b"INITIAL_3WIRE_DATA")
+
+        # 2. Prior app closes with DSR drop (`_app_open = False`), then a 3-wire app opens without DTR
+        #    and writes bytes read by `tx_thread`
+        self.engine.on_app_disconnected()
+        self.assertIs(self.engine._app_open, False)
+
+        # Simulate tx_thread reading b"3WIRE_WAKEUP" from serial port
+        read_chunks = collections.deque([b"3WIRE_WAKEUP"])
+
+        class DummySer:
+            is_open = True
+            _port_handle = None
+
+            @property
+            def in_waiting(self):
+                return len(read_chunks[0]) if read_chunks else 0
+
+            def read(self, size=1):
+                if read_chunks:
+                    return read_chunks.popleft()
+                self_outer.engine.shutdown_event.set()
+                return b""
+
+        self_outer = self
+        self.engine.ser = DummySer()
+        self.engine.tx_thread(self.engine.parser)
+        self.engine.shutdown_event.clear()
+
+        self.assertIs(self.engine._app_open, True)
+        self.link.step_pc_to_esp()
+        self.assertEqual(self.fw.pop_uart_wire_tx(), b"3WIRE_WAKEUP")
+
+    def test_b03_tier1_fec_n_minus_1_zero_ms_packet_loss_recovery_bidirectional(self):
+        """Verify Tier-1 N-1 piggybacked payload redundancy recovers single lost packets in 0ms
+        in both directions (PC -> ESP and ESP -> PC).
+        """
+        self.link.establish_syn_session(baud=115200)
+        self.engine._app_open = True
+
+        # 1. PC -> ESP: send pkt 1 (dropped) and pkt 2 (carries pkt 1 in prev_data)
+        self.engine.send_data(b"PC_PKT_1")
+        self.engine.send_data(b"PC_PKT_2")
+        self.assertEqual(len(self.link.pc_to_esp_wire), 2)
+        self.link.pc_to_esp_wire.popleft()  # Drop pkt 1!
+        self.link.step_pc_to_esp()          # Deliver only pkt 2
+
+        self.assertEqual(self.fw.rx_expected_seq, 3)
+        self.assertEqual(self.fw.pop_uart_wire_tx(), b"PC_PKT_1PC_PKT_2")
+
+        # 2. ESP -> PC: ESP sends pkt 1 (dropped) and pkt 2 (carries pkt 1 in prev_data)
+        self.fw.push_uart_rx(b"ESP_PKT_1")
+        self.fw.advance_time_ms(3.0)
+        self.fw.step()
+        esp_pkt1 = self.fw.pop_all_udp_tx()
+        self.assertEqual(len(esp_pkt1), 1)  # Drop esp_pkt1!
+
+        self.fw.push_uart_rx(b"ESP_PKT_2")
+        self.fw.advance_time_ms(3.0)
+        self.fw.step()
+        for _, _, resp in self.fw.pop_all_udp_tx():
+            self.link.esp_to_pc_wire.append(resp)
+
+        fec_before = self.engine.fec_recoveries
+        self.link.step_esp_to_pc()
+        self.assertEqual(self.engine.fec_recoveries, fec_before + 1)
+        self.assertEqual(self._drain_pc_serial_queue_bytes(), b"ESP_PKT_1ESP_PKT_2")
+
+    def test_b04_tier2_nack_and_tier3_fast_arq_exponential_backoff(self):
+        """Verify Tier-2 NACK immediate retransmission and Tier-3 Fast-ARQ graded 1.5x RTO
+        progression (12, 18, 24, 36, 54, 80, 80 ms).
+        """
+        expected_rtos = [0.012, 0.018, 0.024, 0.036, 0.054, 0.080, 0.080, 0.080]
+        for r, exp in enumerate(expected_rtos):
+            self.assertAlmostEqual(compute_arq_rto(r), exp, places=5)
+
+        # Verify ESP Fast-ARQ holds off past 8.0ms and retransmits unacked slot after 12.0ms
+        self.link.establish_syn_session(baud=115200)
+        self.fw.push_uart_rx(b"ARQ_RETRY_PAYLOAD")
+        self.fw.advance_time_ms(3.0)
+        self.fw.step()
+        first_tx = self.fw.pop_all_udp_tx()
+        self.assertEqual(len(first_tx), 1)
+
+        # Advance 8.0ms (< FAST_ARQ_RTO_US = 12000us): must NOT trigger a spurious retry
+        self.fw.advance_time_ms(8.0)
+        self.fw.step()
+        self.assertEqual(len(self.fw.pop_all_udp_tx()), 0)
+
+        # Advance another 4.5ms (12.5ms total > 12000us) without ACKing -> retry #1
+        self.fw.advance_time_ms(4.5)
+        self.fw.step()
+        retry_tx = self.fw.pop_all_udp_tx()
+        self.assertEqual(len(retry_tx), 1)
+        _, _, raw_retry = retry_tx[0]
+        _, pkt_type, seq, _, _, flags, _, payload = unpack_ull(raw_retry)
+        self.assertEqual(pkt_type, PKT_DATA)
+        self.assertEqual(seq, 1)
+        self.assertEqual((flags >> 4) & 0x07, 1)
+        self.assertEqual(payload, b"ARQ_RETRY_PAYLOAD")
+
+        # Advance 18.5ms (> 18000us tier #2) -> retry #2 with retries=2
+        self.fw.advance_time_ms(18.5)
+        self.fw.step()
+        retry2_tx = self.fw.pop_all_udp_tx()
+        self.assertEqual(len(retry2_tx), 1)
+        _, pkt_type2, seq2, _, _, flags2, _, _ = unpack_ull(retry2_tx[0][2])
+        self.assertEqual(pkt_type2, PKT_DATA)
+        self.assertEqual(seq2, 1)
+        self.assertEqual((flags2 >> 4) & 0x07, 2)
+
+    def test_b05_16bit_sequence_wraparound_65535_to_0_bidirectional(self):
+        """Verify seamless 16-bit sequence number wrap-around across 65534 -> 65535 -> 0 -> 1 -> 2."""
+        self.link.establish_syn_session(baud=115200)
+        self.engine._app_open = True
+
+        # Set sequence numbers on both sides to 65534
+        self.engine._tx_next_seq = 65534
+        self.fw.lib.fw_init()
+        self.link.establish_syn_session(baud=115200)
+
+        for i in range(6):
+            msg = f"WRAP_MSG_{i}".encode("ascii")
+            self.engine.send_data(msg)
+            self.link.step_pc_to_esp()
+            self.fw.advance_time_ms(2.5)
+            self.fw.step()
+            for _, _, resp in self.fw.pop_all_udp_tx():
+                self.link.esp_to_pc_wire.append(resp)
+            self.link.step_esp_to_pc()
+
+        self.assertEqual(
+            self.fw.pop_uart_wire_tx(),
+            b"".join(f"WRAP_MSG_{i}".encode("ascii") for i in range(6)),
+        )
+
+    def test_b06_esp_brownout_reboot_emits_rate_limited_pkt_rst_and_recovers(self):
+        """Verify that if the ESP8266 reboots mid-session (losing `udpSessionActive`), incoming
+        non-SYN packets trigger a rate-limited `PKT_RST (0x09)` (at most 1 per 20ms), and the
+        PC `rx_thread` immediately flags `_session_down` to re-handshake.
+        """
+        self.link.establish_syn_session(baud=115200)
+        self.assertTrue(self.fw.session_active)
+
+        # Simulate ESP brownout reboot
+        self.fw.reset()
+        self.assertFalse(self.fw.session_active)
+
+        # PC sends two data packets 5ms apart
+        pkt1 = pack_ull(PKT_DATA, seq=5, ack=3, payload=b"PING_AFTER_REBOOT_1")
+        pkt2 = pack_ull(PKT_DATA, seq=6, ack=3, payload=b"PING_AFTER_REBOOT_2")
+        self.fw.push_udp_rx(pkt1, ip=self.link.pc_ip, port=self.link.pc_port)
+        self.fw.step()
+        rst_list_1 = self.fw.pop_all_udp_tx()
+        self.assertEqual(len(rst_list_1), 1)
+        _, _, raw_rst = rst_list_1[0]
+        magic, pkt_type, _, _, _, _, _, _ = unpack_ull(raw_rst)
+        self.assertEqual(magic, ULL_MAGIC)
+        self.assertEqual(pkt_type, PKT_RST)
+
+        # Within 5ms (< 20ms rate limit), second non-SYN packet must NOT emit another RST
+        self.fw.advance_time_ms(5.0)
+        self.fw.push_udp_rx(pkt2, ip=self.link.pc_ip, port=self.link.pc_port)
+        self.fw.step()
+        self.assertEqual(len(self.fw.pop_all_udp_tx()), 0)
+
+        # After 25ms (>= 20ms), next non-SYN packet emits RST again
+        self.fw.advance_time_ms(25.0)
+        self.fw.push_udp_rx(pkt2, ip=self.link.pc_ip, port=self.link.pc_port)
+        self.fw.step()
+        self.assertEqual(len(self.fw.pop_all_udp_tx()), 1)
+
+        # Feeding PKT_RST to PC rx_thread must immediately set _session_down
+        self.engine._session_down.clear()
+        s_engine = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s_engine.bind(("127.0.0.1", 0))
+        s_engine.settimeout(0.05)
+        s_peer = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s_peer.bind(("127.0.0.1", 0))
+        try:
+            self.engine._target_addr = s_peer.getsockname()
+            self.engine.sock = s_engine
+            stop_ev = threading.Event()
+            s_peer.sendto(raw_rst, s_engine.getsockname())
+            t = threading.Thread(target=self.engine.rx_thread, args=(s_engine, stop_ev), daemon=True)
+            t.start()
+            t.join(timeout=0.3)
+            self.assertTrue(self.engine._session_down.is_set())
+        finally:
+            s_engine.close()
+            s_peer.close()
+
+    def test_b07_esp_tsr_drain_delay_and_low_baud_5ms_clamp(self):
+        """Verify ESP C++ firmware uses exact active frame-bit TSR delay (10 bits for 8N1,
+        11 for 8E1/8O1, 12 for 8E2/8O2 + 50us) with idle-aware skip (0us when TX is idle,
+        partial remaining wait when mid-frame) and 100% non-blocking dynamic TSR state machine
+        when remaining delay > 5000us.
+        """
+        self.link.establish_syn_session(baud=9600)
+
+        # 1a. Idle switch (no TX bytes sent yet): 9600 -> 57600 completes with 0us delay!
+        cfg_57600_8n1 = UART_CFG_V2_STRUCT.pack(57600, 8, ord('N'), 1, 0)
+        self.fw.push_udp_rx(pack_ull(PKT_UART_SET, seq=1, ack=0, payload=cfg_57600_8n1), ip=self.link.pc_ip, port=self.link.pc_port)
+        self.fw.step()
+        self.assertEqual(self.fw.baud_rate, 57600)
+        self.assertEqual(self.fw.last_delay_us, 0, "Idle TX baud switch must skip TSR delay (0us)!")
+
+        # 1b. Switch back to 9600 8N1 (idle) and send 1 byte -> switch to 57600 8E2:
+        #     Exact 8N1 = 10 bits: (10 * 1,000,000) // 9600 + 50 = 1091us
+        cfg_9600_8n1 = UART_CFG_V2_STRUCT.pack(9600, 8, ord('N'), 1, 0)
+        self.fw.push_udp_rx(pack_ull(PKT_UART_SET, seq=2, ack=0, payload=cfg_9600_8n1), ip=self.link.pc_ip, port=self.link.pc_port)
+        self.fw.step()
+        self.assertEqual(self.fw.last_delay_us, 0)
+
+        self.fw.push_udp_rx(pack_ull(PKT_DATA, seq=3, ack=0, payload=b"X"), ip=self.link.pc_ip, port=self.link.pc_port)
+        self.fw.step()
+        self.assertEqual(self.fw.pop_uart_wire_tx(), b"X")
+        cfg_57600_8e2 = UART_CFG_V2_STRUCT.pack(57600, 8, ord('E'), 2, 0)
+        self.fw.push_udp_rx(pack_ull(PKT_UART_SET, seq=4, ack=0, payload=cfg_57600_8e2), ip=self.link.pc_ip, port=self.link.pc_port)
+        self.fw.step()
+        self.assertEqual(self.fw.baud_rate, 57600)
+        self.assertEqual(self.fw.last_delay_us, 1091)
+
+        # 2. Send 1 byte at 57600 8E2 (12 bits!) -> switch to 360 8N1:
+        #    Exact 8E2 = 12 bits: (12 * 1,000,000) // 57600 + 50 = 258us
+        self.fw.push_udp_rx(pack_ull(PKT_DATA, seq=5, ack=0, payload=b"Y"), ip=self.link.pc_ip, port=self.link.pc_port)
+        self.fw.step()
+        self.assertEqual(self.fw.pop_uart_wire_tx(), b"Y")
+        cfg_360 = UART_CFG_V2_STRUCT.pack(360, 8, ord('N'), 1, 0)
+        self.fw.push_udp_rx(pack_ull(PKT_UART_SET, seq=6, ack=0, payload=cfg_360), ip=self.link.pc_ip, port=self.link.pc_port)
+        self.fw.step()
+        self.assertEqual(self.fw.baud_rate, 360)
+        self.assertEqual(self.fw.last_delay_us, 258)
+        self.fw.pop_all_udp_tx()
+
+        # 3. KWP2000 fast-init: send 0x00 pulse at 360 8N1, then switch 360 -> 10400 with PURGE_RX
+        #    Exact 10-bit TSR drain = (10 * 1,000,000) // 360 + 50 = 27,827us (NON-BLOCKING!)
+        self.fw.push_udp_rx(pack_ull(PKT_DATA, seq=7, ack=0, payload=b"\x00"), ip=self.link.pc_ip, port=self.link.pc_port)
+        self.fw.step()
+        self.assertEqual(self.fw.pop_uart_wire_tx(), b"\x00")
+        self.fw.drain_hw_tx_fifo(128)  # 0x00 moved from HW TX FIFO into TSR
+
+        cfg_10400 = UART_CFG_V2_STRUCT.pack(10400, 8, ord('N'), 1, UART_CTL_PURGE_RX)
+        self.fw.push_udp_rx(pack_ull(PKT_UART_SET, seq=8, ack=0, payload=cfg_10400), ip=self.link.pc_ip, port=self.link.pc_port)
+        self.fw.step()
+        # Must NOT block loop() (last_delay_us unchanged at 258), must NOT chop 0x00 early,
+        # and must keep rx_expected_seq at 8 until switch completes (never ACK PKT_UART_SET early!).
+        self.assertEqual(self.fw.last_delay_us, 258)
+        self.assertEqual(self.fw.baud_rate, 360)
+        self.assertEqual(self.fw.rx_expected_seq, 8)
+        init_udp = [unpack_ull(raw) for _, _, raw in self.fw.pop_all_udp_tx()]
+        self.assertFalse(any(u[1] == PKT_UART_ACK for u in init_udp))
+        self.assertTrue(all(u[3] == 7 for u in init_udp), f"Must not ACK seq=8 before switch completes: {init_udp}")
+
+        # While 360-baud pulse is shifting out:
+        # - K-line RX echo arrives
+        # - PC ARQ timer retransmits seq=8 (PKT_UART_SET) at +10ms
+        # - seq=9 is dropped on Wi-Fi and seq=10 arrives carrying prev_data=b"KWP_REQ" (Tier-1 FEC mid-switch!)
+        self.fw.advance_time_ms(10.0)
+        self.fw.push_uart_rx(b"\x00")  # K-line echo of 360-baud pulse
+        self.fw.push_udp_rx(pack_ull(PKT_UART_SET, seq=8, ack=0, payload=cfg_10400), ip=self.link.pc_ip, port=self.link.pc_port)
+        self.fw.push_udp_rx(
+            pack_ull(PKT_DATA, seq=10, ack=0, prev_data=b"KWP_REQ", payload=b"_TAIL"),
+            ip=self.link.pc_ip,
+            port=self.link.pc_port,
+        )
+        self.fw.step()
+        self.assertEqual(self.fw.baud_rate, 360)
+        self.assertEqual(self.fw.rx_expected_seq, 8)
+        self.assertEqual(self.fw.pop_uart_wire_tx(), b"", "FEC prev_data & new-baud data must NOT bypass baudSwitchPending!")
+        # Must NOT forward K-line echo, emit premature PKT_UART_ACK, ACK seq=8, or NACK seq=8
+        mid_udp = [unpack_ull(raw) for _, _, raw in self.fw.pop_all_udp_tx()]
+        self.assertFalse(any(u[1] == PKT_DATA for u in mid_udp))
+        self.assertFalse(any(u[1] == PKT_UART_ACK for u in mid_udp))
+        self.assertFalse(any((u[5] & FLAG_NACK) for u in mid_udp))
+        self.assertTrue(all(u[3] == 7 for u in mid_udp))
+
+        # At 25ms (< 27.827ms exact 10-bit 8N1 frame), still shifting out at 360 baud
+        self.fw.advance_time_ms(15.0)
+        self.fw.step()
+        self.assertEqual(self.fw.baud_rate, 360)
+        self.assertEqual(self.fw.pop_uart_wire_tx(), b"")
+
+        # Past 28ms (> 27.827ms -> 5.56ms faster than 12-bit!) -> switches to 10400, purges echo,
+        # emits PKT_UART_ACK(ack=8), and delivers BOTH FEC-recovered seq=9 and seq=10 at 10400!
+        self.fw.advance_time_ms(3.0)
+        self.fw.step()
+        self.assertEqual(self.fw.baud_rate, 10400)
+        self.assertEqual(self.fw.last_delay_us, 258)  # Zero blocking delayMicroseconds!
+        self.assertEqual(self.fw.rx_expected_seq, 11)
+        self.assertEqual(self.fw.pop_uart_wire_tx(), b"KWP_REQ_TAIL")
+        done_udp = [unpack_ull(raw) for _, _, raw in self.fw.pop_all_udp_tx()]
+        self.assertTrue(any(u[1] == PKT_UART_ACK and u[3] == 8 for u in done_udp))
+        self.assertEqual(self.fw.uart_rx_avail, 0, "Deferred PURGE_RX must clear K-line echo")
+
+        # 3b. Idle-aware partial & full skip at 200 baud (8N1 exact = 50.05ms, NOT 60.05ms):
+        self.fw.drain_hw_tx_fifo(128)
+        cfg_200 = UART_CFG_V2_STRUCT.pack(200, 8, ord('N'), 1, 0)
+        cfg_115200 = UART_CFG_V2_STRUCT.pack(115200, 8, ord('N'), 1, 0)
+        self.fw.push_udp_rx(pack_ull(PKT_UART_SET, seq=11, ack=0, payload=cfg_200), ip=self.link.pc_ip, port=self.link.pc_port)
+        self.fw.step()
+        self.assertEqual(self.fw.baud_rate, 200)
+
+        # Idle switch away from 200 baud (no TX byte sent) -> completes immediately in 0us!
+        self.fw.push_udp_rx(pack_ull(PKT_UART_SET, seq=12, ack=0, payload=cfg_115200), ip=self.link.pc_ip, port=self.link.pc_port)
+        self.fw.step()
+        self.assertEqual(self.fw.baud_rate, 115200, "Idle 200->115200 switch must complete immediately (0us)!")
+
+        # Partial remaining wait at 200 baud: send byte, anchor FIFO empty, elapse 30ms -> only 20.05ms left!
+        self.fw.push_udp_rx(pack_ull(PKT_UART_SET, seq=13, ack=0, payload=cfg_200), ip=self.link.pc_ip, port=self.link.pc_port)
+        self.fw.step()
+        self.fw.push_udp_rx(pack_ull(PKT_DATA, seq=14, ack=0, payload=b"\xAA"), ip=self.link.pc_ip, port=self.link.pc_port)
+        self.fw.step()
+        self.fw.pop_uart_wire_tx()
+        self.fw.drain_hw_tx_fifo(128)
+        self.fw.step()  # Anchors uartTxFifoEmptyUs now
+        self.fw.advance_time_ms(30.0)
+        self.fw.push_udp_rx(pack_ull(PKT_UART_SET, seq=15, ack=0, payload=cfg_115200), ip=self.link.pc_ip, port=self.link.pc_port)
+        self.fw.step()
+        self.assertEqual(self.fw.baud_rate, 200)
+        self.fw.advance_time_ms(18.0)  # 48ms total (< 50.05ms)
+        self.fw.step()
+        self.assertEqual(self.fw.baud_rate, 200)
+        self.fw.advance_time_ms(3.0)   # 51ms total (> 50.05ms -> 10ms faster than 12-bit!)
+        self.fw.step()
+        self.assertEqual(self.fw.baud_rate, 115200)
+
+        # 4. 300 baud -> 115200 baud with non-empty HW TX FIFO + >250ms FIFO drain:
+        #    Must wait for FIFO empty + exact 33.38ms (10-bit 8N1) TSR, AND must NOT let 250ms
+        #    gap-skipper expire while baudSwitchPending is draining!
+        self.fw.drain_hw_tx_fifo(128)
+        cfg_300 = UART_CFG_V2_STRUCT.pack(300, 8, ord('N'), 1, 0)
+        self.fw.push_udp_rx(pack_ull(PKT_UART_SET, seq=16, ack=0, payload=cfg_300), ip=self.link.pc_ip, port=self.link.pc_port)
+        self.fw.step()
+        self.assertEqual(self.fw.baud_rate, 300)
+
+        self.fw.push_udp_rx(pack_ull(PKT_DATA, seq=17, ack=0, payload=b"AB"), ip=self.link.pc_ip, port=self.link.pc_port)
+        self.fw.step()
+        self.assertEqual(self.fw.pop_uart_wire_tx(), b"AB")
+        # Leave b"AB" inside mock HW TX FIFO while requesting switch to 115200 (seq=18)
+        # and receiving out-of-order seq=20 (seq=19 genuinely missing) during a 260ms FIFO drain
+        self.fw.push_udp_rx(pack_ull(PKT_UART_SET, seq=18, ack=0, payload=cfg_115200), ip=self.link.pc_ip, port=self.link.pc_port)
+        self.fw.push_udp_rx(pack_ull(PKT_DATA, seq=20, ack=0, payload=b"LATE"), ip=self.link.pc_ip, port=self.link.pc_port)
+        self.fw.step()
+        self.fw.advance_time_ms(260.0)  # Exceeds 250ms REORDER_GAP_TIMEOUT_MS while HW TX FIFO drains!
+        self.fw.step()
+        self.assertEqual(self.fw.baud_rate, 300, "Must wait until HW TX FIFO drains before starting TSR timer")
+        self.assertEqual(self.fw.rx_expected_seq, 18)
+
+        # Drain HW TX FIFO -> starts exact 33.38ms (10-bit 8N1) TSR timer
+        self.fw.drain_hw_tx_fifo(128)
+        self.fw.step()
+        self.fw.advance_time_ms(30.0)
+        self.fw.step()
+        self.assertEqual(self.fw.baud_rate, 300, "Must wait full 33.38ms exact 10-bit TSR drain at 300 baud")
+        self.fw.pop_all_udp_tx()
+
+        self.fw.advance_time_ms(4.0)
+        self.fw.step()
+        self.assertEqual(self.fw.baud_rate, 115200)
+        # Gap timer was paused during drain, so missing seq=19 must NOT be skipped and MUST be NACKed!
+        self.assertEqual(self.fw.rx_expected_seq, 19)
+        self.assertEqual(self.fw.pop_uart_wire_tx(), b"")
+        post_udp = [unpack_ull(raw) for _, _, raw in self.fw.pop_all_udp_tx()]
+        self.assertTrue(any(u[1] == PKT_UART_ACK and u[3] == 18 for u in post_udp))
+        self.assertTrue(any(u[1] == PKT_ACK and u[3] == 18 and (u[5] & FLAG_NACK) for u in post_udp))
+
+        # Deliver missing seq=19 -> both seq=19 and buffered seq=20 flush in exact order at 115200!
+        self.fw.push_udp_rx(pack_ull(PKT_DATA, seq=19, ack=0, payload=b"FIRST_"), ip=self.link.pc_ip, port=self.link.pc_port)
+        self.fw.step()
+        self.assertEqual(self.fw.rx_expected_seq, 21)
+        self.assertEqual(self.fw.pop_uart_wire_tx(), b"FIRST_LATE")
+
+        # 5. Minimum supported baud boundary: 100 baud accepted (100.05ms exact 10-bit TSR), 99 baud rejected
+        self.fw.drain_hw_tx_fifo(128)
+        cfg_99 = UART_CFG_V2_STRUCT.pack(99, 8, ord('N'), 1, 0)
+        self.fw.push_udp_rx(pack_ull(PKT_UART_SET, seq=21, ack=0, payload=cfg_99), ip=self.link.pc_ip, port=self.link.pc_port)
+        self.fw.step()
+        self.assertEqual(self.fw.baud_rate, 115200, "Baud < 100 must be rejected by ESP")
+
+        cfg_100 = UART_CFG_V2_STRUCT.pack(100, 8, ord('N'), 1, 0)
+        self.fw.push_udp_rx(pack_ull(PKT_UART_SET, seq=22, ack=0, payload=cfg_100), ip=self.link.pc_ip, port=self.link.pc_port)
+        self.fw.step()
+        self.assertEqual(self.fw.baud_rate, 100, "100 baud must be accepted by ESP")
+
+        self.fw.push_udp_rx(pack_ull(PKT_DATA, seq=23, ack=0, payload=b"\x55"), ip=self.link.pc_ip, port=self.link.pc_port)
+        self.fw.step()
+        self.fw.drain_hw_tx_fifo(128)
+        self.fw.pop_uart_wire_tx()
+        self.fw.push_udp_rx(pack_ull(PKT_UART_SET, seq=24, ack=0, payload=cfg_115200), ip=self.link.pc_ip, port=self.link.pc_port)
+        self.fw.step()
+        self.fw.advance_time_ms(95.0)   # < 100.05ms exact 10-bit
+        self.fw.step()
+        self.assertEqual(self.fw.baud_rate, 100, "Must wait full 100.05ms exact 10-bit TSR drain at 100 baud")
+        self.fw.advance_time_ms(6.0)    # > 100.05ms
+        self.fw.step()
+        self.assertEqual(self.fw.baud_rate, 115200)
+
+        # Bridge parser boundary: 100 accepted when whitelisted down to 100, 99 rejected
+        self.engine.update_settings(
+            com_setting_policy='whitelist',
+            whitelist_settings={
+                'parity': ['N'], 'bytesize': [8], 'stopbits': [1],
+                'baud_range': (100, 2000000), 'default_baud': 9600,
+            },
+            baud_range=(100, 2000000),
+        )
+        self.engine.parser.parse_and_forward(make_c0c_baud_event(100))
+        self.assertEqual(self.engine.parser.current_settings['baudrate'], 100)
+        self.engine.parser.parse_and_forward(make_c0c_baud_event(99))
+        self.assertEqual(self.engine.parser.current_settings['baudrate'], 100)
+
+        # 6. Multi-byte HW TX FIFO at 9600 baud (10 bytes = ~11.5ms > 5ms):
+        #    Must use non-blocking state machine instead of blocking Serial.flush()!
+        self.fw.drain_hw_tx_fifo(128)
+        self.fw.push_udp_rx(pack_ull(PKT_UART_SET, seq=25, ack=0, payload=cfg_9600_8n1), ip=self.link.pc_ip, port=self.link.pc_port)
+        self.fw.step()
+        self.assertEqual(self.fw.baud_rate, 9600)
+
+        self.fw.push_udp_rx(pack_ull(PKT_DATA, seq=26, ack=0, payload=b"0123456789"), ip=self.link.pc_ip, port=self.link.pc_port)
+        self.fw.step()
+        self.assertEqual(self.fw.pop_uart_wire_tx(), b"0123456789")
+        # Leave 10 bytes inside HW TX FIFO -> (10 + 1) * 1.04ms = 11.5ms > 5ms -> must defer!
+        delay_before = self.fw.last_delay_us
+        self.fw.push_udp_rx(pack_ull(PKT_UART_SET, seq=27, ack=0, payload=cfg_115200), ip=self.link.pc_ip, port=self.link.pc_port)
+        self.fw.step()
+        self.assertEqual(self.fw.baud_rate, 9600, "Multi-byte 9600-baud HW TX FIFO must defer non-blocking!")
+        self.assertEqual(self.fw.last_delay_us, delay_before, "Must NOT block loop() via Serial.flush() + delayMicroseconds!")
+
+        self.fw.drain_hw_tx_fifo(128)
+        self.fw.step()
+        self.fw.advance_time_ms(1.2)  # > 1.091ms final-byte 8N1 TSR at 9600 baud
+        self.fw.step()
+        self.assertEqual(self.fw.baud_rate, 115200)
+
+    def test_b08_rfc2217_inband_parser_0xff_transparency_and_framing_events(self):
+        """Verify 100% binary transparency for high-entropy ECU calibration maps containing
+        escaped `0xFF` bytes (`0xFF 0xFF`, `0xFF 0x00`, `0xFF 0x01 0x00 <byte>`) interleaved
+        with baud rate changes.
+        """
+        self.link.establish_syn_session(baud=9600)
+        raw_map_part1 = bytes([0x00, 0xFF, 0xA5, 0xFF, 0x10, 0x55, 0xFE, 0xFF])
+        escaped_part1 = raw_map_part1.replace(b"\xff", b"\xff\xff")
+        raw_map_part2 = bytes(range(256))
+        escaped_part2 = raw_map_part2.replace(b"\xff", b"\xff\x00")
+
+        combined_c0c_stream = (
+            escaped_part1
+            + make_c0c_baud_event(57600)
+            + escaped_part2
+        )
+        self.engine.parser.parse_and_forward(combined_c0c_stream)
+
+        # Step 1: ESP drains part1 (8 bytes @ 9600 baud -> ~9.4ms non-blocking FIFO+TSR drain)
+        # before applying PKT_UART_SET(57600), then applies part2
+        self.link.step_pc_to_esp()
+        self.fw.drain_hw_tx_fifo(4096)
+        self.fw.step()
+        self.fw.advance_time_ms(1.5)  # > 1.091ms final-byte 8N1 TSR at 9600 baud
+        self.fw.step()
+        for _, _, resp in self.fw.pop_all_udp_tx():
+            self.link.esp_to_pc_wire.append(resp)
+        self.link.step_esp_to_pc()
+
+        # Retransmit any packet held back while uartTxCount > 0 during baud switch
+        for seq_k, entry in list(self.engine._tx_window.items()):
+            self.engine._send_raw_ull_packet(
+                entry['pkt_type'], seq=entry['seq'], flags=FLAG_NONE,
+                prev_data=entry['prev_data'], payload=entry['payload']
+            )
+        self.link.step_pc_to_esp()
+
+        self.assertEqual(self.fw.baud_rate, 57600)
+        self.assertEqual(self.fw.pop_uart_wire_tx(), raw_map_part1 + raw_map_part2)
+
+    def test_b09_win32_overlapped_partial_write_resumption_and_stale_2s_drop(self):
+        """Verify `serial_delivery_thread` resumes partial overlapped writes from exact byte
+        offset (`off += n`) without duplicating bytes, and drops chunks older than 2.0s.
+        """
+        written_slices = []
+        call_sizes = [3, 0, 4, 3]  # Partial write 3B, stall 0B, partial 4B, final 3B = 10B
+
+        class DummySer:
+            is_open = True
+            _port_handle = 999
+
+        self.engine.ser = DummySer()
+        self.engine._app_open = True
+
+        def fake_safe_write(ser, data):
+            n = call_sizes.pop(0) if call_sizes else len(data)
+            if n > 0:
+                written_slices.append(bytes(data[:n]))
+            return n
+
+        with patch.object(self.engine, "_safe_serial_write", side_effect=fake_safe_write):
+            # 1. Enqueue a fresh 10-byte chunk
+            self.engine._serial_tx_queue.put_nowait((self.engine._write_gen, time.perf_counter(), b"0123456789"))
+            # 2. Enqueue a stale chunk (> 2.0s old)
+            self.engine._serial_tx_queue.put_nowait((self.engine._write_gen, time.perf_counter() - 2.5, b"STALE_DATA"))
+            # 3. Enqueue a wrong-generation chunk
+            self.engine._serial_tx_queue.put_nowait((self.engine._write_gen - 1, time.perf_counter(), b"OLD_GEN"))
+            # 4. Sentinel to stop thread
+            self.engine._serial_tx_queue.put_nowait(None)
+
+            self.engine.serial_delivery_thread()
+
+        self.assertEqual(b"".join(written_slices), b"0123456789")
+        self.assertEqual(written_slices, [b"012", b"3456", b"789"])
+
+    def test_b10_end_to_end_chaos_udp_loss_and_out_of_order_stress(self):
+        """Stress test bidirectional streaming between `BridgeEngine` and compiled C++
+        `NativeEspFirmware` under deterministic 20% packet drops and out-of-order delivery.
+        """
+        self.link.establish_syn_session(baud=115200)
+        self.engine._app_open = True
+        rng = random.Random(42)
+
+        expected_pc_to_esp = bytearray()
+        expected_esp_to_pc = bytearray()
+
+        for i in range(30):
+            tx_msg = f"PC_FRAME_{i:02d}_PAYLOAD_".encode("ascii")
+            rx_msg = f"ECU_REPLY_{i:02d}_DATA_".encode("ascii")
+            expected_pc_to_esp.extend(tx_msg)
+            expected_esp_to_pc.extend(rx_msg)
+
+            self.engine.send_data(tx_msg)
+            # Drop 20% of first-attempt packets
+            self.link.step_pc_to_esp(drop_predicate=lambda _: rng.random() < 0.20)
+            self.fw.drain_hw_tx_fifo(512)
+
+            self.fw.push_uart_rx(rx_msg)
+            self.fw.advance_time_ms(3.0)
+            self.fw.step()
+            for _, _, resp in self.fw.pop_all_udp_tx():
+                self.link.esp_to_pc_wire.append(resp)
+
+            self.link.step_esp_to_pc(drop_predicate=lambda _: rng.random() < 0.20)
+
+            # Run Fast-ARQ recovery ticks on both sides to heal any dropped packets
+            for _ in range(4):
+                self.fw.advance_time_ms(25.0)
+                self.fw.drain_hw_tx_fifo(512)
+                self.fw.step()
+                for _, _, resp in self.fw.pop_all_udp_tx():
+                    self.link.esp_to_pc_wire.append(resp)
+                self.link.step_esp_to_pc()
+
+                # PC ARQ retransmission
+                with self.engine._udp_lock:
+                    for seq_k, entry in list(self.engine._tx_window.items()):
+                        self.engine._send_raw_ull_packet(
+                            entry['pkt_type'], seq=entry['seq'], flags=FLAG_NONE,
+                            prev_data=entry['prev_data'], payload=entry['payload']
+                        )
+                self.link.step_pc_to_esp()
+                self.link.step_esp_to_pc()
+
+        self.assertEqual(self.fw.pop_uart_wire_tx(), bytes(expected_pc_to_esp))
+        self.assertEqual(self._drain_pc_serial_queue_bytes(), bytes(expected_esp_to_pc))
+
+    def test_b11_version_synchronization_and_firmware_bin_parity(self):
+        """Verify version identifiers are valid non-empty strings synchronized with `config.APP_VERSION`
+        and that root `firmware.bin` matches the PlatformIO build output.
+        """
+        self.assertIsInstance(config.APP_VERSION, str)
+        self.assertTrue(len(config.APP_VERSION) > 0)
+        self.assertEqual(APP_VERSION, config.APP_VERSION)
+        self.assertEqual(BRIDGE_VERSION, config.APP_VERSION)
+        self.assertEqual(FIRMWARE_VERSION, config.APP_VERSION)
+
+        # Check C++ firmware +STATUS output reports the same version
+        status_reply = self.fw.send_ctrl_command("VER")
+        self.assertIn(f"OK VER {config.FIRMWARE_VERSION}", status_reply)
+
+        # Verify root firmware.bin matches PlatformIO build output if present
+        root_bin = os.path.join(_PROJECT_ROOT, "firmware.bin")
+        pio_bin = os.path.join(_PROJECT_ROOT, "esp_firmware", ".pio", "build", "esp01_1m", "firmware.bin")
+        self.assertTrue(os.path.isfile(root_bin), "Root firmware.bin is missing!")
+        if os.path.isfile(pio_bin):
+            with open(root_bin, "rb") as f1, open(pio_bin, "rb") as f2:
+                self.assertEqual(
+                    f1.read(),
+                    f2.read(),
+                    "Root firmware.bin is out of sync with esp_firmware/.pio/build/esp01_1m/firmware.bin!",
+                )
+
+    def test_b12_split_rfc2217_escape_sequences_and_dsr_disconnect_ordering(self):
+        """Verify `InBandParser.parse_and_forward()` handles arbitrary 1-byte split read boundaries
+        across all RFC 2217 escape sequences (`0xFF 0xFF`, `0xFF 0x00`, `0xFF 0x01`, `0xFF 0x10`,
+        `0xFF 0x11`, `0xFF 0x03`) AND flushes any preceding data bytes strictly BEFORE invoking
+        `on_app_disconnected()` when DSR drops (`0xFF 0x03 0x00`).
+        """
+        self.link.establish_syn_session(baud=9600)
+        events_order = []
+
+        orig_send = self.engine.send_data
+        orig_disc = self.engine.on_app_disconnected
+
+        def tracked_send(payload):
+            events_order.append(("DATA", payload))
+            return orig_send(payload)
+
+        def tracked_disc():
+            events_order.append(("DISCONNECT", None))
+            return orig_disc()
+
+        with patch.object(self.engine, "send_data", side_effect=tracked_send), \
+             patch.object(self.engine, "on_app_disconnected", side_effect=tracked_disc):
+            # 1. Single read chunk with data followed immediately by DSR drop (\xff\x03\x00)
+            self.engine.parser._prev_dsr = True
+            self.engine.parser.parse_and_forward(b"FINAL_GOODBYE" + make_c0c_modem_event(dsr=False))
+
+        self.assertEqual(
+            events_order,
+            [("DATA", b"FINAL_GOODBYE"), ("DISCONNECT", None)],
+            f"Data preceding DSR drop was not flushed before on_app_disconnected()! Got: {events_order}",
+        )
+
+        # 2. Feed complex escape stream 1 byte at a time (worst-case serial read fragmentation)
+        self.engine.update_settings(com_setting_policy="follow")
+        self.link.establish_syn_session(baud=9600)
+
+        fragmented_stream = (
+            b"HDR\xff\xff"
+            + b"\xff\x00"
+            + b"\xff\x01\x00\x42"
+            + make_c0c_baud_event(57600)
+            + make_c0c_line_event(8, 2, 0)  # 8 data bits, parity_code=2 ('E'), stop_code=0 (1 stop bit)
+            + b"TAIL_DATA"
+        )
+        for i in range(len(fragmented_stream)):
+            self.engine.parser.parse_and_forward(fragmented_stream[i:i + 1])
+
+        self.link.step_pc_to_esp()
+        self.fw.drain_hw_tx_fifo(4096)
+        self.fw.step()
+        self.fw.advance_time_ms(1.5)  # > 1.091ms final-byte 8N1 TSR at 9600 baud
+        self.fw.step()
+        for _, _, resp in self.fw.pop_all_udp_tx():
+            self.link.esp_to_pc_wire.append(resp)
+        self.link.step_esp_to_pc()
+
+        # Retransmit any packet deferred during baud change
+        with self.engine._udp_lock:
+            for sq, entry in list(self.engine._tx_window.items()):
+                self.engine._send_raw_ull_packet(
+                    entry['pkt_type'], seq=entry['seq'], flags=FLAG_NONE,
+                    prev_data=entry['prev_data'], payload=entry['payload']
+                )
+        self.link.step_pc_to_esp()
+        self.fw.drain_hw_tx_fifo(4096)
+        self.fw.step()
+        self.fw.advance_time_ms(1.5)  # > 1.091ms final-byte 8N1 TSR at 9600 baud
+        self.fw.step()
+        for _, _, resp in self.fw.pop_all_udp_tx():
+            self.link.esp_to_pc_wire.append(resp)
+        self.link.step_esp_to_pc()
+
+        with self.engine._udp_lock:
+            for sq, entry in list(self.engine._tx_window.items()):
+                self.engine._send_raw_ull_packet(
+                    entry['pkt_type'], seq=entry['seq'], flags=FLAG_NONE,
+                    prev_data=entry['prev_data'], payload=entry['payload']
+                )
+        self.link.step_pc_to_esp()
+        self.fw.drain_hw_tx_fifo(4096)
+
+        self.assertEqual(self.fw.baud_rate, 57600)
+        self.assertEqual(self.fw.parity, 'E')
+        self.assertEqual(self.fw.pop_uart_wire_tx(), b"HDR\xff\xff\x42TAIL_DATA")
+
+    def test_b13_tcp_port24_control_and_wifi_scan_during_active_udp_stream(self):
+        """Verify TCP Port 24 control commands (`QUERY`, `STATUS`, `SCAN_WIFI`) executed during
+        an active UDP Port 23 session do not corrupt sequence numbers and pause the PC
+        dead-link watchdog (`_ctrl_lock`) so a slow Wi-Fi scan (> 1.0s) never drops the session.
+        """
+        self.link.establish_syn_session(baud=115200)
+        self.engine._app_open = True
+
+        # 1. Execute Port 24 QUERY and SCAN_WIFI on ESP while UDP session is active
+        q_reply = self.fw.send_ctrl_command("QUERY")
+        self.assertIn("+STATUS:", q_reply)
+        self.assertIn("DATA_CONN=1", q_reply)
+        scan_reply = self.fw.send_ctrl_command("SCAN_WIFI")
+        self.assertIn("OK SCAN", scan_reply)
+        self.assertTrue(self.fw.session_active)
+
+        # 2. Simulate `_ctrl_lock` held during a 1.2s Wi-Fi scan (> LINK_DEAD_TIMEOUT = 1.0s)
+        #    while `heartbeat_thread` is running; verify `_session_down` is NOT triggered!
+        self.engine._last_alive_time = time.time() - 2.0  # Older than 1.0s LINK_DEAD_TIMEOUT
+        self.engine._session_down.clear()
+        stop_hb = threading.Event()
+        with self.engine._ctrl_lock:
+            t_hb = threading.Thread(
+                target=self.engine.heartbeat_thread,
+                args=(self.link.mock_sock, stop_hb),
+                daemon=True,
+            )
+            t_hb.start()
+            time.sleep(0.025)
+            stop_hb.set()
+            t_hb.join(timeout=0.2)
+
+        self.assertFalse(
+            self.engine._session_down.is_set(),
+            "heartbeat_thread triggered false LINK_DEAD_TIMEOUT while _ctrl_lock was held by TCP Port 24!",
+        )
+
+    def test_b14_phy_and_data_rate_mode_filtering_and_esp_set_phy(self):
+        """Verify ESP C++ firmware `SET_PHY <phy> <power> <rate>` command, SoftAP 11N->11G
+        enforcement, and GUI dynamic filtering of PHY Mode and Data Rate by Wi-Fi operating mode.
+        """
+        # 1. Verify ESP C++ firmware SET_PHY in SoftAP mode clamps 11N to 11G and sets fixed rates
+        reply_g12 = self.fw.send_ctrl_command("SET_PHY 11G 82 12M")
+        self.assertIn("OK PHY=11G,POWER=82,RATE=12M", reply_g12)
+        status_g12 = self.fw.send_ctrl_command("STATUS")
+        self.assertIn("PHY=11G,POWER=82,RATE=12M", status_g12)
+
+        # Highest 11G rate (54M)
+        reply_g54 = self.fw.send_ctrl_command("SET_PHY 11G 82 54M")
+        self.assertIn("OK PHY=11G,POWER=82,RATE=54M", reply_g54)
+
+        # In SoftAP mode, requesting 11N must clamp effective hardware PHY to 11G
+        reply_ap_n = self.fw.send_ctrl_command("SET_PHY 11N 82 AUTO")
+        self.assertIn("OK PHY=11G,POWER=82,RATE=AUTO", reply_ap_n)
+
+        # Switch ESP to STA mode -> 11N + MCS7S (72.2 Mbps) must be accepted
+        self.fw.send_ctrl_command("SET_WIFI_MODE STA")
+        reply_sta_n = self.fw.send_ctrl_command("SET_PHY 11N 82 MCS7S")
+        self.assertIn("OK PHY=11N,POWER=82,RATE=MCS7S", reply_sta_n)
+
+        # 2. Verify GUI SettingsWindow dynamic filtering
+        import json
+        import logging
+        import tkinter as tk
+        from main_gui import TuningBridgeApp
+
+        orig_stdout, orig_stderr = sys.stdout, sys.stderr
+        logger = logging.getLogger("tuning_bridge")
+        orig_handlers = list(logger.handlers)
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            app = TuningBridgeApp(root)
+            sd = app.settings_dialog
+            sd.prebuild()
+
+            # SoftAP mode: 11N must not be in phy_combo['values'], default is 11G + 12M
+            app.esp_wifi_mode_var.set("AP")
+            sd.on_esp_mode_change()
+            ap_phys = list(sd.phy_combo["values"])
+            self.assertTrue(all("11N" not in p for p in ap_phys))
+            self.assertEqual(sd._get_selected_phy_code(), "11G")
+            self.assertEqual(sd._get_selected_rate_code(), "12M")
+            self.assertTrue(any("54 Mbps" in r for r in sd.data_rate_combo["values"]))
+
+            # Station mode: 11N is available and exposes MCS0..MCS7S (72.2 Mbps)
+            app.esp_wifi_mode_var.set("STA")
+            sd.on_esp_mode_change()
+            sta_phys = list(sd.phy_combo["values"])
+            n_opt = next(p for p in sta_phys if "11N" in p)
+            app.esp_phy_mode_var.set(n_opt)
+            sd.on_phy_mode_change()
+            self.assertEqual(sd._get_selected_phy_code(), "11N")
+            self.assertEqual(sd._get_selected_rate_code(), "MCS1")
+            self.assertTrue(any("72.2 Mbps" in r for r in sd.data_rate_combo["values"]))
+
+            # Switching back to SoftAP must auto-reset 11N -> 11G + 12M
+            app.esp_wifi_mode_var.set("AP")
+            sd.on_esp_mode_change()
+            self.assertEqual(sd._get_selected_phy_code(), "11G")
+            self.assertEqual(sd._get_selected_rate_code(), "12M")
+
+            # 3. Verify clicking START BRIDGE (`app.toggle()`) starts BridgeEngine and updates button to STOP BRIDGE
+            app.mapped_port = r"\\.\CNG1"
+            app.connected_to_com = True
+            with patch("main_gui.BridgeEngine") as mock_be_cls:
+                mock_be_inst = MagicMock()
+                mock_be_inst.desync_gap_timeout_s = 0.0
+                mock_be_cls.return_value = mock_be_inst
+
+                app.toggle()
+                self.assertIs(app.engine, mock_be_inst)
+                self.assertAlmostEqual(
+                    mock_be_inst.desync_gap_timeout_s,
+                    config.DESYNC_GAP_TIMEOUT_S_DEFAULT,
+                )
+                self.assertTrue(mock_be_inst.start.called)
+                self.assertEqual(app.btn["text"], "STOP BRIDGE")
+
+                app.toggle()
+                self.assertIsNone(app.engine)
+                self.assertTrue(mock_be_inst.stop.called)
+                self.assertEqual(app.btn["text"], "START BRIDGE")
+        finally:
+            sys.stdout, sys.stderr = orig_stdout, sys.stderr
+            sys.stderr = orig_stderr
+            logger.handlers = orig_handlers
+            try:
+                app = None
+                sd = None
+                gc.collect()
+                for after_id in root.tk.call("after", "info"):
+                    root.after_cancel(after_id)
+                root.destroy()
+            except Exception:
+                pass
+
+    def test_b15_bulk_serial_write_respects_tx_window_high_and_never_evicts_unacked(self):
+        """Verify BUG-65-01 fix: `TX_WINDOW_HIGH == 8`, `tx_thread` slices large 4 KB serial bursts
+        into 256-byte reads so `_tx_window` pauses cleanly at `TX_WINDOW_HIGH` under backpressure,
+        and `send_data()` never evicts unacknowledged sequence numbers even on >10 KB bursts.
+        """
+        self.assertEqual(TX_WINDOW_HIGH, 8)
+        self.link.establish_syn_session(baud=115200)
+        self.engine._app_open = True
+
+        # 1. Direct synchronous burst > TX_WINDOW_MAX (40 packets = 10,240 B) must NEVER evict seq 1..40
+        big_payload = bytes(i & 0xFF for i in range(10240))
+        self.engine.send_data(big_payload)
+        self.assertEqual(len(self.engine._tx_window), 40)
+        self.assertIn(1, self.engine._tx_window)
+        self.assertIn(40, self.engine._tx_window)
+
+        # 2. Live tx_thread reading a 4,096 B COM buffer must pause at TX_WINDOW_HIGH (8) until ACKed
+        self.link.establish_syn_session(baud=115200)
+        self.engine.use_com0com = False
+        raw_4k = bytes((i * 7 + 3) & 0xFF for i in range(4096))
+
+        class FakeBulkSerial:
+            def __init__(self, buf: bytes):
+                self._buf = bytearray(buf)
+                self.is_open = True
+                self._lock = threading.Lock()
+
+            @property
+            def in_waiting(self):
+                with self._lock:
+                    return len(self._buf)
+
+            def read(self, n: int):
+                with self._lock:
+                    if not self._buf:
+                        time.sleep(0.005)
+                        return b""
+                    chunk = bytes(self._buf[:n])
+                    del self._buf[:n]
+                    return chunk
+
+            def cancel_read(self):
+                pass
+
+            def close(self):
+                self.is_open = False
+
+        fake_ser = FakeBulkSerial(raw_4k)
+        self.engine.ser = fake_ser
+        tx_t = threading.Thread(target=self.engine.tx_thread, args=(None,), daemon=True)
+        tx_t.start()
+        try:
+            # Give tx_thread 30ms with NO ACKs returning; window must cap at TX_WINDOW_HIGH (8)
+            time.sleep(0.030)
+            with self.engine._udp_lock:
+                self.assertEqual(len(self.engine._tx_window), TX_WINDOW_HIGH)
+            self.assertGreater(fake_ser.in_waiting, 0)
+
+            # Now pump ESP <-> PC until all 4,096 bytes drain cleanly
+            deadline = time.time() + 2.0
+            delivered_wire = bytearray()
+            while time.time() < deadline:
+                self.link.step_pc_to_esp()
+                self.fw.drain_hw_tx_fifo(4096)
+                self.fw.advance_time_ms(3.0)
+                self.fw.step()
+                for _, _, resp in self.fw.pop_all_udp_tx():
+                    self.link.esp_to_pc_wire.append(resp)
+                self.link.step_esp_to_pc()
+                delivered_wire.extend(self.fw.pop_uart_wire_tx())
+                if len(delivered_wire) >= len(raw_4k) and len(self.engine._tx_window) == 0:
+                    break
+                time.sleep(0.002)
+
+            self.assertEqual(bytes(delivered_wire), raw_4k)
+        finally:
+            self.engine.shutdown_event.set()
+            fake_ser.close()
+            tx_t.join(timeout=0.5)
+            self.engine.ser = None
+
+    def test_b16_ota_preserves_eeprom_by_default_and_wipes_only_with_wipe_flag(self):
+        """Verify BUG-65-03 fix: streaming an OTA image via `OTA_START <size>` preserves saved
+        Station Wi-Fi & Static IP/Gateway EEPROM settings across reboot, whereas `OTA_START <size> WIPE`
+        resets EEPROM to factory SoftAP defaults.
+        """
+        # Configure custom Station SSID + Static IP (auto-deriving 192.168.50.1 gateway)
+        self.assertIn("OK STA_CFG", self.fw.send_ctrl_command('SET_STA_CFG "ShopRouter" "SecretPass99" "192.168.50.77"'))
+        self.assertIn("OK MODE=STA", self.fw.send_ctrl_command("SET_WIFI_MODE STA"))
+        self.assertIn("OK PHY=11N", self.fw.send_ctrl_command("SET_PHY 11N 68 MCS2"))
+        self.assertEqual(self.fw.saved_sta_gw, "192.168.50.1")
+
+        # 1. Perform OTA WITHOUT WIPE flag -> EEPROM settings must survive reboot!
+        fake_fw = b"\xE9" + b"\x55" * 1023
+        self.fw.push_ctrl_rx(f"OTA_START {len(fake_fw)}\r\n".encode("ascii"))
+        self.fw.step()
+        self.assertIn("OK OTA_READY", self.fw.pop_ctrl_tx())
+        self.fw.push_ctrl_rx(fake_fw)
+        self.fw.step()
+        self.assertIn("OK OTA_COMPLETE", self.fw.pop_ctrl_tx())
+
+        # Simulate ESP rebooting into new firmware and loading EEPROM
+        self.fw.reinit_from_eeprom()
+        status_preserved = self.fw.send_ctrl_command("QUERY")
+        self.assertIn('STA_SSID="ShopRouter"', status_preserved)
+        self.assertIn('STA_IP="192.168.50.77"', status_preserved)
+        self.assertIn("POWER=68", status_preserved)
+        self.assertEqual(self.fw.configured_sta_gw, "192.168.50.1")
+
+        # 2. Perform OTA WITH WIPE flag -> EEPROM must reset to factory SoftAP defaults!
+        self.fw.push_ctrl_rx(f"OTA_START {len(fake_fw)} WIPE\r\n".encode("ascii"))
+        self.fw.step()
+        self.assertIn("OK OTA_READY", self.fw.pop_ctrl_tx())
+        self.fw.push_ctrl_rx(fake_fw)
+        self.fw.step()
+        self.assertIn("OK OTA_COMPLETE", self.fw.pop_ctrl_tx())
+
+        self.fw.reinit_from_eeprom()
+        status_wiped = self.fw.send_ctrl_command("QUERY")
+        self.assertIn("MODE=AP", status_wiped)
+        self.assertIn('AP_SSID="ESP-01S_Bridge"', status_wiped)
+        self.assertIn('STA_SSID=""', status_wiped)
+        self.assertIn('STA_IP="DHCP"', status_wiped)
+
+    def test_b17_async_nonblocking_wifi_scan_sta_ip_validation_and_256b_ctrl_line(self):
+        """Verify BUG-65-04 & BUG-65-05 fixes:
+        1. `SCAN_WIFI` runs asynchronously (`ctrl_scan_pending == True`) while ULL-RUDP packets
+           continue streaming through `fw.step()` without blocking `loop()`.
+        2. `SET_STA_CFG` rejects invalid IPs (`ERR INVALID_IP` / `ERR INVALID_GATEWAY`), accepts
+           custom `IP/Gateway`, and handles >135-byte max-length SSID + 63-char WPA2 lines cleanly.
+        """
+        self.link.establish_syn_session(baud=115200)
+        self.engine._app_open = True
+
+        # 1. Start a 3-tick async Wi-Fi scan while streaming live UDP serial frames
+        self.fw.set_scan_delay_ticks(3)
+        self.fw.push_ctrl_rx(b"SCAN_WIFI\r\n")
+        self.fw.step()
+        self.assertTrue(self.fw.ctrl_scan_pending)
+        self.assertEqual(self.fw.pop_ctrl_tx(), "")
+
+        # Send real ULL-RUDP serial data DURING the active scan ticks -> zero stall!
+        self.engine.send_data(b"LIVE_ECU_POLL_DURING_SCAN")
+        self.link.step_pc_to_esp()  # Advances 2 fw.step() calls
+        self.assertEqual(self.fw.pop_uart_wire_tx(), b"LIVE_ECU_POLL_DURING_SCAN")
+
+        # Final tick completes the async scan and emits +NET / OK SCAN
+        self.fw.step()
+        self.assertFalse(self.fw.ctrl_scan_pending)
+        scan_out = self.fw.pop_ctrl_tx()
+        self.assertIn("+NETWORKS:COUNT=1", scan_out)
+        self.assertIn("OK SCAN", scan_out)
+
+        # 2. Strict STA IP & Gateway validation
+        self.assertIn("ERR INVALID_IP", self.fw.send_ctrl_command('SET_STA_CFG "MyNet" "12345678" "192.168.1.999"'))
+        self.assertIn("ERR INVALID_IP", self.fw.send_ctrl_command('SET_STA_CFG "MyNet" "12345678" "0.0.0.0"'))
+        self.assertIn("ERR INVALID_GATEWAY", self.fw.send_ctrl_command('SET_STA_CFG "MyNet" "12345678" "192.168.1.50/999.1.1.1"'))
+        self.assertIn("OK STA_CFG", self.fw.send_ctrl_command('SET_STA_CFG "MyNet" "12345678" "10.20.30.40/10.20.30.254"'))
+        self.assertEqual(self.fw.saved_sta_gw, "10.20.30.254")
+        self.assertIn('STA_IP="10.20.30.40/10.20.30.254"', self.fw.send_ctrl_command("QUERY"))
+
+        # 3. Long >135-byte command (32-char SSID + 63-char WPA2 password + IP/GW) must NOT truncate
+        ssid_32 = "S" * 32
+        pass_63 = "P" * 63
+        long_cmd = f'SET_STA_CFG "{ssid_32}" "{pass_63}" "172.16.0.50/172.16.0.1"\r\n'.encode("ascii")
+        self.assertGreater(len(long_cmd), 135)
+        self.fw.push_ctrl_rx(long_cmd)
+        self.fw.step()
+        self.assertIn(f"OK STA_CFG SSID={ssid_32}", self.fw.pop_ctrl_tx())
+        q_long = self.fw.send_ctrl_command("QUERY")
+        self.assertIn(f'STA_SSID="{ssid_32}"', q_long)
+        self.assertIn(f'STA_PASS="{pass_63}"', q_long)
+
+        # Oversized >256-byte garbage line must return ERR LINE_TOO_LONG without executing tail
+        self.fw.push_ctrl_rx(b"X" * 300 + b"\r\n")
+        self.fw.step()
+        self.assertIn("ERR LINE_TOO_LONG", self.fw.pop_ctrl_tx())
+
+    def test_b18_gui_settings_persistence_default_2m_baud_and_bump_version_cli(self):
+        """Verify GUI defaults Whitelist Max Baud to 2,000,000, persists PC preferences across
+        sessions via `settings_file`, and `bump_version.py --show` matches `config.APP_VERSION`.
+        """
+        res = subprocess.run(
+            [sys.executable, os.path.join(_PROJECT_ROOT, "bump_version.py"), "--show"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(res.stdout.strip(), config.APP_VERSION)
+
+        import json
+        import logging
+        import tkinter as tk
+        from main_gui import TuningBridgeApp
+
+        logger = logging.getLogger("tuning_bridge")
+        orig_handlers = list(logger.handlers)
+        fd, tmp_settings = tempfile.mkstemp(suffix=".json")
+        os.close(fd)
+        os.remove(tmp_settings)
+
+        root1 = tk.Tk()
+        root1.withdraw()
+        try:
+            app1 = TuningBridgeApp(root1, settings_file=tmp_settings)
+            self.assertEqual(app1.baud_max_var.get(), "2000000")
+            app1.com_setting_policy.set("force")
+            app1.force_baud_var.set("57600")
+            app1.esp_host_var.set("192.168.10.55")
+            app1.ota_wipe_eeprom_var.set(True)
+            app1.save_gui_settings()
+            app1 = None
+            gc.collect()
+            for after_id in root1.tk.call("after", "info"):
+                root1.after_cancel(after_id)
+            root1.destroy()
+
+            root2 = tk.Tk()
+            root2.withdraw()
+            try:
+                app2 = TuningBridgeApp(root2, settings_file=tmp_settings)
+                self.assertEqual(app2.com_setting_policy.get(), "force")
+                self.assertEqual(app2.force_baud_var.get(), "57600")
+                self.assertEqual(app2.esp_host_var.get(), "192.168.10.55")
+                self.assertTrue(app2.ota_wipe_eeprom_var.get())
+            finally:
+                app2 = None
+                gc.collect()
+                for after_id in root2.tk.call("after", "info"):
+                    root2.after_cancel(after_id)
+                root2.destroy()
+        finally:
+            logger.handlers = orig_handlers
+            if os.path.exists(tmp_settings):
+                os.remove(tmp_settings)
+
+    def test_b19_config_ranges_fast_rst_reconnect_and_write_timeout_cap(self):
+        """Verify refined timeout invariants:
+        1. `DESYNC_GAP_MIN_MS == 200` clamps sub-200ms settings safely to `0.200s`.
+        2. `_safe_serial_write` caps `write_overlapped` timeout at `SERIAL_WRITE_MAX_TIMEOUT_MS (1000ms)`
+           even on large 2,048B coalesced chunks.
+        3. `PKT_RST` flags `_fast_reconnect = True`, and `_connect_esp()` with `auto_discover=True`
+           completes SYN_ACK directly against a live peer without calling `discover_esp()`.
+        """
+        # 1. Verify safe 200ms floor on desync_gap_timeout_s
+        self.assertEqual(config.DESYNC_GAP_MIN_MS, 200)
+        self.engine.desync_gap_timeout_s = 0.005
+        self.assertAlmostEqual(self.engine.desync_gap_timeout_s, 0.200, places=4)
+        self.engine.desync_gap_timeout_s = 0.250
+
+        # 2. Verify 1000ms write_overlapped cap on 2048B chunk (500 + 2*2048 = 4596 -> capped to 1000)
+        observed_timeouts = []
+
+        class FakeHandleSer:
+            is_open = True
+            _port_handle = 1234
+
+        def fake_ov_write(handle, data, timeout_ms):
+            observed_timeouts.append(timeout_ms)
+            return len(data)
+
+        with patch("bridge_engine.write_overlapped", side_effect=fake_ov_write):
+            written = self.engine._safe_serial_write(FakeHandleSer(), b"A" * 2048)
+        self.assertEqual(written, 2048)
+        self.assertEqual(observed_timeouts, [config.SERIAL_WRITE_MAX_TIMEOUT_MS])
+
+        # 3. Verify PKT_RST sets _fast_reconnect and direct SYN_ACK skips broadcast discovery
+        s_peer = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s_peer.bind(("127.0.0.1", 0))
+        s_peer.settimeout(0.5)
+        peer_ip, peer_port = s_peer.getsockname()
+
+        def responder():
+            try:
+                pkt, cli_addr = s_peer.recvfrom(1024)
+                _, ptype, _, _, _, _, _, payload = unpack_ull(pkt)
+                if ptype == PKT_SYN:
+                    reply = pack_ull(PKT_SYN_ACK, seq=0, ack=0, payload=payload[:7])
+                    s_peer.sendto(reply, cli_addr)
+            except Exception:
+                pass
+
+        t_resp = threading.Thread(target=responder, daemon=True)
+        t_resp.start()
+        try:
+            self.engine.esp_host = peer_ip
+            self.engine.auto_discover = True
+            self.engine.parser = self.engine._create_parser()
+            with patch("bridge_engine.DATA_PORT", peer_port), \
+                 patch("bridge_engine.discover_esp") as mock_disc:
+                t0 = time.perf_counter()
+                self.engine._connect_esp()
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                self.assertFalse(mock_disc.called, "discover_esp should be skipped when first SYN succeeds!")
+                self.assertLess(elapsed_ms, 80.0)
+        finally:
+            self.engine._close_esp()
+            t_resp.join(timeout=0.5)
+            s_peer.close()
+
+    def test_b20_esp_rf_calibrations_and_live_vdd33_compensation(self):
+        """Verify early-boot RF/crystal calibrations (`RF_MODE`, `RF_PRE_INIT`), live `VDD33` PA
+        compensation (`system_phy_set_tpw_via_vdd33`), `PKT_PONG` VCC telemetry, and `VCC_MON 0` gating.
+        """
+        # 1. Boot-time SDK calibration hooks (cold boot & simulated ESP.restart())
+        self.assertEqual(self.fw.adc_mode, 255)
+        self.assertEqual(self.fw.phy_rfoption, 1)  # RF_CAL
+        self.assertEqual(self.fw.phy_powerup_option, 3)  # Full ~200 ms RF calibration
+        self.assertTrue(self.fw.phy_freq_trace_enabled)  # High-temp crystal drift tracking
+        self.assertEqual(self.fw.phy_tpw_vdd33, 3384)  # Boot sampleVccRail(true) fed raw 1/1024 V
+
+        status_boot = self.fw.send_ctrl_command("QUERY")
+        self.assertIn("VCC=3305", status_boot)
+        self.assertIn("VCC_BOOT=3305", status_boot)
+        self.assertIn("VCC_MON=0", status_boot)  # Default OFF for zero RF jitter; boot VDD33 comp already ran
+
+        # Re-boot via reinit_from_eeprom() must re-invoke RF_PRE_INIT() options and boot VDD33 comp
+        self.fw.reinit_from_eeprom()
+        self.assertEqual(self.fw.phy_rfoption, 1)
+        self.assertEqual(self.fw.phy_powerup_option, 3)
+        self.assertTrue(self.fw.phy_freq_trace_enabled)
+        self.assertEqual(self.fw.phy_tpw_vdd33, 3384)
+
+        # Verify idle loop does NOT poll ADC while default VCC_MON=0
+        calls_after_boot = self.fw.phy_tpw_vdd33_calls
+        self.fw.set_mock_vcc_raw(3600)
+        self.fw.advance_time_ms(600.0)
+        self.fw.loop_once()
+        self.assertEqual(self.fw.phy_tpw_vdd33_calls, calls_after_boot)
+        self.assertEqual(self.fw.phy_tpw_vdd33, 3384)
+
+        # 2. Enable live VCC_MON 1 -> idle loop() enforces 25 mV deadband, preserves custom max_tpw,
+        # and reports updated live VCC via 8-byte PKT_PONG telemetry
+        self.fw.set_mock_vcc_raw(3384)
+        self.assertIn("OK VCC_MON 1", self.fw.send_ctrl_command("VCC_MON 1"))
+        self.link.establish_syn_session(baud=115200)
+        self.assertIn("OK PHY=", self.fw.send_ctrl_command("SET_PHY 11G 68 12M"))
+        self.assertEqual(self.fw.phy_max_tpw, 68)
+        calls_before_deadband = self.fw.phy_tpw_vdd33_calls
+
+        # Sub-25 mV ripple (3400 raw == 3320 mV, +15 mV over 3305 mV boot): must NOT rewrite PHY PA table
+        self.fw.set_mock_vcc_raw(3400)
+        self.fw.advance_time_ms(550.0)
+        self.fw.loop_once()
+        self.assertEqual(self.fw.phy_tpw_vdd33_calls, calls_before_deadband)
+        self.assertEqual(self.fw.phy_tpw_vdd33, 3384)
+
+        # >= 25 mV shift (3533 raw == 3450 mV): updates VDD33 calibration AND re-applies TX power cap (68)
+        self.fw.set_mock_vcc_raw(3533)
+        self.fw.advance_time_ms(550.0)
+        self.fw.loop_once()
+        self.assertEqual(self.fw.phy_tpw_vdd33_calls, calls_before_deadband + 1)
+        self.assertEqual(self.fw.phy_tpw_vdd33, 3533)
+        self.assertEqual(self.fw.phy_max_tpw, 68)
+
+        self.fw.push_udp_rx(
+            pack_ull(PKT_PING, seq=0, ack=0, payload=PING_PAYLOAD_STRUCT.pack(0x11223344)),
+            ip=self.link.pc_ip,
+            port=self.link.pc_port,
+        )
+        self.fw.step()
+        pongs = [unpack_ull(raw) for _, _, raw in self.fw.pop_all_udp_tx() if unpack_ull(raw)[1] == PKT_PONG]
+        self.assertEqual(len(pongs), 1)
+        tok, v_now, v_min = PONG_TELEM_STRUCT.unpack(pongs[0][7])
+        self.assertEqual(tok, 0x11223344)
+        self.assertEqual(v_now, 3450)
+        self.assertEqual(v_min, 3305)
+
+        # 3. VCC_MON 0 disables ADC polling, PA VDD33 updates, and reports 0 in PKT_PONG
+        self.assertIn("OK VCC_MON 0", self.fw.send_ctrl_command("VCC_MON 0"))
+        self.fw.set_mock_vcc_raw(3200)
+        self.fw.advance_time_ms(600.0)
+        self.fw.loop_once()
+        self.assertEqual(self.fw.phy_tpw_vdd33, 3533)
+
+        self.fw.push_udp_rx(
+            pack_ull(PKT_PING, seq=0, ack=0, payload=PING_PAYLOAD_STRUCT.pack(0x55667788)),
+            ip=self.link.pc_ip,
+            port=self.link.pc_port,
+        )
+        self.fw.step()
+        pongs_off = [unpack_ull(raw) for _, _, raw in self.fw.pop_all_udp_tx() if unpack_ull(raw)[1] == PKT_PONG]
+        self.assertEqual(len(pongs_off), 1)
+        tok2, v_now2, v_min2 = PONG_TELEM_STRUCT.unpack(pongs_off[0][7])
+        self.assertEqual(tok2, 0x55667788)
+        self.assertEqual((v_now2, v_min2), (0, 0))
+
+    def test_b21_five_tab_settings_quick_actions_persistent_vcc_and_low_latency_wifi_options(self):
+        """Verify rearranged Quick Actions bar, 5-tab SettingsWindow layout, persistent VCC_MON
+        auto-sync on connect, 13-option Low-Latency Wi-Fi persistence/defaults/badges, and PS CLI flags.
+        """
+        import json
+        import logging
+        import tkinter as tk
+        from main_gui import TuningBridgeApp, LOW_LATENCY_WIFI_OPTIONS
+
+        logger = logging.getLogger("tuning_bridge")
+        orig_handlers = list(logger.handlers)
+        fd_s, tmp_settings = tempfile.mkstemp(suffix=".json")
+        os.close(fd_s)
+        os.remove(tmp_settings)
+
+        fd_b, tmp_backup = tempfile.mkstemp(suffix=".json")
+        os.close(fd_b)
+        os.remove(tmp_backup)
+
+        root1 = tk.Tk()
+        root1.withdraw()
+        try:
+            app1 = TuningBridgeApp(root1, settings_file=tmp_settings)
+            # 1. Verify bottom toolbar bundled Quick Actions menu button & Low-Latency Wi-Fi button
+            self.assertFalse(hasattr(app1, "vcc_check_btn"))
+            self.assertFalse(hasattr(app1, "query_esp_btn"))
+            self.assertFalse(hasattr(app1, "flush_btn"))
+            self.assertFalse(hasattr(app1, "reset_esp_btn"))
+            self.assertTrue(hasattr(app1, "quick_actions_btn"))
+            self.assertIn("Quick Actions", app1.quick_actions_btn.cget("text"))
+            menu_labels = []
+            menu_structure = []
+            end_idx = app1.quick_actions_menu.index("end")
+            self.assertIsNotNone(end_idx)
+            for idx in range(end_idx + 1):
+                mtype = app1.quick_actions_menu.type(idx)
+                if mtype == "separator":
+                    menu_structure.append("---")
+                else:
+                    lbl = app1.quick_actions_menu.entrycget(idx, "label")
+                    menu_structure.append(lbl)
+                    if mtype == "command":
+                        menu_labels.append(lbl)
+            self.assertEqual(
+                menu_labels,
+                [
+                    "Live Latency Graph",
+                    "Reconnect Wi-Fi",
+                    "Unlock Wi-Fi Scan (20s)",
+                    "Flush Buffers",
+                    "Reset ESP",
+                    "Query ESP",
+                ],
+            )
+            self.assertEqual(
+                menu_structure,
+                [
+                    "Live Latency Graph",
+                    "Live Data Rate",
+                    "---",
+                    "Reconnect Wi-Fi",
+                    "Unlock Wi-Fi Scan (20s)",
+                    "---",
+                    "Flush Buffers",
+                    "Reset ESP",
+                    "Query ESP",
+                ],
+            )
+            with patch.object(app1.settings_dialog, "query_esp_settings") as mock_q:
+                app1.quick_actions_menu.invoke("Query ESP")
+                mock_q.assert_called_once()
+            self.assertIn("Low-Latency Wi-Fi", app1.wifi_tuning_btn.cget("text"))
+
+            # 2. Verify 5 Settings tabs
+            app1.settings_dialog.prebuild()
+            self.assertEqual(len(app1.settings_dialog.notebook.tabs()), 5)
+            tab_titles = [
+                app1.settings_dialog.notebook.tab(t, "text").strip()
+                for t in app1.settings_dialog.notebook.tabs()
+            ]
+            self.assertEqual(
+                tab_titles,
+                ["Connection", "Serial Framing", "ESP Wi-Fi & RF", "Diagnostics & Firmware", "Low-Latency Wi-Fi"],
+            )
+
+            # 3. Verify 13 per-option switches default ON, VCC Check defaults OFF, and persist cleanly
+            self.assertFalse(app1.vcc_monitor_var.get())
+            self.assertFalse(app1.vcc_monitor_enabled)
+            self.assertEqual(len(app1.wifi_tuning_opt_vars), 13)
+            self.assertEqual(app1.get_disabled_wifi_options_csv(), "")
+            app1.wifi_tuning_opt_vars["lock_24ghz_band"].set(False)
+            app1.wifi_tuning_opt_vars["os_network_chatter"].set(False)
+            self.assertEqual(app1.get_disabled_wifi_options_csv(), "lock_24ghz_band,os_network_chatter")
+
+            app1.vcc_monitor_var.set(True)
+            app1.vcc_monitor_enabled = True
+            app1.save_gui_settings()
+
+            # 4. Auto-sync VCC_MON 1 when session connects
+            mock_eng = MagicMock()
+            app1.engine = mock_eng
+            app1._on_bridge_session_connected()
+            mock_eng.send_control_command.assert_called_once_with("VCC_MON 1", expect_prefix="OK", timeout=2.0)
+
+            # 5. Load OptionResults from backup JSON and verify badges
+            backup_payload = {
+                "Active": True,
+                "OptionResults": {
+                    k: ("Skipped (OFF)" if k in ("lock_24ghz_band", "os_network_chatter") else "Applied")
+                    for k, _, _ in LOW_LATENCY_WIFI_OPTIONS
+                },
+            }
+            with open(tmp_backup, "w", encoding="utf-8") as bf:
+                json.dump(backup_payload, bf)
+            app1.wifi_tuning_active = True
+            app1._load_wifi_option_results_from_backup(tmp_backup)
+            app1.settings_dialog.refresh_wifi_tuning_tab()
+            self.assertEqual(app1.settings_dialog.wifi_opt_badge_labels["lock_24ghz_band"].cget("text"), "Skipped (OFF)")
+            self.assertEqual(app1.settings_dialog.wifi_opt_badge_labels["packet_coalescing"].cget("text"), "Applied")
+            self.assertEqual(str(app1.settings_dialog.wifi_reapply_btn.cget("state")), "normal")
+
+            # 6. Restore Defaults resets all 13 toggles to True
+            app1.restore_default_wifi_tuning_options()
+            self.assertEqual(app1.get_disabled_wifi_options_csv(), "")
+
+            app1 = None
+            gc.collect()
+        finally:
+            try:
+                for after_id in root1.tk.call("after", "info"):
+                    root1.after_cancel(after_id)
+                root1.destroy()
+            except Exception:
+                pass
+            logger.handlers = orig_handlers
+
+        # Re-open settings with persistent file after putting custom state back
+        root2 = tk.Tk()
+        root2.withdraw()
+        try:
+            with open(tmp_settings, "r", encoding="utf-8") as sf:
+                saved = json.load(sf)
+            saved["vcc_monitor_enabled"] = True
+            saved["low_latency_wifi_options"]["mimo_power_save"] = False
+            with open(tmp_settings, "w", encoding="utf-8") as sf:
+                json.dump(saved, sf)
+
+            app2 = TuningBridgeApp(root2, settings_file=tmp_settings)
+            self.assertTrue(app2.vcc_monitor_var.get())
+            self.assertTrue(app2.vcc_monitor_enabled)
+            self.assertFalse(app2.wifi_tuning_opt_vars["mimo_power_save"].get())
+            self.assertTrue(app2.wifi_tuning_opt_vars["packet_coalescing"].get())
+            app2 = None
+            gc.collect()
+        finally:
+            try:
+                for after_id in root2.tk.call("after", "info"):
+                    root2.after_cancel(after_id)
+                root2.destroy()
+            except Exception:
+                pass
+            logger.handlers = orig_handlers
+            for p in (tmp_settings, tmp_backup):
+                if os.path.exists(p):
+                    try:
+                        os.remove(p)
+                    except Exception:
+                        pass
+
+        # 7. Verify wifi_tuning_mode.ps1 accepts -Status -DisabledOptions cleanly
+        from main_gui import get_wifi_tuning_script_path
+        ps_path = get_wifi_tuning_script_path()
+        self.assertIsNotNone(ps_path)
+        proc = subprocess.run(
+            [
+                "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                "-File", ps_path, "-Status", "-DisabledOptions", "lock_24ghz_band",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+        )
+        self.assertEqual(proc.returncode, 0, f"PS -Status failed: {proc.stderr}")
+        self.assertIn("STATUS:", proc.stdout)
+
+    def test_b22_pc_hotspot_coupled_off_exit_cleanup_copy_sta_and_reset_all(self):
+        """Verify PC Hotspot button, Tab 1 Hotspot card, Copy-to-ESP-STA, Protected badge,
+        coupled Hotspot-OFF -> Low-Latency-OFF teardown, automatic on_exit() cleanup, Reset All,
+        and live pc_hotspot_mode.ps1 -Status execution.
+        """
+        import json
+        import logging
+        import tkinter as tk
+        from main_gui import TuningBridgeApp, get_pc_hotspot_script_path
+
+        logger = logging.getLogger("tuning_bridge")
+        orig_handlers = list(logger.handlers)
+        fd_s, tmp_settings = tempfile.mkstemp(suffix=".json")
+        os.close(fd_s)
+        os.remove(tmp_settings)
+
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            app = TuningBridgeApp(root, settings_file=tmp_settings)
+            app.settings_dialog.prebuild()
+
+            # 1. Verify PC Hotspot button, Settings card, and Reset All footer button
+            self.assertTrue(hasattr(app, "pc_hotspot_btn"))
+            self.assertIn("PC Hotspot", app.pc_hotspot_btn.cget("text"))
+            self.assertTrue(hasattr(app.settings_dialog, "pc_hotspot_ssid_entry"))
+            self.assertTrue(hasattr(app.settings_dialog, "pc_hotspot_pass_entry"))
+            self.assertTrue(hasattr(app.settings_dialog, "copy_hotspot_sta_btn"))
+            self.assertTrue(hasattr(app.settings_dialog, "reset_all_btn"))
+
+            # 2. Verify Copy to ESP STA populates STA fields & switches to Tab 3 (ESP Wi-Fi & RF)
+            app.pc_hotspot_ssid_var.set("TuningHotspot24")
+            app.pc_hotspot_pass_var.set("SecurePass24")
+            app._pc_hotspot_custom_saved = True
+            app.copy_pc_hotspot_to_esp_sta()
+            self.assertEqual(app.esp_sta_ssid_var.get(), "TuningHotspot24")
+            self.assertEqual(app.esp_sta_pass_var.get(), "SecurePass24")
+            self.assertEqual(app.esp_wifi_mode_var.get(), "STA")
+            self.assertEqual(
+                app.settings_dialog.notebook.index(app.settings_dialog.notebook.select()),
+                2,
+            )
+
+            # 3. Verify 'Protected (Hotspot)' badge renders cleanly in Low-Latency Wi-Fi tab
+            app.wifi_tuning_opt_results["wifi_direct"] = "Protected (Hotspot)"
+            app.settings_dialog.refresh_wifi_tuning_tab()
+            self.assertEqual(
+                app.settings_dialog.wifi_opt_badge_labels["wifi_direct"].cget("text"),
+                "Protected (Hotspot)",
+            )
+
+            # 4. Verify Coupled OFF: switching PC Hotspot OFF while Low-Latency Wi-Fi is ON tears down BOTH
+            app.pc_hotspot_active = True
+            app.wifi_tuning_active = True
+            with patch.object(app, "_run_network_teardown_sync", return_value=0) as mock_teardown:
+                app.set_pc_hotspot(False)
+                for _ in range(50):
+                    app.process_log_queue()
+                    root.update()
+                    if mock_teardown.called and not app.pc_hotspot_busy and not app.wifi_tuning_busy:
+                        break
+                    time.sleep(0.01)
+                mock_teardown.assert_called_once_with(disable_hotspot=True, disable_low_latency=True)
+
+            # 5. Verify Reset All sends FACTORY_RESET to pre-reset ESP host first, tears down active modes,
+            #    and restores all PC defaults cleanly
+            app.com_setting_policy.set("force")
+            app.force_baud_var.set("57600")
+            app.esp_host_var.set("192.168.137.55")
+            app.vcc_monitor_var.set(True)
+            app.vcc_monitor_enabled = True
+            app.wifi_tuning_opt_vars["mimo_power_save"].set(False)
+            app.pc_hotspot_active = True
+            app.wifi_tuning_active = True
+
+            with patch("main_gui.messagebox.askyesno", return_value=True), \
+                 patch("main_gui.send_esp_control_command", return_value="OK FACTORY_RESET") as mock_esp_cmd, \
+                 patch.object(app, "_run_network_teardown_sync", return_value=0) as mock_reset_td:
+                app.reset_all_settings_and_esp()
+                for _ in range(80):
+                    app.process_log_queue()
+                    root.update()
+                    if app.esp_host_var.get() == "192.168.4.1" and app.com_setting_policy.get() == "whitelist":
+                        break
+                    time.sleep(0.02)
+
+            mock_esp_cmd.assert_called_once_with("192.168.137.55", "FACTORY_RESET", timeout=3.0)
+            mock_reset_td.assert_called_once_with(disable_hotspot=True, disable_low_latency=True)
+            self.assertEqual(app.com_setting_policy.get(), "whitelist")
+            self.assertEqual(app.force_baud_var.get(), "9600")
+            self.assertEqual(app.esp_host_var.get(), "192.168.4.1")
+            self.assertEqual(app.esp_wifi_mode_var.get(), "AP")
+            self.assertFalse(app.vcc_monitor_var.get())
+            self.assertTrue(app.wifi_tuning_opt_vars["mimo_power_save"].get())
+            self.assertEqual(app.pc_hotspot_ssid_var.get(), "")
+
+            # 6. Verify on_exit() automatically tears down both PC Hotspot & Low-Latency Wi-Fi
+            app.pc_hotspot_active = True
+            app.wifi_tuning_active = True
+            with patch.object(app, "_run_network_teardown_sync", return_value=0) as mock_exit_td:
+                app.on_exit()
+            mock_exit_td.assert_called_once_with(disable_hotspot=True, disable_low_latency=True)
+
+            app = None
+            gc.collect()
+        finally:
+            try:
+                if tk.Tk.winfo_exists(root):
+                    for after_id in root.tk.call("after", "info"):
+                        root.after_cancel(after_id)
+                    root.destroy()
+            except Exception:
+                pass
+            logger.handlers = orig_handlers
+            if os.path.exists(tmp_settings):
+                try:
+                    os.remove(tmp_settings)
+                except Exception:
+                    pass
+
+        # 7. Live PowerShell pc_hotspot_mode.ps1 -Status execution check
+        hs_ps = get_pc_hotspot_script_path()
+        self.assertIsNotNone(hs_ps)
+        proc = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", hs_ps, "-Status"],
+            capture_output=True, text=True, timeout=10,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+        )
+        self.assertEqual(proc.returncode, 0, f"pc_hotspot_mode.ps1 -Status failed: {proc.stderr}")
+        self.assertIn("HOTSPOT_STATUS:", proc.stdout)
+        self.assertIn("HOTSPOT_IP:", proc.stdout)
+
+    def test_b23_offline_ncsi_responder_and_hotspot_last_error(self):
+        """Verify live UDP DNS + TCP HTTP OfflineNcsiResponder replies match Windows 10/11 NCSI
+        active probes, and UTF-8-BOM pc_hotspot_state.json LastError reading works cleanly.
+        """
+        import json
+        from main_gui import OfflineNcsiResponder, _read_pc_hotspot_state_json
+
+        def _make_dns_query(host: str, txid: bytes = b"\x12\x34", qtype: int = 1) -> bytes:
+            qname = b"".join(bytes([len(p)]) + p.encode("ascii") for p in host.split(".")) + b"\x00"
+            return txid + b"\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" + qname + qtype.to_bytes(2, "big") + b"\x00\x01"
+
+        responder = OfflineNcsiResponder(bind_ip="127.0.0.1", dns_port=0, http_port=0)
+        responder.start()
+        try:
+            self.assertGreater(responder.dns_port, 0)
+            self.assertGreater(responder.http_port, 0)
+
+            # 1. UDP DNS probe: dns.msftncsi.com -> 131.107.255.255
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.settimeout(2.0)
+                s.sendto(_make_dns_query("dns.msftncsi.com", b"\xAB\xCD"), ("127.0.0.1", responder.dns_port))
+                reply, _ = s.recvfrom(512)
+            self.assertEqual(reply[:2], b"\xAB\xCD")
+            self.assertEqual(reply[3] & 0x0F, 0)  # NOERROR
+            self.assertEqual(reply[7], 1)         # ANCOUNT = 1
+            self.assertEqual(reply[-4:], socket.inet_aton("131.107.255.255"))
+
+            # 2. UDP DNS probe: www.msftconnecttest.com -> bind_ip (127.0.0.1)
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.settimeout(2.0)
+                s.sendto(_make_dns_query("www.msftconnecttest.com", b"\x55\x66"), ("127.0.0.1", responder.dns_port))
+                reply2, _ = s.recvfrom(512)
+            self.assertEqual(reply2[:2], b"\x55\x66")
+            self.assertEqual(reply2[3] & 0x0F, 0)
+            self.assertEqual(reply2[-4:], socket.inet_aton("127.0.0.1"))
+
+            # 3. Non-NCSI domain -> NXDOMAIN (RCODE=3, ANCOUNT=0)
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.settimeout(2.0)
+                s.sendto(_make_dns_query("example.com", b"\x77\x88"), ("127.0.0.1", responder.dns_port))
+                reply3, _ = s.recvfrom(512)
+            self.assertEqual(reply3[3] & 0x0F, 3)  # NXDOMAIN
+            self.assertEqual(reply3[7], 0)         # ANCOUNT = 0
+
+            # 3b. RFC 4074: Known NCSI domain AAAA (qtype=28) -> NOERROR (RCODE=0, ANCOUNT=0), NOT NXDOMAIN!
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.settimeout(2.0)
+                s.sendto(_make_dns_query("www.msftconnecttest.com", b"\x99\xAA", qtype=28), ("127.0.0.1", responder.dns_port))
+                reply_aaaa, _ = s.recvfrom(512)
+            self.assertEqual(reply_aaaa[3] & 0x0F, 0)  # NOERROR (prevents Windows 10 negative DNS caching)
+            self.assertEqual(reply_aaaa[7], 0)         # ANCOUNT = 0
+
+            # 4. TCP HTTP probe: /connecttest.txt -> "Microsoft Connect Test"
+            with socket.create_connection(("127.0.0.1", responder.http_port), timeout=2.0) as cs:
+                cs.sendall(b"GET /connecttest.txt HTTP/1.1\r\nHost: www.msftconnecttest.com\r\n\r\n")
+                http_resp = cs.recv(1024).decode("ascii")
+            self.assertIn("200 OK", http_resp)
+            self.assertTrue(http_resp.endswith("\r\n\r\nMicrosoft Connect Test"))
+
+            # 5. TCP HTTP probe: /ncsi.txt -> "Microsoft NCSI"
+            with socket.create_connection(("127.0.0.1", responder.http_port), timeout=2.0) as cs:
+                cs.sendall(b"GET /ncsi.txt HTTP/1.1\r\nHost: www.msftncsi.com\r\n\r\n")
+                http_resp2 = cs.recv(1024).decode("ascii")
+            self.assertIn("200 OK", http_resp2)
+            self.assertTrue(http_resp2.endswith("\r\n\r\nMicrosoft NCSI"))
+        finally:
+            responder.stop()
+
+        # 6. Verify UTF-8-BOM pc_hotspot_state.json parsing (LastError + LoopbackTouched)
+        fd, tmp_st = tempfile.mkstemp(suffix=".json")
+        os.close(fd)
+        try:
+            with open(tmp_st, "w", encoding="utf-8-sig") as f:
+                json.dump({"Active": False, "LoopbackTouched": True, "LastError": "NoInternetConnection"}, f)
+            parsed = _read_pc_hotspot_state_json(tmp_st)
+            self.assertEqual(parsed.get("LastError"), "NoInternetConnection")
+            self.assertTrue(parsed.get("LoopbackTouched"))
+        finally:
+            if os.path.exists(tmp_st):
+                os.remove(tmp_st)
+
+    def test_b24_dual_com0com_driver_selection_parsing_and_ui(self):
+        """Verify dual com0com v3.0.0.0 (Ports class) & v2.2.2.0 (Legacy) bundling, RealPortName
+        and PortName parsing, Settings driver switcher UI, and gui_settings persistence.
+        """
+        import gc
+        import json
+        import logging
+        import tkinter as tk
+        import port_manager
+        from main_gui import TuningBridgeApp
+
+        # 1. Verify both bundled driver binaries exist and report exact Win32 FileVersions
+        v3_exe = port_manager.get_setupc_path(port_manager.DRIVER_V3)
+        v2_exe = port_manager.get_setupc_path(port_manager.DRIVER_V2)
+        self.assertTrue(os.path.isfile(v3_exe), f"Missing v3 setupc.exe at {v3_exe}")
+        self.assertTrue(os.path.isfile(v2_exe), f"Missing v2 setupc.exe at {v2_exe}")
+        v3_sys = os.path.join(os.path.dirname(v3_exe), "com0com.sys")
+        v2_sys = os.path.join(os.path.dirname(v2_exe), "com0com.sys")
+        self.assertEqual(port_manager._get_file_version_win32(v3_sys), "3.0.0.0")
+        self.assertEqual(port_manager._get_file_version_win32(v2_sys), "2.2.2.0")
+
+        # 2. Verify parse_cng_pair_from_list handles both v3 Ports-class RealPortName and v2 PortName
+        v3_list_out = (
+            "       CNCA0 PortName=CNG1,HiddenMode=yes,EmuOverrun=no\n"
+            "       CNCB0 PortName=COM#,RealPortName=COM4,PlugInMode=no,EmuOverrun=no\n"
+        )
+        n3, _, _, p3 = port_manager.parse_cng_pair_from_list(v3_list_out)
+        self.assertEqual((n3, p3), ("0", "COM4"))
+
+        v2_list_out = (
+            "       CNCA2 PortName=CNG1,HiddenMode=yes,EmuOverrun=no\n"
+            "       CNCB2 PortName=COM15,PlugInMode=no,EmuOverrun=no\n"
+        )
+        n2, _, _, p2 = port_manager.parse_cng_pair_from_list(v2_list_out)
+        self.assertEqual((n2, p2), ("2", "COM15"))
+
+        with patch.object(port_manager, "run_setupc", return_value=v3_list_out):
+            pairs = port_manager.list_com0com_pairs()
+        self.assertEqual(len(pairs), 1)
+        self.assertIn("COM4", pairs[0][1])
+
+        # 2b. Verify _parse_com0com_oem_infs isolates legacy v2.2.2.0 INF from v3.0.0.0 Ports-class INFs
+        sample_pnputil = (
+            "Published Name:     oem86.inf\r\n"
+            "Original Name:      com0com.inf\r\n"
+            "Provider Name:      Vyacheslav Frolov\r\n"
+            "Class Name:         CNCPorts\r\n"
+            "Driver Version:     12/05/2007 2.0.0.0\r\n"
+            "Signer Name:        Akeo Consulting\r\n\r\n"
+            "Published Name:     oem95.inf\r\n"
+            "Original Name:      comport.inf\r\n"
+            "Provider Name:      Vyacheslav Frolov\r\n"
+            "Class Name:         Ports\r\n"
+            "Driver Version:     06/04/2012 3.0.0.0\r\n"
+            "Signer Name:        CyberCircuits\r\n\r\n"
+            "Published Name:     oem12.inf\r\n"
+            "Original Name:      netwtw06.inf\r\n"
+            "Provider Name:      Intel\r\n"
+        )
+        self.assertEqual(port_manager._parse_com0com_oem_infs(sample_pnputil, only_legacy_v2=True), ["oem86.inf"])
+        self.assertEqual(port_manager._parse_com0com_oem_infs(sample_pnputil, only_legacy_v2=False), ["oem86.inf", "oem95.inf"])
+
+        # 3. Verify SettingsWindow Virtual Driver switcher UI & persistence
+        logger = logging.getLogger("tuning_bridge")
+        orig_handlers = list(logger.handlers)
+        fd_s, tmp_settings = tempfile.mkstemp(suffix=".json")
+        os.close(fd_s)
+        os.remove(tmp_settings)
+
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            app = TuningBridgeApp(root, settings_file=tmp_settings)
+            app.settings_dialog.prebuild()
+            self.assertTrue(hasattr(app.settings_dialog, "com0com_driver_combo"))
+            self.assertTrue(hasattr(app.settings_dialog, "com0com_switch_btn"))
+            self.assertTrue(hasattr(app.settings_dialog, "com0com_driver_status_lbl"))
+
+            app.com0com_driver_var.set(port_manager.DRIVER_LABELS[port_manager.DRIVER_V2])
+            self.assertEqual(app.get_selected_com0com_driver_key(), port_manager.DRIVER_V2)
+            app.save_gui_settings()
+
+            with open(tmp_settings, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+            self.assertEqual(saved.get("com0com_driver"), port_manager.DRIVER_V2)
+
+            app = None
+            gc.collect()
+        finally:
+            try:
+                if tk.Tk.winfo_exists(root):
+                    for after_id in root.tk.call("after", "info"):
+                        root.after_cancel(after_id)
+                    root.destroy()
+            except Exception:
+                pass
+            logger.handlers = orig_handlers
+            if os.path.exists(tmp_settings):
+                os.remove(tmp_settings)
+            port_manager.set_selected_driver(port_manager.DEFAULT_DRIVER)
+
+    def test_b25_esp_pll_frequency_offset_telemetry(self):
+        """Verify ESP QUERY exposes live SDK PLL_OFF / FREQ_FILT / FREQ_RAW globals
+        and format_esp_status_report renders compensating, deadband, and clamped-at-0 states.
+        """
+        from core.esp_control import format_esp_status_report
+
+        esp = NativeEspFirmware()
+        esp.reset()
+
+        # 1. Compensating negative drift in SoftAP mode (uses AvgFreqOffsetInOneChk)
+        esp.set_pll_freq_diag(pll_off=-80, filt=-76, sta_raw=15, ap_raw=-74)
+        reply = esp.send_ctrl_command("QUERY")
+        self.assertIn("PLL_OFF=-80", reply)
+        self.assertIn("FREQ_FILT=-76", reply)
+        self.assertIn("FREQ_RAW=-74", reply)
+        report, cfg = format_esp_status_report(reply)
+        self.assertEqual(cfg["PLL_OFF"], "-80")
+        self.assertEqual(cfg["FREQ_FILT"], "-76")
+        self.assertEqual(cfg["FREQ_RAW"], "-74")
+        self.assertIn("RF PLL & Drift", report)
+        self.assertIn("Applied PLL: -80 kHz", report)
+        self.assertIn("[Compensating]", report)
+
+        # 2. Uncompensated positive drift clamped at 0 by 160 MHz BBPLL limit
+        esp.set_pll_freq_diag(pll_off=0, filt=62, sta_raw=0, ap_raw=65)
+        reply_clamped = esp.send_ctrl_command("QUERY")
+        report_clamped, _ = format_esp_status_report(reply_clamped)
+        self.assertIn("Filtered Drift: +62 kHz", report_clamped)
+        self.assertIn("CLAMPED AT 0", report_clamped)
+
+        # 3. Within +-40 kHz deadband (healthy crystal, no PLL step needed)
+        esp.set_pll_freq_diag(pll_off=0, filt=12, sta_raw=0, ap_raw=10)
+        reply_ok = esp.send_ctrl_command("QUERY")
+        report_ok, _ = format_esp_status_report(reply_ok)
+        self.assertIn("Within +-40 kHz deadband", report_ok)
+        self.assertIn("Boot 3.31V (Live Check: Off)", report_ok)
+
+    def test_b26_wifi_scan_unlock_reconnect_and_ps_syntax(self):
+        """Verify PowerShell syntax of pc_hotspot_mode.ps1 & wifi_tuning_mode.ps1, plus
+        Quick Actions Wi-Fi Scan Unlock / early relock and fast Reconnect behavior.
+        """
+        import gc
+        import logging
+        import tkinter as tk
+        from main_gui import TuningBridgeApp, get_wifi_tuning_script_path, get_pc_hotspot_script_path
+
+        # 1. Verify both PowerShell scripts parse with zero syntax errors
+        for script_path in (get_pc_hotspot_script_path(), get_wifi_tuning_script_path()):
+            self.assertIsNotNone(script_path)
+            ps_check = (
+                f"$err = $null; [void][System.Management.Automation.Language.Parser]::ParseFile('{script_path}', [ref]$null, [ref]$err); "
+                "if ($err -and $err.Count -gt 0) { $err | ForEach-Object { Write-Error $_.Message }; exit 1 } exit 0"
+            )
+            proc = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_check],
+                capture_output=True, text=True, timeout=10,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+            )
+            self.assertEqual(proc.returncode, 0, f"PS parse failed for {script_path}: {proc.stderr}")
+
+        # 2. Verify all state guards & Quick Actions enable/disable states:
+        #    (a) Low-Latency OFF -> disabled & strict no-op
+        #    (b) PC Hotspot ON while Low-Latency ON -> disabled & strict no-op
+        #    (c) wlan_autoconfig_lock Skipped (OFF) -> Unlock Scan disabled & no-op
+        #    (d) Abort mid-countdown (e.g., turning Low-Latency OFF / Hotspot ON) -> never calls -LockScan
+        #    (e) Normal UnlockScan -> LockScan & Reconnect
+        logger = logging.getLogger("tuning_bridge")
+        orig_handlers = list(logger.handlers)
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            app = TuningBridgeApp(root, settings_file="")
+            calls = []
+
+            def _fake_action(flag_arg, extra_args=None, timeout_s=20):
+                calls.append(flag_arg)
+                return 0, "OK"
+
+            with patch.object(app, "_run_wifi_scan_script_action", side_effect=_fake_action), \
+                 patch.object(app, "_query_current_wifi_ssid", return_value=(False, "")):
+                # (a) Low-Latency OFF -> both Quick Actions disabled and strict no-ops
+                app._refresh_wifi_quick_actions_state()
+                self.assertEqual(str(app.quick_actions_menu.entrycget(app._qa_reconnect_wifi_idx, "state")), "disabled")
+                self.assertEqual(str(app.quick_actions_menu.entrycget(app._qa_scan_unlock_idx, "state")), "disabled")
+                app.reconnect_low_latency_wifi()
+                app.toggle_wifi_scan_unlock(duration_s=5)
+                self.assertEqual(calls, [])
+                self.assertFalse(app._wifi_scan_unlocked)
+
+                # (b) Low-Latency ON + PC Hotspot ON -> both disabled and strict no-ops
+                app.wifi_tuning_active = True
+                app.pc_hotspot_active = True
+                app._update_wifi_tuning_btn_ui()
+                self.assertEqual(str(app.quick_actions_menu.entrycget(app._qa_reconnect_wifi_idx, "state")), "disabled")
+                self.assertEqual(str(app.quick_actions_menu.entrycget(app._qa_scan_unlock_idx, "state")), "disabled")
+                app.reconnect_low_latency_wifi()
+                app.toggle_wifi_scan_unlock(duration_s=5)
+                self.assertEqual(calls, [])
+
+                # (c) Low-Latency ON + Hotspot OFF + wlan_autoconfig_lock Skipped (OFF) -> Unlock Scan disabled
+                app.pc_hotspot_active = False
+                app.wifi_tuning_opt_results["wlan_autoconfig_lock"] = "Skipped (OFF)"
+                app._update_wifi_tuning_btn_ui()
+                self.assertEqual(str(app.quick_actions_menu.entrycget(app._qa_scan_unlock_idx, "state")), "disabled")
+                self.assertEqual(str(app.quick_actions_menu.entrycget(app._qa_reconnect_wifi_idx, "state")), "normal")
+                app.toggle_wifi_scan_unlock(duration_s=5)
+                self.assertEqual(calls, [])
+
+                # (d) Normal Low-Latency ON -> UnlockScan enabled; Reconnect disabled during unlock;
+                #     explicit Lock Now calls -LockScan
+                app.wifi_tuning_opt_results["wlan_autoconfig_lock"] = "Applied"
+                app._update_wifi_tuning_btn_ui()
+                self.assertEqual(str(app.quick_actions_menu.entrycget(app._qa_scan_unlock_idx, "state")), "normal")
+                app.toggle_wifi_scan_unlock(duration_s=10)
+                for _ in range(40):
+                    app.process_log_queue()
+                    root.update()
+                    if "-UnlockScan" in calls:
+                        break
+                    time.sleep(0.02)
+                self.assertIn("-UnlockScan", calls)
+                self.assertTrue(app._wifi_scan_unlocked)
+                self.assertIn("Scan (", app.wifi_tuning_btn.cget("text"))
+                self.assertEqual(str(app.quick_actions_menu.entrycget(app._qa_reconnect_wifi_idx, "state")), "disabled")
+                app.reconnect_low_latency_wifi()  # No-op while scan unlocked
+                self.assertNotIn("-Reconnect", calls)
+
+                # Explicit second click locks immediately
+                app.toggle_wifi_scan_unlock()
+                for _ in range(40):
+                    app.process_log_queue()
+                    root.update()
+                    if (
+                        "-LockScan" in calls
+                        and not app._wifi_scan_unlocked
+                        and app.wifi_tuning_btn.cget("text") == "Low-Latency Wi-Fi: ON"
+                    ):
+                        break
+                    time.sleep(0.02)
+                self.assertIn("-LockScan", calls)
+                self.assertFalse(app._wifi_scan_unlocked)
+                self.assertEqual(app.wifi_tuning_btn.cget("text"), "Low-Latency Wi-Fi: ON")
+
+                # (e) Aborting mid-countdown (e.g., turning Hotspot ON or Low-Latency OFF) NEVER calls -LockScan
+                calls.clear()
+                app.toggle_wifi_scan_unlock(duration_s=10)
+                for _ in range(40):
+                    app.process_log_queue()
+                    root.update()
+                    if "-UnlockScan" in calls and app._wifi_scan_unlocked:
+                        break
+                    time.sleep(0.02)
+                app._abort_wifi_scan_unlock()
+                for _ in range(40):
+                    app.process_log_queue()
+                    root.update()
+                    if not app._wifi_scan_unlocked:
+                        break
+                    time.sleep(0.02)
+                self.assertEqual(calls, ["-UnlockScan"])
+
+            # 3. Verify reconnect_low_latency_wifi calls -Reconnect cleanly when eligible
+            calls.clear()
+            with patch.object(app, "_run_wifi_scan_script_action", side_effect=_fake_action):
+                app.reconnect_low_latency_wifi(auto=False)
+                for _ in range(40):
+                    app.process_log_queue()
+                    root.update()
+                    if "-Reconnect" in calls and not app._wifi_reconnect_busy:
+                        break
+                    time.sleep(0.02)
+                self.assertEqual(calls, ["-Reconnect"])
+
+            app = None
+            gc.collect()
+        finally:
+            try:
+                if tk.Tk.winfo_exists(root):
+                    for after_id in root.tk.call("after", "info"):
+                        root.after_cancel(after_id)
+                    root.destroy()
+            except Exception:
+                pass
+            logger.handlers = orig_handlers
+
+    def test_b27_live_rf_data_rate_and_power_switching(self):
+        """Verify SET_LIVE_RF / SET_RATE switches modulation rate & RF TX power live in RAM
+        without calling wifi_set_phy_mode() or rebooting, validates PHY compatibility, and
+        integrates cleanly with Settings 'Apply Live (No Reboot)' and Quick Actions -> Live Data Rate.
+        """
+        import gc
+        import logging
+        import tkinter as tk
+        from main_gui import TuningBridgeApp
+
+        # 1. Native C++ ESP firmware live rate & power checks (default AP 11G @ 12M, power 82)
+        esp = NativeEspFirmware()
+        esp.reset()
+        phy_calls_before = esp.set_phy_mode_calls
+        self.assertEqual(esp.fixed_rate_mask, 0x03)  # FIXED_RATE_MASK_ALL
+        self.assertEqual(esp.fixed_rate_val, 0x0A)   # PHY_RATE_12
+
+        # Live switch 12M -> 6M + TX Power 68 (no MAC reset, no save)
+        r1 = esp.send_ctrl_command("SET_LIVE_RF 6M 68")
+        self.assertIn("OK LIVE_RF PHY=11G,POWER=68,RATE=6M,SAVED=0", r1)
+        self.assertEqual(esp.set_phy_mode_calls, phy_calls_before)  # Zero wifi_set_phy_mode() MAC reset!
+        self.assertEqual(esp.fixed_rate_mask, 0x03)
+        self.assertEqual(esp.fixed_rate_val, 0x0B)  # PHY_RATE_6
+        self.assertEqual(esp.phy_max_tpw, 68)
+
+        # Live switch to AUTO clears fixed rate mask
+        r2 = esp.send_ctrl_command("SET_RATE AUTO")
+        self.assertIn("OK LIVE_RF PHY=11G,POWER=68,RATE=AUTO,SAVED=0", r2)
+        self.assertEqual(esp.fixed_rate_mask, 0x00)
+        self.assertEqual(esp.set_phy_mode_calls, phy_calls_before)
+
+        # Incompatible rate (11N MCS1 while active PHY is 11G) must be rejected cleanly
+        r_bad = esp.send_ctrl_command("SET_LIVE_RF MCS1 52")
+        self.assertIn("ERR RATE_MISMATCH_PHY ACTIVE_PHY=11G", r_bad)
+        self.assertEqual(esp.phy_max_tpw, 68)  # Unchanged on error
+
+        # KEEP rate + change power only + SAVE
+        r3 = esp.send_ctrl_command("SET_LIVE_RF KEEP 52 SAVE")
+        self.assertIn("OK LIVE_RF PHY=11G,POWER=52,RATE=AUTO,SAVED=1", r3)
+        self.assertEqual(esp.phy_max_tpw, 52)
+        self.assertEqual(esp.set_phy_mode_calls, phy_calls_before)
+
+        # Verify 11B live hardware fixed rate indices (1M=0x00, 11M=0x03)
+        self.assertIn("OK PHY=11B", esp.send_ctrl_command("SET_PHY 11B 68 11M"))
+        self.assertEqual(esp.fixed_rate_mask, 0x03)
+        self.assertEqual(esp.fixed_rate_val, 0x03)
+        phy_calls_11b = esp.set_phy_mode_calls
+        r4 = esp.send_ctrl_command("SET_LIVE_RF 1M KEEP")
+        self.assertIn("OK LIVE_RF PHY=11B,POWER=68,RATE=1M,SAVED=0", r4)
+        self.assertEqual(esp.fixed_rate_val, 0x00)
+        self.assertEqual(esp.set_phy_mode_calls, phy_calls_11b)
+
+        # 2. GUI Settings 'Apply Live (No Reboot)' + Quick Actions -> Live Data Rate submenu
+        logger = logging.getLogger("tuning_bridge")
+        orig_handlers = list(logger.handlers)
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            app = TuningBridgeApp(root, settings_file="")
+            app.settings_dialog.prebuild()
+            self.assertTrue(hasattr(app.settings_dialog, "apply_live_rf_btn"))
+            self.assertTrue(hasattr(app, "live_rate_menu"))
+            self.assertGreaterEqual(app.live_rate_menu.index("end"), 8)  # 9 11G rate items
+
+            sent_cmds = []
+
+            def _fake_ctrl(host, cmd, timeout=2.5):
+                sent_cmds.append(cmd)
+                return "OK LIVE_RF PHY=11G,POWER=68,RATE=6M,SAVED=0"
+
+            with patch("main_gui.send_esp_control_command", side_effect=_fake_ctrl):
+                app.esp_tx_power_var.set("17.0 dBm (High - 68)")
+                app.esp_data_rate_var.set("6 Mbps Fixed (BPSK 1/2 - Max Stability)")
+                app.settings_dialog.apply_live_rf_settings()
+                for _ in range(40):
+                    app.process_log_queue()
+                    root.update()
+                    if app._esp_active_rate == "6M":
+                        break
+                    time.sleep(0.02)
+            self.assertEqual(sent_cmds, ["SET_LIVE_RF 6M 68"])
+            self.assertEqual(app._esp_active_rate, "6M")
+
+            # Selecting a different PHY standard (11G -> 11B) warns instead of sending SET_LIVE_RF
+            sent_cmds.clear()
+            app.esp_phy_mode_var.set("11B (802.11b - 11 Mbps Long Range)")
+            with patch("gui.settings_window.messagebox.showinfo") as mock_info:
+                app.settings_dialog.apply_live_rf_settings()
+                mock_info.assert_called_once()
+            self.assertEqual(sent_cmds, [])
+
+            app = None
+            gc.collect()
+        finally:
+            try:
+                if tk.Tk.winfo_exists(root):
+                    for after_id in root.tk.call("after", "info"):
+                        root.after_cancel(after_id)
+                    root.destroy()
+            except Exception:
+                pass
+            logger.handlers = orig_handlers
+
+    def test_b28_rolling_p99_forensic_dup_delta_wlan_diag_and_live_graph(self):
+        """Verify end-to-end ESP Δt_esp DUP_ACK direction timing, Windows wlanapi binary parsers
+        and forensic classifier, BridgeEngine rolling 60s 1% Worst (P99) including retried DATA
+        packets, top-bar P99 rendering, and pure-Tkinter TelemetryGraphWindow lifecycle.
+        """
+        import gc
+        import logging
+        import struct
+        import tkinter as tk
+        from core.protocol import (
+            ULL_MAGIC,
+            ULL_HEADER_STRUCT,
+            UART_CFG_STRUCT,
+            DUP_ACK_TELEM_STRUCT,
+            PKT_SYN,
+            PKT_DATA,
+            PKT_ACK,
+            FLAG_DUP_ACK,
+        )
+        from core.wlan_diag import (
+            parse_wlan_statistics_bytes,
+            parse_wlan_connection_attrs_bytes,
+            classify_dup_forensic,
+        )
+        from bridge_engine import BridgeEngine
+        from main_gui import TuningBridgeApp
+
+        # 1. Real compiled C++ ESP firmware: verify 2-byte Δt_esp (0.1ms units) on FLAG_DUP_ACK
+        esp = NativeEspFirmware()
+        esp.reset()
+        syn_pkt = ULL_HEADER_STRUCT.pack(ULL_MAGIC, PKT_SYN, 0, 0, 0, 0) + UART_CFG_STRUCT.pack(115200, 8, ord('N'), 1)
+        esp.push_udp_rx(syn_pkt)
+        esp.step()
+        esp.pop_all_udp_tx()  # drain SYN_ACK
+
+        # Case A: Bunched PC TX burst -> duplicate arrives 1.5 ms after first arrival (15 * 0.1ms)
+        pkt1 = ULL_HEADER_STRUCT.pack(ULL_MAGIC, PKT_DATA, 1, 0, 0, 0) + b"ABC"
+        esp.push_udp_rx(pkt1)
+        esp.step()
+        esp.pop_all_udp_tx()  # drain normal ACK
+
+        esp.advance_time_ms(1.5)
+        esp.push_udp_rx(pkt1)  # duplicate seq 1
+        esp.step()
+        tx_a = esp.pop_all_udp_tx()
+        dup_pkts_a = [raw for _, _, raw in tx_a if len(raw) >= 8 and raw[1] == PKT_ACK and (raw[7] & FLAG_DUP_ACK)]
+        self.assertEqual(len(dup_pkts_a), 1)
+        self.assertEqual(len(dup_pkts_a[0]), 10, "PKT_ACK + FLAG_DUP_ACK must include 2-byte Δt_esp payload")
+        (dt_a_0p1,) = DUP_ACK_TELEM_STRUCT.unpack_from(dup_pkts_a[0], 8)
+        self.assertEqual(dt_a_0p1, 15)
+
+        # Case B: Delayed return ACK -> duplicate arrives 12.0 ms after first arrival (120 * 0.1ms)
+        pkt2 = ULL_HEADER_STRUCT.pack(ULL_MAGIC, PKT_DATA, 2, 0, 0, 0) + b"XYZ"
+        esp.push_udp_rx(pkt2)
+        esp.step()
+        esp.pop_all_udp_tx()
+
+        esp.advance_time_ms(12.0)
+        esp.push_udp_rx(pkt2)  # duplicate seq 2
+        esp.step()
+        tx_b = esp.pop_all_udp_tx()
+        dup_pkts_b = [raw for _, _, raw in tx_b if len(raw) >= 8 and raw[1] == PKT_ACK and (raw[7] & FLAG_DUP_ACK)]
+        self.assertEqual(len(dup_pkts_b), 1)
+        (dt_b_0p1,) = DUP_ACK_TELEM_STRUCT.unpack_from(dup_pkts_b[0], 8)
+        self.assertEqual(dt_b_0p1, 120)
+
+        # 2. Windows wlanapi.dll binary parsers + forensic verdict classifier
+        # Synthesize 24B header + 96B MacUcast + 96B MacMcast + 8B dwNumberOfPhys/pad + 144B Phy0
+        header_b = struct.pack("<3Q", 1, 2, 3)
+        ucast = [0] * 12
+        ucast[0] = 500   # mac_tx (ullTransmittedFrameCount)
+        ucast[1] = 600   # mac_rx (ullReceivedFrameCount)
+        ucast_b = struct.pack("<12Q", *ucast)
+        mcast_b = struct.pack("<12Q", *([0] * 12))
+        phy_hdr = struct.pack("<II", 1, 0)
+        phy0 = [0] * 18
+        phy0[0] = 510    # phy_tx (ullTransmittedFrameCount)
+        phy0[2] = 2      # phy_fail (ullFailedCount)
+        phy0[3] = 12     # phy_retry (ullRetryCount)
+        phy0[4] = 4      # phy_multi_retry (ullMultipleRetryCount)
+        phy0[9] = 3      # phy_ack_fail (ullACKFailureCount)
+        phy0[17] = 9     # phy_fcs_err (ullFCSErrorCount)
+        phy0_b = struct.pack("<18Q", *phy0)
+        parsed_stats = parse_wlan_statistics_bytes(header_b + ucast_b + mcast_b + phy_hdr + phy0_b)
+        self.assertEqual(parsed_stats["mac_tx"], 500)
+        self.assertEqual(parsed_stats["mac_rx"], 600)
+        self.assertEqual(parsed_stats["phy_fail"], 2)
+        self.assertEqual(parsed_stats["phy_retry"], 12)
+        self.assertEqual(parsed_stats["phy_multi_retry"], 4)
+        self.assertEqual(parsed_stats["phy_ack_fail"], 3)
+        self.assertEqual(parsed_stats["phy_fcs_err"], 9)
+
+        conn_buf = bytearray(604)
+        struct.pack_into("<I", conn_buf, 0, 1)  # connected
+        ssid_bytes = b"ESP-01S_Bridge"
+        struct.pack_into("<I", conn_buf, 520, len(ssid_bytes))
+        conn_buf[524:524 + len(ssid_bytes)] = ssid_bytes
+        struct.pack_into("<I", conn_buf, 576, 84)     # signal_pct = 84%
+        struct.pack_into("<I", conn_buf, 580, 54000)  # rx 54 Mbps
+        struct.pack_into("<I", conn_buf, 584, 12000)  # tx 12 Mbps
+        parsed_conn = parse_wlan_connection_attrs_bytes(bytes(conn_buf))
+        self.assertTrue(parsed_conn["connected"])
+        self.assertEqual(parsed_conn["ssid"], "ESP-01S_Bridge")
+        self.assertEqual(parsed_conn["signal_pct"], 84)
+        self.assertAlmostEqual(parsed_conn["tx_rate_mbps"], 12.0, places=1)
+        self.assertAlmostEqual(parsed_conn["rx_rate_mbps"], 54.0, places=1)
+
+        v1, _ = classify_dup_forensic(1.5, {"d_tx": 2, "d_retry": 0, "d_ack_fail": 0, "d_fcs_err": 0, "stats_supported": True})
+        self.assertEqual(v1, "PC_DRIVER_TX_FREEZE")
+        v1b, _ = classify_dup_forensic(1.5, {"d_tx": 0, "d_retry": 0, "d_ack_fail": 0, "d_fcs_err": 0, "stats_supported": False})
+        self.assertEqual(v1b, "OUTBOUND_PC_TX_STALL")
+        v1c, _ = classify_dup_forensic(1.5, None)
+        self.assertEqual(v1c, "OUTBOUND_PC_TX_STALL")
+        v2, _ = classify_dup_forensic(1.5, {"d_tx": 10, "d_retry": 4, "d_ack_fail": 1, "d_fcs_err": 0, "stats_supported": True})
+        self.assertEqual(v2, "AIRTIME_CCA_OR_RF_RETRIES")
+        v3, _ = classify_dup_forensic(12.0, {"d_tx": 2, "d_retry": 0, "d_ack_fail": 0, "d_fcs_err": 0, "stats_supported": True})
+        self.assertEqual(v3, "ESP_TO_PC_RETURN_DELAY")
+
+        # 2b. Verify Win32 slow-HDD working-set / EcoQoS / awake protection helper runs cleanly
+        from core.win32_utils import protect_process_from_paging, release_execution_state
+        prot = protect_process_from_paging(min_mb=64, max_mb=192)
+        self.assertIn("working_set_pinned", prot)
+        self.assertTrue(prot["awake_locked"])
+        release_execution_state()
+
+        # 2c. Regression guard: _supervise_esp_sessions() with enable_wlan_diag=True must NOT crash
+        #     after successful _connect_esp() and must NOT stop _wlan_diag on transient session drops.
+        eng_sup = BridgeEngine(serial_port="COM99", esp_host="127.0.0.1", enable_wlan_diag=True)
+        mock_wd = MagicMock()
+        mock_wd.get_cached_snapshot.return_value = {"rssi_dbm": -60, "tx_rate_mbps": 54.0}
+        mock_wd.snapshot_delta.return_value = {"rssi_dbm": -60, "tx_rate_mbps": 54.0, "rx_rate_mbps": 54.0, "d_tx": 1, "d_retry": 0, "d_ack_fail": 0, "d_fcs_err": 0, "stats_supported": True}
+        eng_sup._wlan_diag = mock_wd
+        connect_count = [0]
+
+        def _fake_connect():
+            connect_count[0] += 1
+            eng_sup.sock = MagicMock()
+            eng_sup._connected.set()
+            if connect_count[0] >= 2:
+                eng_sup.shutdown_event.set()
+            else:
+                eng_sup._session_down.set()
+
+        with patch.object(eng_sup, "_connect_esp", side_effect=_fake_connect), \
+             patch.object(eng_sup, "rx_thread"), \
+             patch.object(eng_sup, "heartbeat_thread"), \
+             patch.object(eng_sup, "_fetch_boot_status_async"), \
+             patch("bridge_engine.RECONNECT_DELAY", 0.01):
+            eng_sup._supervise_esp_sessions()
+        self.assertEqual(connect_count[0], 2, "_supervise_esp_sessions must survive connect + reconnect cleanly")
+        mock_wd.stop.assert_not_called()
+        eng_sup.stop()
+        mock_wd.stop.assert_called_once()
+
+        # 3. BridgeEngine rolling 60s 1% Worst (P99) including retried DATA packets
+        eng = BridgeEngine(port="COM99", esp_host="127.0.0.1", enable_wlan_diag=False)
+        for _ in range(98):
+            eng._update_rtt_sample(4.0, had_retry=False)
+        eng._update_rtt_sample(15.0, had_retry=False)
+
+        # Simulate a retried PKT_DATA acknowledged 48ms after original send
+        now_t = time.perf_counter()
+        eng._tx_window[7] = {
+            "pkt_type": PKT_DATA,
+            "payload": b"test",
+            "prev_data": b"",
+            "sent_time": now_t - 0.010,
+            "first_sent_perf": now_t - 0.048,
+            "retries": 2,
+        }
+        eng._process_incoming_ack(7, 0)
+
+        t = eng.get_telemetry()
+        self.assertEqual(t["samples_60s"], 100)
+        self.assertGreaterEqual(t["p99_rtt_ms"], 45.0, "Retried DATA delivery stall must show up in 1% Worst (P99)")
+        self.assertGreaterEqual(t["max_60s_rtt_ms"], 45.0)
+        self.assertLess(t["avg_60s_rtt_ms"], 10.0)
+
+        _, samples, events, _ = eng.get_telemetry_graph_snapshot(60.0)
+        self.assertEqual(len(samples), 100)
+        self.assertTrue(any(s[2] for s in samples), "Retried sample must be flagged had_retry=True")
+        self.assertTrue(any(ev[2] == "PC_ARQ" for ev in events), "Retried ACK must emit PC_ARQ graph marker")
+
+        eng.clear_telemetry_history()
+        _, samples_after, events_after, _ = eng.get_telemetry_graph_snapshot(60.0)
+        self.assertEqual(len(samples_after), 0)
+        self.assertEqual(len(events_after), 0)
+
+        # 4. GUI top telemetry bar 1% Worst + pure-Tkinter TelemetryGraphWindow lifecycle
+        logger = logging.getLogger("tuning_bridge")
+        orig_handlers = list(logger.handlers)
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            app = TuningBridgeApp(root, settings_file="")
+            mock_eng = MagicMock()
+            mock_eng.is_connected.return_value = True
+            now_m = time.monotonic()
+            mock_telem = {
+                "last_rtt_ms": 5.2,
+                "avg_rtt_ms": 6.1,
+                "avg_60s_rtt_ms": 6.1,
+                "max_rtt_ms": 52.0,
+                "max_60s_rtt_ms": 52.0,
+                "p99_rtt_ms": 42.5,
+                "samples_60s": 50,
+                "fec_recoveries": 1,
+                "arq_retries": 4,
+                "esp_arq_retries": 2,
+                "dup_acks": 4,
+                "esp_vcc_mv": 0,
+                "esp_vcc_min_mv": 0,
+                "last_dup_esp_delta_ms": 1.6,
+                "wlan_rssi_dbm": -62,
+                "wlan_tx_mbps": 54.0,
+            }
+            mock_eng.get_telemetry.return_value = mock_telem
+            mock_eng.get_telemetry_graph_snapshot.return_value = (
+                now_m,
+                [
+                    (now_m - 20.0, 5.0, False),
+                    (now_m - 10.0, 44.0, True),
+                    (now_m - 1.0, 5.2, False),
+                ],
+                [
+                    (now_m - 10.0, 44.0, "PC_ARQ"),
+                    (now_m - 9.8, 44.0, "DUP"),
+                    (now_m - 5.0, 12.0, "WLAN"),
+                ],
+                mock_telem,
+            )
+            app.engine = mock_eng
+            app.process_log_queue()
+            bar_txt = app.telemetry_label.cget("text")
+            self.assertIn("1% Worst: 42.5", bar_txt)
+            self.assertIn("Avg:  6.1", bar_txt)
+
+            app.open_telemetry_graph()
+            root.update_idletasks()
+            self.assertTrue(app.telemetry_graph._is_open)
+            self.assertGreater(app.telemetry_graph._last_draw_items, 15)
+            self.assertIn("-62 dBm", app.telemetry_graph._lbl_wlan.cget("text"))
+            self.assertIn("42.5 ms", app.telemetry_graph._lbl_p99.cget("text"))
+
+            app.telemetry_graph._clear_history()
+            mock_eng.clear_telemetry_history.assert_called_once()
+
+            app.telemetry_graph.close()
+            self.assertFalse(app.telemetry_graph._is_open)
+            self.assertIsNone(app.telemetry_graph._after_id)
+
+            app.telemetry_graph.destroy()
+            app = None
+            gc.collect()
+        finally:
+            try:
+                if tk.Tk.winfo_exists(root):
+                    for after_id in root.tk.call("after", "info"):
+                        root.after_cancel(after_id)
+                    root.destroy()
+            except Exception:
+                pass
+            logger.handlers = orig_handlers
+
+    def test_b29_clean_logging_gui_pause_verbose_and_bucketed_graph(self):
+        """Verify clean brief logs, quiet-period forensic suppression, Data Traffic Pause/color/300-line cap,
+        Verbose persistence, and O(1) 0.5s Min/Median/Max bucketed TelemetryGraphWindow rendering."""
+        import json
+        import logging
+        import tempfile
+        import tkinter as tk
+        from unittest.mock import MagicMock
+        import log_helpers
+        from main_gui import TuningBridgeApp
+
+        # 1. CategoryFormatter produces aligned TX/RX/UART and DBG prefixes
+        fmt = log_helpers.CategoryFormatter('%(message)s')
+        rec_tx = logging.LogRecord("t", logging.DEBUG, "", 0, "  8 B | 81 10 F1", (), None)
+        rec_tx.category = log_helpers.COM2ESP
+        self.assertIn("TX \u25b8   8 B | 81 10 F1", fmt.format(rec_tx))
+
+        rec_rx = logging.LogRecord("t", logging.DEBUG, "", 0, "  4 B | 83 F1", (), None)
+        rec_rx.category = log_helpers.ESP2COM
+        self.assertIn("RX \u25c2   4 B | 83 F1", fmt.format(rec_rx))
+
+        rec_uart = logging.LogRecord("t", logging.INFO, "", 0, "UART 9600 8N1", (), None)
+        rec_uart.category = log_helpers.DATA_UART
+        self.assertIn("\u2500\u2500 UART 9600 8N1 \u2500\u2500", fmt.format(rec_uart))
+
+        rec_dbg = logging.LogRecord("t", logging.DEBUG, "", 0, "internal detail", (), None)
+        rec_dbg.category = log_helpers.SYS
+        self.assertIn("[SYS/DBG] internal detail", fmt.format(rec_dbg))
+
+        # 2. BridgeEngine quiet period, bounded RTT deque, cached P99, and verbose/hex flags
+        cap_records = []
+
+        class _CapHandler(logging.Handler):
+            def emit(self, record):
+                cap_records.append(record)
+
+        eng_logger = logging.getLogger("test_b29_eng")
+        eng_logger.setLevel(logging.DEBUG)
+        eng_logger.propagate = False
+        eng_logger.handlers = [_CapHandler()]
+
+        eng = BridgeEngine(serial_port="COM99", use_com0com=False, logger=eng_logger, esp_host="127.0.0.1")
+        self.assertTrue(eng.log_hex_traffic)
+        self.assertFalse(eng.verbose_logging)
+        self.assertEqual(eng._rtt_window.maxlen, 1500)
+
+        # While disconnected -> forensic quiet period suppresses noisy WLAN events
+        self.assertTrue(eng._is_forensic_quiet_period())
+        eng._on_wlan_kernel_event("AcmScanComplete", "background scan")
+        self.assertFalse(any(r.levelno >= logging.WARNING for r in cap_records))
+
+        # Immediately after connect (< 3s warmup) -> still suppressed
+        eng._connected.set()
+        eng._session_connected_mono = time.monotonic()
+        self.assertTrue(eng._is_forensic_quiet_period())
+        eng._on_wlan_kernel_event("AcmScanComplete", "warmup scan")
+        self.assertFalse(any(r.levelno >= logging.WARNING for r in cap_records))
+
+        # After warmup (> 3s) -> real WLAN events DO log a concise warning
+        eng._session_connected_mono = time.monotonic() - 10.0
+        self.assertFalse(eng._is_forensic_quiet_period())
+        eng._on_wlan_kernel_event("AcmScanComplete", "active scan")
+        self.assertTrue(
+            any(r.levelno == logging.WARNING and "Wi-Fi event: AcmScanComplete" in r.getMessage() for r in cap_records)
+        )
+
+        # Cached P99 with 200 samples (> 120 cache threshold)
+        for i in range(198):
+            eng._update_rtt_sample(4.0 + (i % 4) * 0.5)
+        eng._update_rtt_sample(55.0, had_retry=True)
+        eng._update_rtt_sample(62.0, had_retry=True)
+        t1 = eng.get_telemetry()
+        t2 = eng.get_telemetry()
+        self.assertEqual(t1["samples_60s"], 200)
+        self.assertGreaterEqual(t1["p99_rtt_ms"], 55.0)
+        self.assertEqual(t1["p99_rtt_ms"], t2["p99_rtt_ms"])
+
+        # _fetch_boot_status_async handles non-numeric VCC and AP_CH fallback without aborting on_esp_status
+        seen_cfg = []
+        eng.on_esp_status = lambda cfg: seen_cfg.append(cfg)
+        eng.get_status = lambda: "+STATUS VER=6.9.3,MODE=AP,AP_CH=11,PHY=11G,RATE=12M,POWER=82,VCC=N/A"
+        eng._fetch_boot_status_async()
+        self.assertEqual(len(seen_cfg), 1)
+        self.assertTrue(any("ESP Ready: v6.9.3 | AP Ch11" in r.getMessage() for r in cap_records))
+
+        # 3. GUI Data Traffic Pause, TX/RX/UART color tags, 300-line cap, Verbose filtering & persistence,
+        #    and 0.5s bucketed TelemetryGraphWindow (1,200 samples -> <= 120 buckets)
+        logger = logging.getLogger("tuning_bridge")
+        orig_handlers = list(logger.handlers)
+        tmp_dir = tempfile.mkdtemp(prefix="b29_gui_")
+        settings_path = os.path.join(tmp_dir, "gui_settings.json")
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            app = TuningBridgeApp(root, settings_file=settings_path)
+            app.process_log_queue()
+            app.clear_sys_log()
+            app.clear_data_log()
+
+            # Verbose OFF by default: DEBUG system log is suppressed, INFO is shown
+            self.assertFalse(app.verbose_logging_var.get())
+            app.logger.debug("hidden_debug_scar_123", extra={"category": log_helpers.SYS})
+            app.logger.info("visible_info_line_123", extra={"category": log_helpers.SYS})
+            app.process_log_queue()
+            sys_txt = app.sys_log_area.get("1.0", tk.END)
+            self.assertNotIn("hidden_debug_scar_123", sys_txt)
+            self.assertIn("visible_info_line_123", sys_txt)
+
+            # Toggle Verbose ON: DEBUG system log now appears with 'dbg' tag & persists to disk
+            app.verbose_logging_var.set(True)
+            app.toggle_verbose_logging()
+            app.logger.debug("shown_debug_line_456", extra={"category": log_helpers.SYS})
+            app.process_log_queue()
+            sys_txt2 = app.sys_log_area.get("1.0", tk.END)
+            self.assertIn("shown_debug_line_456", sys_txt2)
+            self.assertTrue(bool(app.sys_log_area.tag_ranges("dbg")))
+
+            # Verify verbose_logging persisted in gui_settings.json
+            with open(settings_path, "r", encoding="utf-8") as f:
+                saved_cfg = json.load(f)
+            self.assertTrue(saved_cfg.get("verbose_logging"))
+
+            # Data Traffic routing & distinct color tags (tx, rx, uart)
+            app.logger.debug("  4 B | 01 02 03 04", extra={"category": log_helpers.COM2ESP})
+            app.logger.debug("  4 B | 05 06 07 08", extra={"category": log_helpers.ESP2COM})
+            app.logger.info("UART 57600 8N1", extra={"category": log_helpers.DATA_UART})
+            app.process_log_queue()
+            data_txt = app.data_log_area.get("1.0", tk.END)
+            self.assertIn("TX \u25b8", data_txt)
+            self.assertIn("RX \u25c2", data_txt)
+            self.assertIn("\u2500\u2500 UART 57600 8N1 \u2500\u2500", data_txt)
+            self.assertTrue(bool(app.data_log_area.tag_ranges("tx")))
+            self.assertTrue(bool(app.data_log_area.tag_ranges("rx")))
+            self.assertTrue(bool(app.data_log_area.tag_ranges("uart")))
+
+            # Pause button stops hex logging & syncs engine.log_hex_traffic = False, while keeping UART markers
+            mock_eng = MagicMock()
+            mock_eng.is_connected.return_value = True
+            mock_eng.log_hex_traffic = True
+            app.engine = mock_eng
+            app.toggle_data_pause()
+            self.assertTrue(app.data_paused_var.get())
+            self.assertFalse(mock_eng.log_hex_traffic)
+            self.assertEqual(app.data_pause_btn.cget("text"), "Resume (Paused)")
+            app.clear_data_log()
+            app.logger.debug("  2 B | AA BB", extra={"category": log_helpers.COM2ESP})
+            app.logger.info("UART 115200 8N1", extra={"category": log_helpers.DATA_UART})
+            app.process_log_queue()
+            paused_txt = app.data_log_area.get("1.0", tk.END)
+            self.assertNotIn("AA BB", paused_txt)
+            self.assertIn("UART 115200 8N1", paused_txt)
+
+            # Resume & verify UART banner survives >30-frame burst slicing and 300-line cap holds
+            app.toggle_data_pause()
+            self.assertFalse(app.data_paused_var.get())
+            self.assertTrue(mock_eng.log_hex_traffic)
+            app.clear_data_log()
+            app.logger.info("UART 38400 8E1", extra={"category": log_helpers.DATA_UART})
+            for j in range(45):
+                app.logger.debug(f"  2 B | 99 {j:02X}", extra={"category": log_helpers.COM2ESP})
+            app.process_log_queue()
+            self.assertIn(
+                "UART 38400 8E1",
+                app.data_log_area.get("1.0", tk.END),
+                "Inline UART framing marker must survive >30-frame burst slicing",
+            )
+            for batch in range(16):
+                for j in range(25):
+                    app.logger.debug(f"  2 B | {batch:02X} {j:02X}", extra={"category": log_helpers.COM2ESP})
+                app.process_log_queue()
+            line_count = int(float(app.data_log_area.index("end-1c")))
+            self.assertLessEqual(line_count, 355, f"Data Traffic log exceeded cap: {line_count} lines")
+
+            # TelemetryGraphWindow O(1) 0.5s bucketing with 1,200 high-rate samples
+            now_m = time.monotonic()
+            dense_samples = [
+                (now_m - 59.5 + i * 0.049, 4.5 + (i % 5) * 0.4 + (42.0 if i in (300, 750, 1100) else 0.0), i in (300, 750))
+                for i in range(1200)
+            ]
+            dense_events = [
+                (now_m - 44.8, 46.5, "PC_ARQ"),
+                (now_m - 44.7, 46.5, "PC_ARQ"),  # Same 0.5s bucket -> deduplicated
+                (now_m - 22.5, 48.0, "DUP"),
+            ]
+            mock_telem = {
+                "last_rtt_ms": 5.0,
+                "avg_rtt_ms": 5.5,
+                "avg_60s_rtt_ms": 5.5,
+                "max_rtt_ms": 48.0,
+                "max_60s_rtt_ms": 48.0,
+                "p99_rtt_ms": 46.5,
+                "samples_60s": 1200,
+                "fec_recoveries": 0,
+                "arq_retries": 2,
+                "esp_arq_retries": 0,
+                "dup_acks": 1,
+                "esp_vcc_mv": 0,
+                "esp_vcc_min_mv": 0,
+                "wlan_rssi_dbm": -58,
+                "wlan_tx_mbps": 54.0,
+            }
+            mock_eng.get_telemetry.return_value = mock_telem
+            mock_eng.get_telemetry_graph_snapshot.return_value = (now_m, dense_samples, dense_events, mock_telem)
+            app.open_telemetry_graph()
+            root.update_idletasks()
+            self.assertGreater(app.telemetry_graph._last_bucket_count, 50)
+            self.assertLessEqual(app.telemetry_graph._last_bucket_count, 121)
+            self.assertLess(
+                app.telemetry_graph._last_draw_items,
+                220,
+                "Bucketed graph must keep Tk canvas items bounded even with 1,200 samples",
+            )
+
+            app.telemetry_graph.close()
+            app.telemetry_graph.destroy()
+            app = None
+            gc.collect()
+        finally:
+            try:
+                if tk.Tk.winfo_exists(root):
+                    for after_id in root.tk.call("after", "info"):
+                        root.after_cancel(after_id)
+                    root.destroy()
+            except Exception:
+                pass
+            logger.handlers = orig_handlers
+            try:
+                if os.path.isfile(settings_path):
+                    os.remove(settings_path)
+                os.rmdir(tmp_dir)
+            except Exception:
+                pass
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

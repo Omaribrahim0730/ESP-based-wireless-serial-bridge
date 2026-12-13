@@ -1,5 +1,5 @@
 """
-Round-Trip Latency, Endurance & First-Byte Integrity Benchmark Tool (v5.0 ULL-RUDP).
+Round-Trip Latency, Endurance & First-Byte Integrity Benchmark Tool (ULL-RUDP).
 Designed for Wireless UART Bridge (ESP-01S + com0com loopback testing).
 
 Targets:
@@ -15,53 +15,18 @@ Examples:
     python latency_test.py COM3 57600 0 8 --duration 600
 """
 
-import sys
 import time
 import argparse
 import statistics
-import ctypes
-from ctypes import wintypes
 import serial
 import serial.tools.list_ports
 
-
-def enable_high_resolution_timer():
-    """Request 1ms timer interrupt resolution on Windows to avoid 15.6ms sleep quantization."""
-    try:
-        ctypes.windll.winmm.timeBeginPeriod(1)
-    except Exception:
-        pass
-
-
-def disable_high_resolution_timer():
-    """Restore default Windows timer interrupt resolution."""
-    try:
-        ctypes.windll.winmm.timeEndPeriod(1)
-    except Exception:
-        pass
-
-
-def configure_port_timeouts(port_handle, timeout_ms=500):
-    """Configure Windows COMMTIMEOUTS for immediate return on available data."""
-    try:
-        class COMMTIMEOUTS(ctypes.Structure):
-            _fields_ = [
-                ('ReadIntervalTimeout', wintypes.DWORD),
-                ('ReadTotalTimeoutMultiplier', wintypes.DWORD),
-                ('ReadTotalTimeoutConstant', wintypes.DWORD),
-                ('WriteTotalTimeoutMultiplier', wintypes.DWORD),
-                ('WriteTotalTimeoutConstant', wintypes.DWORD),
-            ]
-
-        timeouts = COMMTIMEOUTS()
-        timeouts.ReadIntervalTimeout = 0xFFFFFFFF
-        timeouts.ReadTotalTimeoutMultiplier = 0xFFFFFFFF
-        timeouts.ReadTotalTimeoutConstant = timeout_ms
-        timeouts.WriteTotalTimeoutMultiplier = 0
-        timeouts.WriteTotalTimeoutConstant = 500
-        ctypes.windll.kernel32.SetCommTimeouts(port_handle, ctypes.byref(timeouts))
-    except Exception:
-        pass
+from config import APP_VERSION
+from core.win32_utils import (
+    enable_high_resolution_timer,
+    disable_high_resolution_timer,
+    configure_port_timeouts,
+)
 
 
 def get_default_port():
@@ -136,7 +101,7 @@ def main():
 
 
 def _run_benchmark():
-    parser = argparse.ArgumentParser(description="Wireless UART Bridge v5.0 Latency & Endurance Benchmark")
+    parser = argparse.ArgumentParser(description=f"Wireless UART Bridge v{APP_VERSION} Latency & Endurance Benchmark")
     parser.add_argument("port", nargs="?", default=None, help="COM port (e.g. COM3)")
     parser.add_argument("baud", nargs="?", type=int, default=9600, help="Baud rate (default: 9600)")
     parser.add_argument("count", nargs="?", type=int, default=100, help="Number of packets (default: 100)")
@@ -159,7 +124,7 @@ def _run_benchmark():
 
     mode_desc = f"{duration_s:.0f}s Endurance" if duration_s > 0 else f"{count} Packets"
     print("\n=======================================================")
-    print(" Wireless UART Bridge v5.0 (ULL-RUDP) Benchmark")
+    print(f" Wireless UART Bridge v{APP_VERSION} (ULL-RUDP) Benchmark")
     print(f" Port: {port} | Baud: {baud} | Mode: {mode_desc} | Payload: {size} B")
     print(" Targets: Avg < 20.0 ms | Worst-Case (Max) < 50.0 ms")
     print(" Ensure ESP TX (GPIO1) is jumpered to RX (GPIO3)")

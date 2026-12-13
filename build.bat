@@ -1,6 +1,65 @@
 @echo off
-if exist "C:\Users\omari\Documents\PlatformIO\Projects\esp_serial_bridge_v5\.pio\build\esp01_1m\firmware.bin" (
-    copy /y "C:\Users\omari\Documents\PlatformIO\Projects\esp_serial_bridge_v5\.pio\build\esp01_1m\firmware.bin" "firmware.bin" >nul
-)
-pyinstaller --onefile --noconsole --uac-admin --icon=logo.ico --add-data "com0com;com0com" --add-data "firmware.bin;." --add-data "wifi_tuning_mode.ps1;." --name "Wireless serial bridge v5" main_gui.py
+setlocal EnableDelayedExpansion
 
+REM Optional explicit version bump flags: --bump (patch), --bump-minor, --bump-major
+if /I "%~1"=="--bump" (
+    python bump_version.py --patch
+    if errorlevel 1 exit /b 1
+) else if /I "%~1"=="--bump-patch" (
+    python bump_version.py --patch
+    if errorlevel 1 exit /b 1
+) else if /I "%~1"=="--bump-minor" (
+    python bump_version.py --minor
+    if errorlevel 1 exit /b 1
+) else if /I "%~1"=="--bump-major" (
+    python bump_version.py --major
+    if errorlevel 1 exit /b 1
+)
+
+set "APP_VER=6.5.0"
+if exist "VERSION" (
+    set /p APP_VER=<VERSION
+)
+
+echo ====================================================================
+echo  Building Wireless Serial Bridge v!APP_VER! [ULL-RUDP]
+echo ====================================================================
+
+set "PIO_CMD="
+where pio >nul 2>nul
+if %errorlevel% equ 0 (
+    set "PIO_CMD=pio"
+) else if exist "%USERPROFILE%\.platformio\penv\Scripts\platformio.exe" (
+    set "PIO_CMD=%USERPROFILE%\.platformio\penv\Scripts\platformio.exe"
+)
+
+if defined PIO_CMD (
+    echo [1/4] Compiling ESP8266 Firmware v!APP_VER! via PlatformIO [%PIO_CMD%]...
+    call "%PIO_CMD%" run -d esp_firmware
+    if errorlevel 1 (
+        echo [ERROR] PlatformIO firmware build failed!
+        exit /b 1
+    )
+    if exist "esp_firmware\.pio\build\esp01_1m\firmware.bin" (
+        echo [2/4] Syncing fresh firmware.bin to bridge root directory...
+        copy /y "esp_firmware\.pio\build\esp01_1m\firmware.bin" "firmware.bin" >nul
+    ) else (
+        echo [WARN] esp_firmware build did not produce firmware.bin; keeping existing firmware.bin
+    )
+) else (
+    echo [WARN] PlatformIO [pio] not found in PATH or default location; using existing firmware.bin
+)
+
+echo [3/4] Packaging Standalone Windows Executable v!APP_VER! via PyInstaller...
+pyinstaller --clean --noupx --onefile --noconsole --uac-admin --icon=logo.ico --add-data "VERSION;." --add-data "com0com;com0com" --add-data "com0com_v3;com0com_v3" --add-data "firmware.bin;." --add-data "wifi_tuning_mode.ps1;." --add-data "pc_hotspot_mode.ps1;." --name "Wireless serial bridge v6" main_gui.py
+if errorlevel 1 (
+    echo [ERROR] PyInstaller packaging failed!
+    exit /b 1
+)
+
+echo [4/4] Cleaning temporary PyInstaller build cache...
+if exist "build" rmdir /s /q "build"
+
+echo.
+echo Build complete [v!APP_VER!]: dist\Wireless serial bridge v6.exe
+endlocal

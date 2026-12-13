@@ -1,5 +1,5 @@
 """
-UDP Packet Timeline & Spike Forensic Diagnostic Monitor (v5.0 ULL-RUDP).
+UDP Packet Timeline & Spike Forensic Diagnostic Monitor (ULL-RUDP).
 
 Monitors the exact microsecond timeline of every packet across all 6 stages:
   Stage 1 [PC COM -> Bridge] : App ser.write(COMx) -> Bridge ser.read(CNG1)
@@ -18,7 +18,7 @@ microsecond timeline of all serial + UDP events and an automated root-cause verd
 
 Usage:
   1. Full End-to-End Mode (COMx <-> com0com <-> BridgeEngine <-> UDP <-> ESP):
-     (Close 'Wireless serial bridge v5.exe' first so this tool can instrument BridgeEngine directly)
+     (Close 'Wireless serial bridge v6.exe' first so this tool can instrument BridgeEngine directly)
      python udp_timeline_monitor.py [COM_PORT] [BAUD] [COUNT] [SIZE] [--duration SEC] [--spike-ms 20]
 
   2. Direct UDP Mode (Bypasses com0com/pySerial; tests BridgeEngine UDP <-> ESP directly):
@@ -35,6 +35,7 @@ import logging
 import serial
 import serial.tools.list_ports
 
+from config import APP_VERSION
 import bridge_engine
 from bridge_engine import (
     BridgeEngine,
@@ -42,13 +43,8 @@ from bridge_engine import (
     disable_high_resolution_timer,
     set_process_high_priority,
     set_thread_high_priority,
-    PKT_DATA,
-    PKT_ACK,
-    PKT_PING,
-    PKT_PONG,
-    PKT_UART_SET,
 )
-from latency_test import configure_port_timeouts, get_default_port, format_hex
+from latency_test import configure_port_timeouts, get_default_port
 
 
 PKT_NAMES = {
@@ -60,6 +56,7 @@ PKT_NAMES = {
     0x06: "PONG",
     0x07: "UART_SET",
     0x08: "UART_ACK",
+    0x09: "RST",
 }
 
 
@@ -291,7 +288,7 @@ def run_monitor():
         sys.stdout.reconfigure(errors="replace")
     except Exception:
         pass
-    parser = argparse.ArgumentParser(description="UDP Packet Timeline & Spike Forensic Monitor (v5.0)")
+    parser = argparse.ArgumentParser(description=f"UDP Packet Timeline & Spike Forensic Monitor (v{APP_VERSION})")
     parser.add_argument("port", nargs="?", default=None, help="Application COM port (default: auto-detect CNCB/COMx)")
     parser.add_argument("baud", nargs="?", type=int, default=9600, help="Baud rate (default: 9600)")
     parser.add_argument("count", nargs="?", type=int, default=200, help="Number of test packets (default: 200)")
@@ -325,9 +322,9 @@ def run_monitor():
             test_cng = serial.Serial(bridge_engine.COM_PORT, timeout=0.1)
             test_cng.close()
         except Exception:
-            print("\n [!] Notice: \\\\.\\CNG1 is currently held open by another process (e.g. 'Wireless serial bridge v5.exe').")
+            print("\n [!] Notice: \\\\.\\CNG1 is currently held open by another process (e.g. 'Wireless serial bridge v6.exe').")
             print("     • To trace the FULL 6-stage pipeline (COMx -> com0com -> BridgeEngine -> UDP -> ESP),")
-            print("       close 'Wireless serial bridge v5.exe' and run this command again.")
+            print("       close 'Wireless serial bridge v6.exe' and run this command again.")
             print("     • Switching automatically to --direct-udp mode to trace UDP <-> ESP directly right now!\n")
             direct_udp = True
 
@@ -335,7 +332,7 @@ def run_monitor():
     dur_label = f"{args.duration:.0f}s Endurance" if args.duration > 0 else f"{args.count} Packets"
 
     print("\n" + "=" * 94)
-    print(" Wireless UART Bridge v5.0 — UDP Packet Timeline & Spike Forensic Monitor")
+    print(f" Wireless UART Bridge v{APP_VERSION} — UDP Packet Timeline & Spike Forensic Monitor")
     print(f" Mode          : {mode_label}")
     print(f" Baud / Payload: {args.baud} baud | {args.size} B payload | {dur_label}")
     print(f" Spike Trigger : Dump full microsecond timeline when RTT >= {args.spike_ms:.1f} ms")

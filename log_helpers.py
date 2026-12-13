@@ -7,6 +7,7 @@ PORT = "PORT"
 PORT_CFG = "PORT-CFG"
 COM2ESP = "COM ➔ ESP"
 ESP2COM = "ESP ➔ COM"
+DATA_UART = "DATA-UART"
 WARN = "WARN"
 ERR = "ERR"
 
@@ -43,7 +44,17 @@ class CategoryFormatter(logging.Formatter):
         ts = f"{t.tm_hour:02d}:{t.tm_min:02d}:{t.tm_sec:02d}.{msec:03d}"
 
         message = super().format(record)
-        if record.category:
-            return f"{ts} [{record.category}] {message}"
+        cat = record.category
+        if cat == COM2ESP:
+            return f"{ts}  TX \u25b8 {message}"
+        if cat == ESP2COM:
+            return f"{ts}  RX \u25c2 {message}"
+        if cat == DATA_UART:
+            return f"{ts}  \u2500\u2500 {message} \u2500\u2500"
+        if record.levelno < logging.INFO:
+            dbg_tag = f"{cat}/DBG" if cat else "DBG"
+            return f"{ts} [{dbg_tag}] {message}"
+        if cat:
+            return f"{ts} [{cat}] {message}"
         return f"{ts} {message}"
 

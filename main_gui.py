@@ -1,74 +1,353 @@
-import threading
-import socket
-import queue
-import time
-import re
+"""Wireless UART Bridge GUI Application (ULL-RUDP Edition)."""
+
 import os
+import re
 import sys
+import time
 import json
+import base64
+import queue
+import socket
+import logging
+import logging.handlers
+import threading
 import subprocess
 import ctypes
 import tkinter as tk
-from tkinter import scrolledtext, messagebox, filedialog
-from tkinter import ttk
-import logging
-import logging.handlers
+from tkinter import scrolledtext, messagebox, filedialog, ttk
 import serial.tools.list_ports
+import config
 import port_manager
-from bridge_engine import (
-    BridgeEngine,
-    ESP_BAUD_MIN,
-    ESP_BAUD_MAX,
-    discover_esp,
-    send_esp_control_command,
-    scan_esp_networks,
-    ota_upload_firmware,
-    format_esp_status_report,
-)
 import log_helpers
 
+from core.protocol import APP_VERSION, ESP_BAUD_MIN, ESP_BAUD_MAX
+from core.esp_control import send_esp_control_command, get_embedded_firmware_path
+from config import LOW_LATENCY_WIFI_OPTIONS
+from bridge_engine import BridgeEngine
+from gui.theme import (
+    BG_WINDOW,
+    BG_CARD,
+    BG_INPUT,
+    FG_PRIMARY,
+    FG_SECONDARY,
+    FG_ACCENT,
+    ACCENT_BLUE,
+    ACCENT_BLUE_ACTIVE,
+    ACCENT_GREEN,
+    ACCENT_GREEN_ACTIVE,
+    ACCENT_RED,
+    ACCENT_RED_ACTIVE,
+    ACCENT_AMBER,
+    ACCENT_AMBER_ACTIVE,
+    ACCENT_TEAL,
+    ACCENT_TEAL_ACTIVE,
+    BTN_SLATE_BG,
+    BTN_SLATE_ACTIVE,
+    BTN_DARK_SLATE,
+    FONT_CARD_TITLE,
+    FONT_UI,
+    FONT_UI_BOLD,
+    FONT_SMALL,
+    FONT_SMALL_BOLD,
+    FONT_MONO,
+    FONT_MONO_BOLD,
+    make_styled_button,
+    enable_windows_dpi_awareness,
+    get_dpi_scale,
+    scale_px,
+)
+from gui.settings_window import SettingsWindow
+from gui.telemetry_graph import TelemetryGraphWindow
 
-def get_embedded_firmware_path():
-    """Locate the bundled v5 firmware.bin within the PyInstaller bundle, local directory, or PlatformIO build."""
+
+def _ps_quote(s: str) -> str:
+    """Safely single-quote a string literal for PowerShell."""
+    return "'" + str(s).replace("'", "''") + "'"
+
+
+def _run_elevated_powershell(elevated_body: str, timeout_s=None):
+    """Run a PowerShell script body elevated via UAC using UTF-16LE Base64 -EncodedCommand
+    (immune to nested quoting/expansion bugs) and returning rc=1 if UAC is cancelled.
+    """
+    b64 = base64.b64encode(elevated_body.encode("utf-16le")).decode("ascii")
+    ps_cmd = (
+        "try { "
+        f"$p = Start-Process powershell.exe -ArgumentList '-NoProfile -ExecutionPolicy Bypass -EncodedCommand {b64}' "
+        "-Verb RunAs -WindowStyle Hidden -Wait -PassThru -ErrorAction Stop; "
+        "if ($null -eq $p) { exit 1 }; exit $p.ExitCode "
+        "} catch { exit 1 }"
+    )
+    creation_flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)
+    return subprocess.run(
+        ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd],
+        capture_output=True,
+        text=True,
+        timeout=timeout_s,
+        creationflags=creation_flags,
+    )
+
+
+def _locate_script_file(filename: str):
+    """Locate a bundled helper script in the PyInstaller directory or project root."""
     if getattr(sys, 'frozen', False):
-        p = os.path.join(getattr(sys, '_MEIPASS', ''), "firmware.bin")
-        if os.path.isfile(p):
-            return p
-    local_p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "firmware.bin")
+        exe_dir_p = os.path.join(os.path.dirname(sys.executable), filename)
+        if os.path.isfile(exe_dir_p):
+            return exe_dir_p
+        meipass_p = os.path.join(getattr(sys, '_MEIPASS', ''), filename)
+        if os.path.isfile(meipass_p):
+            return meipass_p
+    local_p = os.path.join(os.path.dirname(os.path.abspath(__file__)), filename)
     if os.path.isfile(local_p):
         return local_p
-    pio_v5 = r"c:\Users\omari\Documents\PlatformIO\Projects\esp_serial_bridge_v5\.pio\build\esp01_1m\firmware.bin"
-    if os.path.isfile(pio_v5):
-        return pio_v5
     return None
 
 
 def get_wifi_tuning_script_path():
     """Locate wifi_tuning_mode.ps1 in the local directory or PyInstaller bundle."""
-    if getattr(sys, 'frozen', False):
-        exe_dir_p = os.path.join(os.path.dirname(sys.executable), "wifi_tuning_mode.ps1")
-        if os.path.isfile(exe_dir_p):
-            return exe_dir_p
-        meipass_p = os.path.join(getattr(sys, '_MEIPASS', ''), "wifi_tuning_mode.ps1")
-        if os.path.isfile(meipass_p):
-            return meipass_p
-    local_p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "wifi_tuning_mode.ps1")
-    if os.path.isfile(local_p):
-        return local_p
-    return None
+    return _locate_script_file("wifi_tuning_mode.ps1")
+
+
+def get_pc_hotspot_script_path():
+    """Locate pc_hotspot_mode.ps1 in the local directory or PyInstaller bundle."""
+    return _locate_script_file("pc_hotspot_mode.ps1")
+
+
+def get_app_data_dir():
+    """Return %LOCALAPPDATA%\\WirelessSerialBridgeV6 and ensure it exists."""
+    app_data = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA") or os.path.expanduser("~")
+    data_dir = os.path.join(app_data, "WirelessSerialBridgeV6")
+    try:
+        os.makedirs(data_dir, exist_ok=True)
+    except Exception:
+        pass
+    return data_dir
 
 
 def get_wifi_tuning_backup_path():
-    """Return a safe persistent path in %LOCALAPPDATA%\\WirelessSerialBridgeV5\\wifi_tuning_backup.json."""
-    app_data = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
-    if not app_data:
-        app_data = os.path.expanduser("~")
-    backup_dir = os.path.join(app_data, "WirelessSerialBridgeV5")
+    """Return persistent path in %LOCALAPPDATA%\\WirelessSerialBridgeV6\\wifi_tuning_backup.json."""
+    return os.path.join(get_app_data_dir(), "wifi_tuning_backup.json")
+
+
+def get_pc_hotspot_state_path():
+    """Return persistent path in %LOCALAPPDATA%\\WirelessSerialBridgeV6\\pc_hotspot_state.json."""
+    return os.path.join(get_app_data_dir(), "pc_hotspot_state.json")
+
+
+def get_gui_settings_path():
+    """Return persistent path in %LOCALAPPDATA%\\WirelessSerialBridgeV6\\gui_settings.json."""
+    return os.path.join(get_app_data_dir(), "gui_settings.json")
+
+
+def _read_pc_hotspot_state_json(state_path: str) -> dict:
+    """Read pc_hotspot_state.json safely (handling UTF-8 BOM from PowerShell Set-Content)."""
+    if not state_path or not os.path.isfile(state_path):
+        return {}
     try:
-        os.makedirs(backup_dir, exist_ok=True)
+        with open(state_path, "r", encoding="utf-8-sig") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
     except Exception:
-        pass
-    return os.path.join(backup_dir, "wifi_tuning_backup.json")
+        return {}
+
+
+class OfflineNcsiResponder:
+    """Lightweight UDP DNS + TCP HTTP responder bound strictly to the offline *MSLOOP IP (10.254.254.1).
+
+    Keeps Windows 10/11 NCSI active probes (`dns.msftncsi.com` -> `131.107.255.255`,
+    `www.msftconnecttest.com/connecttest.txt` -> `Microsoft Connect Test`,
+    `www.msftncsi.com/ncsi.txt` -> `Microsoft NCSI`) satisfied for the duration of an
+    offline PC Mobile Hotspot session without modifying any Windows NCSI registry keys.
+    """
+
+    def __init__(self, bind_ip: str = "10.254.254.1", dns_port: int = 53, http_port: int = 80):
+        self.bind_ip = bind_ip
+        self.dns_port = dns_port
+        self.http_port = http_port
+        self._stop_event = threading.Event()
+        self._dns_sock = None
+        self._http_sock = None
+        self._threads = []
+
+    @staticmethod
+    def build_dns_response(req: bytes, web_ip: str = "10.254.254.1"):
+        """Build a minimal DNS A-record reply for Windows NCSI probe domains, or NXDOMAIN otherwise."""
+        if not req or len(req) < 12:
+            return None
+        idx = 12
+        labels = []
+        while idx < len(req) and req[idx] != 0:
+            length = req[idx]
+            idx += 1
+            if length == 0 or idx + length > len(req):
+                return None
+            labels.append(req[idx : idx + length].decode("ascii", errors="ignore"))
+            idx += length
+        if idx >= len(req):
+            return None
+        idx += 1  # null terminator
+        if idx + 4 > len(req):
+            return None
+        q_end = idx + 4
+        q_type = (req[idx] << 8) | req[idx + 1]
+        host = ".".join(labels).lower()
+
+        is_known_ncsi = host in (
+            "dns.msftncsi.com",
+            "www.msftconnecttest.com",
+            "www.msftncsi.com",
+            "msftconnecttest.com",
+            "msftncsi.com",
+            "ipv6.msftconnecttest.com",
+            "ipv6.msftncsi.com",
+        )
+        answer_ip = None
+        if q_type == 1:  # A record
+            if host == "dns.msftncsi.com":
+                answer_ip = socket.inet_aton("131.107.255.255")
+            elif host in ("www.msftconnecttest.com", "www.msftncsi.com", "msftconnecttest.com", "msftncsi.com"):
+                answer_ip = socket.inet_aton(web_ip)
+
+        # RFC 4074: Known NCSI hostnames must return NOERROR (0x80) with ANCOUNT=0 for AAAA/other types
+        # so Windows 10 DnsCache does not negatively cache the hostname.
+        flags2 = 0x80 if (answer_ip is not None or is_known_ncsi) else 0x83  # NOERROR vs NXDOMAIN
+        ancount = 1 if answer_ip is not None else 0
+        header = bytes([
+            req[0], req[1],
+            0x81, flags2,
+            0x00, 0x01,
+            0x00, ancount,
+            0x00, 0x00,
+            0x00, 0x00,
+        ])
+        question = req[12:q_end]
+        if answer_ip is None:
+            return header + question
+        answer = b"\xC0\x0C\x00\x01\x00\x01\x00\x00\x00\x1E\x00\x04" + answer_ip
+        return header + question + answer
+
+    @staticmethod
+    def build_http_response(req_bytes: bytes) -> bytes:
+        """Build an HTTP 200 OK response matching Windows 10/11 NCSI active web probe expectations."""
+        req_text = (req_bytes or b"").decode("ascii", errors="ignore")
+        body = "Microsoft NCSI" if "ncsi.txt" in req_text.lower() else "Microsoft Connect Test"
+        body_bytes = body.encode("ascii")
+        resp = (
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: text/plain\r\n"
+            f"Content-Length: {len(body_bytes)}\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode("ascii") + body_bytes
+        return resp
+
+    def start(self):
+        self._stop_event.clear()
+        try:
+            ds = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            ds.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            ds.settimeout(0.5)
+            ds.bind((self.bind_ip, self.dns_port))
+            self.dns_port = ds.getsockname()[1]
+            self._dns_sock = ds
+            t_dns = threading.Thread(target=self._dns_loop, daemon=True)
+            t_dns.start()
+            self._threads.append(t_dns)
+        except Exception:
+            if self._dns_sock:
+                try:
+                    self._dns_sock.close()
+                except Exception:
+                    pass
+                self._dns_sock = None
+
+        try:
+            hs = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            hs.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            hs.settimeout(0.5)
+            hs.bind((self.bind_ip, self.http_port))
+            hs.listen(8)
+            self.http_port = hs.getsockname()[1]
+            self._http_sock = hs
+            t_http = threading.Thread(target=self._http_loop, daemon=True)
+            t_http.start()
+            self._threads.append(t_http)
+        except Exception:
+            if self._http_sock:
+                try:
+                    self._http_sock.close()
+                except Exception:
+                    pass
+                self._http_sock = None
+
+    def _dns_loop(self):
+        while not self._stop_event.is_set() and self._dns_sock:
+            try:
+                data, addr = self._dns_sock.recvfrom(512)
+                resp = self.build_dns_response(data, self.bind_ip)
+                if resp:
+                    self._dns_sock.sendto(resp, addr)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            except Exception:
+                continue
+
+    def _http_loop(self):
+        while not self._stop_event.is_set() and self._http_sock:
+            try:
+                conn, _ = self._http_sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            except Exception:
+                continue
+            try:
+                conn.settimeout(1.5)
+                req = conn.recv(1024)
+                conn.sendall(self.build_http_response(req))
+            except Exception:
+                pass
+            finally:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    def stop(self):
+        self._stop_event.set()
+        for s in (self._dns_sock, self._http_sock):
+            if s:
+                try:
+                    s.close()
+                except Exception:
+                    pass
+        self._dns_sock = None
+        self._http_sock = None
+        for t in self._threads:
+            try:
+                t.join(timeout=1.0)
+            except Exception:
+                pass
+        self._threads = []
+
+
+_DATA_LOG_CATEGORIES = (log_helpers.COM2ESP, log_helpers.ESP2COM, log_helpers.DATA_UART)
+
+
+class _CleanLogFilter(logging.Filter):
+    """Allow INFO+ and Data Traffic records always; gate non-data DEBUG on thread-safe verbose flag."""
+    def __init__(self, app):
+        super().__init__()
+        self.app = app
+
+    def filter(self, record):
+        cat = getattr(record, 'category', None)
+        if cat in _DATA_LOG_CATEGORIES:
+            return True
+        if record.levelno >= logging.INFO:
+            return True
+        return bool(getattr(self.app, '_verbose_logging_enabled', False))
 
 
 class GUIHandler(logging.Handler):
@@ -78,7 +357,6 @@ class GUIHandler(logging.Handler):
         self.app = app
 
     def handle(self, record):
-        # queue.Queue is already thread-safe; bypass Handler.lock contention between TX and RX threads
         rv = self.filter(record)
         if rv:
             self.emit(record)
@@ -86,67 +364,48 @@ class GUIHandler(logging.Handler):
 
     def emit(self, record):
         try:
+            category = getattr(record, 'category', None)
+            if category in (log_helpers.COM2ESP, log_helpers.ESP2COM):
+                if getattr(self.app, '_data_paused', False):
+                    return
+            elif category != log_helpers.DATA_UART and record.levelno < logging.INFO:
+                if not getattr(self.app, '_verbose_logging_enabled', False):
+                    return
+
             msg = self.format(record)
             if not msg.endswith('\n'):
                 msg += '\n'
             payload = {
                 'msg': msg,
-                'category': getattr(record, 'category', None),
+                'category': category,
                 'level': record.levelname,
-                'raw': getattr(record, 'raw_bytes', None),
+                'levelno': record.levelno,
             }
             self.app.log_queue.put_nowait(payload)
         except Exception:
             pass
 
 
-APP_VERSION = "5.7"
-
-# =========================================================================
-# Unified Visual Theme Constants (Inspired by the OTA Card Design)
-# =========================================================================
-BG_WINDOW = "#f0f4f8"
-BG_CARD = "#f8fafc"
-BG_INPUT = "#ffffff"
-FG_PRIMARY = "#0f172a"
-FG_SECONDARY = "#475569"
-FG_ACCENT = "#0055aa"
-
-ACCENT_BLUE = "#007acc"
-ACCENT_BLUE_ACTIVE = "#005fa3"
-ACCENT_GREEN = "#107c41"
-ACCENT_GREEN_ACTIVE = "#0c5e31"
-ACCENT_RED = "#c42b1c"
-ACCENT_RED_ACTIVE = "#9e2013"
-ACCENT_AMBER = "#d97706"
-ACCENT_AMBER_ACTIVE = "#b45309"
-ACCENT_TEAL = "#0d9488"
-ACCENT_TEAL_ACTIVE = "#0f766e"
-BTN_SLATE_BG = "#e2e8f0"
-BTN_SLATE_ACTIVE = "#cbd5e1"
-BTN_DARK_SLATE = "#475569"
-
-FONT_TITLE = ("Segoe UI", 11, "bold")
-FONT_CARD_TITLE = ("Segoe UI", 9, "bold")
-FONT_UI = ("Segoe UI", 9)
-FONT_UI_BOLD = ("Segoe UI", 9, "bold")
-FONT_SMALL = ("Segoe UI", 8)
-FONT_SMALL_BOLD = ("Segoe UI", 8, "bold")
-FONT_SMALL_ITALIC = ("Segoe UI", 8, "italic")
-FONT_MONO = ("Consolas", 9)
-FONT_MONO_BOLD = ("Consolas", 9, "bold")
-
-
 class TuningBridgeApp:
-    # =========================================================================
-    # Initialization
-    # =========================================================================
-
-    def __init__(self, root):
+    def __init__(self, root, settings_file=None):
         self.root = root
+        if settings_file is not None:
+            self._settings_file = settings_file if settings_file else None
+        elif "unittest" in sys.modules:
+            self._settings_file = None
+        else:
+            self._settings_file = get_gui_settings_path()
+
+        self.dpi_scale = get_dpi_scale(self.root)
         self.root.title(f"Wireless UART Bridge v{APP_VERSION} (ULL-RUDP) by omar ibrahim")
-        self.root.geometry("780x660")
-        self.root.minsize(680, 500)
+        sw = self.root.winfo_screenwidth()
+        sh = self.root.winfo_screenheight()
+        init_w = min(scale_px(840, self.dpi_scale), int(sw * 0.92))
+        init_h = min(scale_px(660, self.dpi_scale), int(sh * 0.90))
+        min_w = min(scale_px(740, self.dpi_scale), init_w)
+        min_h = min(scale_px(500, self.dpi_scale), init_h)
+        self.root.geometry(f"{init_w}x{init_h}")
+        self.root.minsize(min_w, min_h)
         self.root.configure(bg=BG_WINDOW)
 
         self._configure_ttk_theme()
@@ -156,6 +415,10 @@ class TuningBridgeApp:
         self._build_log_area(root)
         self._build_bottom_controls(root)
 
+        self.settings_dialog = SettingsWindow(self)
+        self.settings_window = None  # Aliased dynamically
+        self.telemetry_graph = TelemetryGraphWindow(self)
+
         self.root.protocol("WM_DELETE_WINDOW", self.on_exit)
 
         self.logger.info(
@@ -163,13 +426,11 @@ class TuningBridgeApp:
             extra={"category": log_helpers.SYS}
         )
 
-        # Pre-build Settings window in withdrawn state after 60ms so first click opens in <1ms
         self.root.after(60, self._prebuild_settings_window)
-        # Fast non-blocking status check & crash recovery check
-        self.root.after(120, lambda: self.refresh_wifi_tuning_status(check_startup_recovery=True))
+        if "unittest" not in sys.modules:
+            self.root.after(120, lambda: self.check_startup_network_modes(check_recovery=True))
 
     def _configure_ttk_theme(self):
-        """Configure ttk Notebook, Combobox, and Progressbar styles to match the unified theme."""
         try:
             style = ttk.Style(self.root)
             available = style.theme_names()
@@ -179,45 +440,25 @@ class TuningBridgeApp:
                 style.theme_use('clam')
 
             style.configure("TNotebook", background=BG_WINDOW, borderwidth=0)
-            style.configure("TNotebook.Tab", font=FONT_UI_BOLD, padding=(12, 5))
+            style.configure(
+                "TNotebook.Tab",
+                font=FONT_UI_BOLD,
+                padding=(scale_px(9, self.dpi_scale), scale_px(5, self.dpi_scale)),
+            )
             style.configure("TFrame", background=BG_WINDOW)
+            style.configure("Card.TCheckbutton", background=BG_CARD, foreground=FG_PRIMARY, font=FONT_UI)
+            style.configure("CardSmall.TCheckbutton", background=BG_CARD, foreground=FG_PRIMARY, font=FONT_SMALL)
+            style.configure("Card.TRadiobutton", background=BG_CARD, foreground=FG_PRIMARY, font=FONT_UI)
+            style.map("Card.TCheckbutton", background=[("active", BG_CARD)])
+            style.map("CardSmall.TCheckbutton", background=[("active", BG_CARD)])
+            style.map("Card.TRadiobutton", background=[("active", BG_CARD)])
         except Exception:
             pass
 
     def _make_btn(self, parent, text, command, kind="secondary", font=FONT_UI_BOLD, padx=10, pady=3, width=None):
-        """Create a consistently styled button matching the OTA section's clean aesthetic."""
-        palette = {
-            "primary": (ACCENT_BLUE, "#ffffff", ACCENT_BLUE_ACTIVE),
-            "success": (ACCENT_GREEN, "#ffffff", ACCENT_GREEN_ACTIVE),
-            "danger": (ACCENT_RED, "#ffffff", ACCENT_RED_ACTIVE),
-            "warning": (ACCENT_AMBER, "#ffffff", ACCENT_AMBER_ACTIVE),
-            "teal": (ACCENT_TEAL, "#ffffff", ACCENT_TEAL_ACTIVE),
-            "dark": (BTN_DARK_SLATE, "#ffffff", "#334155"),
-            "secondary": (BTN_SLATE_BG, FG_PRIMARY, BTN_SLATE_ACTIVE),
-        }
-        bg, fg, abg = palette.get(kind, palette["secondary"])
-        relief = "groove" if kind == "secondary" else "flat"
-        bd = 1 if kind == "secondary" else 0
-        kw = dict(
-            text=text,
-            command=command,
-            bg=bg,
-            fg=fg,
-            activebackground=abg,
-            activeforeground=fg,
-            font=font,
-            padx=padx,
-            pady=pady,
-            relief=relief,
-            bd=bd,
-            cursor="hand2",
-        )
-        if width is not None:
-            kw["width"] = width
-        return tk.Button(parent, **kw)
+        return make_styled_button(parent, text, command, kind=kind, font=font, padx=padx, pady=pady, width=width)
 
     def _make_card(self, parent, title, padx=8, pady=4):
-        """Create a styled LabelFrame card matching the OTA section."""
         return tk.LabelFrame(
             parent,
             text=f" {title} ",
@@ -226,49 +467,88 @@ class TuningBridgeApp:
             bg=BG_CARD,
             bd=1,
             relief="groove",
-            padx=padx,
-            pady=pady,
+            padx=scale_px(padx, self.dpi_scale),
+            pady=scale_px(pady, self.dpi_scale),
         )
 
     def _init_state(self):
-        """Initialize all instance variables and Tk variables."""
         self.pair_id = None
         self.engine = None
         self.created_cng = False
         self.mapped_port = None
         self.use_com0com = True
         self.connected_to_com = False
-        self.settings_window = None
-        self._latest_telemetry = None
         self.wifi_tuning_active = False
         self.wifi_tuning_busy = False
+        self._wifi_scan_unlocked = False
+        self._wifi_scan_unlock_remaining = 0
+        self._wifi_scan_unlock_cancel = threading.Event()
+        self._wifi_scan_relock_on_cancel = True
+        self._wifi_reconnect_busy = False
+        self._udp_disconnected_since = 0.0
+        self._last_auto_wifi_reconnect = 0.0
+        self.pc_hotspot_active = False
+        self.pc_hotspot_busy = False
+        self.pc_hotspot_ip = "192.168.137.1"
+        self.pc_hotspot_ssid_var = tk.StringVar(value="")
+        self.pc_hotspot_pass_var = tk.StringVar(value="")
+        self._pc_hotspot_custom_saved = False
+        self.vcc_monitor_enabled = False
+        self.vcc_monitor_busy = False
+        self._ncsi_responder = None
+        self.vcc_monitor_var = tk.BooleanVar(value=False)
+        self.wifi_tuning_opt_vars = {
+            k: tk.BooleanVar(value=True) for k, _, _ in LOW_LATENCY_WIFI_OPTIONS
+        }
+        self.wifi_tuning_opt_results = {
+            k: "" for k, _, _ in LOW_LATENCY_WIFI_OPTIONS
+        }
 
-        # Selected port mode: 'cng' or 'existing'
         self.port_mode = tk.StringVar(value='cng')
         self.selected_com = tk.StringVar()
+        self.com0com_driver_busy = False
+        _init_drv_key = port_manager.get_installed_driver_key() or port_manager.DEFAULT_DRIVER
+        port_manager.set_selected_driver(_init_drv_key)
+        self.com0com_driver_var = tk.StringVar(value=port_manager.DRIVER_LABELS[_init_drv_key])
+        self._com0com_driver_saved = False
         self.com_setting_policy = tk.StringVar(value='whitelist')
         self.com_parity_option = tk.StringVar(value='None')
         self.com_bytesize_option = tk.StringVar(value='8')
         self.com_stopbits_option = tk.StringVar(value='1')
         self.force_baud_var = tk.StringVar(value='9600')
-        self.baud_min_var = tk.StringVar(value='1200')
-        self.baud_max_var = tk.StringVar(value='115200')
+        self.baud_min_var = tk.StringVar(value=str(ESP_BAUD_MIN))
+        self.baud_max_var = tk.StringVar(value=str(ESP_BAUD_MAX))
         self.whitelist_default_baud_var = tk.StringVar(value='9600')
         self.whitelist_parity_vars = {option: tk.BooleanVar(value=True) for option in ['None', 'Even', 'Odd']}
         self.whitelist_bytesize_vars = {str(value): tk.BooleanVar(value=True) for value in [5, 6, 7, 8]}
         self.whitelist_stopbits_vars = {str(value): tk.BooleanVar(value=True) for value in [1, 2]}
 
-        # Logging state
         self.file_logging_var = tk.BooleanVar(value=False)
+        self._verbose_logging_enabled = False
+        self._data_paused = False
+        self.verbose_logging_var = tk.BooleanVar(value=False)
+        self.data_paused_var = tk.BooleanVar(value=False)
+        self.verbose_logging_var.trace_add(
+            "write", lambda *_: setattr(self, "_verbose_logging_enabled", bool(self.verbose_logging_var.get()))
+        )
+        self.data_paused_var.trace_add(
+            "write", lambda *_: setattr(self, "_data_paused", bool(self.data_paused_var.get()))
+        )
         self.sys_autoscroll_var = tk.BooleanVar(value=True)
         self.data_autoscroll_var = tk.BooleanVar(value=True)
+        self._last_telem_ui_t = 0.0
+        self._last_telem_ui_state = None
+        self._last_telem_engine_key = None
+        self._log_poll_after_id = None
         self.log_file_path = None
         self.file_handler = None
+        self._file_log_listener = None
+        self._file_log_queue_handler = None
 
-        # ESP Bridge & Wi-Fi configuration state
         self.esp_host_var = tk.StringVar(value='192.168.4.1')
         self.esp_wifi_mode_var = tk.StringVar(value='AP')
-        self.esp_phy_mode_var = tk.StringVar(value='11N (802.11n - Lowest Latency)')
+        self.esp_phy_mode_var = tk.StringVar(value='11G (802.11g - 54 Mbps OFDM) [Recommended]')
+        self.esp_data_rate_var = tk.StringVar(value='12 Mbps Fixed (QPSK 1/2 - Low Jitter) [Recommended]')
         self.esp_tx_power_var = tk.StringVar(value='20.5 dBm (Max SNR - 82)')
         self.esp_ap_ssid_var = tk.StringVar(value='ESP-01S_Bridge')
         self.esp_ap_pass_var = tk.StringVar(value='12345678')
@@ -278,14 +558,133 @@ class TuningBridgeApp:
         self.esp_sta_ip_var = tk.StringVar(value='DHCP')
         self.esp_auto_discover_var = tk.BooleanVar(value=True)
 
-        # OTA Firmware Update state
         self.ota_firmware_path_var = tk.StringVar(value='')
         self.ota_is_embedded_var = tk.BooleanVar(value=True)
+        self.ota_wipe_eeprom_var = tk.BooleanVar(value=False)
         self.ota_status_var = tk.StringVar(value='Ready')
         self.esp_firmware_ver_var = tk.StringVar(value='Unknown')
+        self._esp_active_phy_mode = '11G'
+        self._esp_active_rate = '12M'
+        self._esp_vcc_summary = ""
+
+        self.load_gui_settings()
+
+    def load_gui_settings(self):
+        """Load persisted PC-side preferences from gui_settings.json if available."""
+        if not self._settings_file or not os.path.isfile(self._settings_file):
+            return
+        try:
+            with open(self._settings_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                return
+            if data.get("port_mode") in ("cng", "existing"):
+                self.port_mode.set(data["port_mode"])
+            if isinstance(data.get("selected_com"), str):
+                self.selected_com.set(data["selected_com"])
+            if data.get("com0com_driver") in port_manager.DRIVER_LABELS:
+                drv_k = data["com0com_driver"]
+                port_manager.set_selected_driver(drv_k)
+                self.com0com_driver_var.set(port_manager.DRIVER_LABELS[drv_k])
+                self._com0com_driver_saved = True
+            if data.get("com_setting_policy") in ("whitelist", "force"):
+                self.com_setting_policy.set(data["com_setting_policy"])
+            if data.get("com_parity_option") in ("None", "Even", "Odd"):
+                self.com_parity_option.set(data["com_parity_option"])
+            if str(data.get("com_bytesize_option")) in ("5", "6", "7", "8"):
+                self.com_bytesize_option.set(str(data["com_bytesize_option"]))
+            if str(data.get("com_stopbits_option")) in ("1", "2"):
+                self.com_stopbits_option.set(str(data["com_stopbits_option"]))
+            for key, var in (
+                ("force_baud", self.force_baud_var),
+                ("baud_min", self.baud_min_var),
+                ("baud_max", self.baud_max_var),
+                ("whitelist_default_baud", self.whitelist_default_baud_var),
+                ("esp_host", self.esp_host_var),
+            ):
+                if key in data and str(data[key]).strip():
+                    var.set(str(data[key]).strip())
+            if isinstance(data.get("whitelist_parity"), dict):
+                for k, v in data["whitelist_parity"].items():
+                    if k in self.whitelist_parity_vars:
+                        self.whitelist_parity_vars[k].set(bool(v))
+            if isinstance(data.get("whitelist_bytesize"), dict):
+                for k, v in data["whitelist_bytesize"].items():
+                    if str(k) in self.whitelist_bytesize_vars:
+                        self.whitelist_bytesize_vars[str(k)].set(bool(v))
+            if isinstance(data.get("whitelist_stopbits"), dict):
+                for k, v in data["whitelist_stopbits"].items():
+                    if str(k) in self.whitelist_stopbits_vars:
+                        self.whitelist_stopbits_vars[str(k)].set(bool(v))
+            if "esp_auto_discover" in data:
+                self.esp_auto_discover_var.set(bool(data["esp_auto_discover"]))
+            if "ota_wipe_eeprom" in data:
+                self.ota_wipe_eeprom_var.set(bool(data["ota_wipe_eeprom"]))
+            if isinstance(data.get("pc_hotspot_ssid"), str) and data["pc_hotspot_ssid"].strip():
+                self.pc_hotspot_ssid_var.set(data["pc_hotspot_ssid"].strip())
+                self._pc_hotspot_custom_saved = True
+            if isinstance(data.get("pc_hotspot_pass"), str) and data["pc_hotspot_pass"].strip():
+                self.pc_hotspot_pass_var.set(data["pc_hotspot_pass"].strip())
+                self._pc_hotspot_custom_saved = True
+            if "vcc_monitor_enabled" in data:
+                vcc_val = bool(data["vcc_monitor_enabled"])
+                self.vcc_monitor_enabled = vcc_val
+                self.vcc_monitor_var.set(vcc_val)
+            opts_data = data.get("low_latency_wifi_options")
+            if not isinstance(opts_data, dict):
+                opts_data = data.get("wifi_tuning_options")
+            if isinstance(opts_data, dict):
+                for k, v in opts_data.items():
+                    if k in self.wifi_tuning_opt_vars:
+                        self.wifi_tuning_opt_vars[k].set(bool(v))
+            if isinstance(data.get("log_file_path"), str) and data["log_file_path"].strip():
+                self.log_file_path = data["log_file_path"].strip()
+            if "verbose_logging" in data:
+                self.verbose_logging_var.set(bool(data["verbose_logging"]))
+        except Exception:
+            pass
+
+    def save_gui_settings(self):
+        """Persist PC-side preferences to gui_settings.json."""
+        if not self._settings_file:
+            return
+        try:
+            parent = os.path.dirname(self._settings_file)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            payload = {
+                "port_mode": self.port_mode.get(),
+                "selected_com": self.selected_com.get(),
+                "com0com_driver": self.get_selected_com0com_driver_key(),
+                "com_setting_policy": self.com_setting_policy.get(),
+                "com_parity_option": self.com_parity_option.get(),
+                "com_bytesize_option": self.com_bytesize_option.get(),
+                "com_stopbits_option": self.com_stopbits_option.get(),
+                "force_baud": self.force_baud_var.get(),
+                "baud_min": self.baud_min_var.get(),
+                "baud_max": self.baud_max_var.get(),
+                "whitelist_default_baud": self.whitelist_default_baud_var.get(),
+                "whitelist_parity": {k: bool(v.get()) for k, v in self.whitelist_parity_vars.items()},
+                "whitelist_bytesize": {k: bool(v.get()) for k, v in self.whitelist_bytesize_vars.items()},
+                "whitelist_stopbits": {k: bool(v.get()) for k, v in self.whitelist_stopbits_vars.items()},
+                "esp_host": self.esp_host_var.get().strip() or "192.168.4.1",
+                "esp_auto_discover": bool(self.esp_auto_discover_var.get()),
+                "ota_wipe_eeprom": bool(self.ota_wipe_eeprom_var.get()),
+                "pc_hotspot_ssid": self.pc_hotspot_ssid_var.get().strip() if self._pc_hotspot_custom_saved else "",
+                "pc_hotspot_pass": self.pc_hotspot_pass_var.get().strip() if self._pc_hotspot_custom_saved else "",
+                "vcc_monitor_enabled": bool(self.vcc_monitor_var.get()),
+                "low_latency_wifi_options": {
+                    k: bool(v.get()) for k, v in self.wifi_tuning_opt_vars.items()
+                },
+                "log_file_path": self.log_file_path or "",
+                "verbose_logging": bool(self.verbose_logging_var.get()),
+            }
+            with open(self._settings_file, "w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=2)
+        except Exception:
+            pass
 
     def _init_logging(self):
-        """Set up the centralized logger, console handler, and GUI handler."""
         import datetime
         self.logger = logging.getLogger('tuning_bridge')
         self.logger.setLevel(logging.DEBUG)
@@ -301,14 +700,14 @@ class TuningBridgeApp:
         self.gui_handler.setFormatter(fmt)
         self.logger.addHandler(self.gui_handler)
 
-        self.log_queue = queue.Queue()
-        self.root.after(100, self.process_log_queue)
+        self.log_queue = queue.Queue(maxsize=2048)
+        self._ui_queue = queue.Queue()
+        self._log_poll_after_id = self.root.after(250, self.process_log_queue)
 
         today_str = datetime.date.today().strftime('%Y-%m-%d')
         self.logger.info(f"=== Log Session Started: {today_str} ===", extra={"category": log_helpers.SYS})
 
     def _build_status_bar(self, root):
-        """Build the unified top status card with COM port badge and live ULL-RUDP telemetry bar."""
         header_card = self._make_card(root, f"Wireless UART Bridge v{APP_VERSION} — Live Status & Telemetry", padx=10, pady=6)
         header_card.pack(fill=tk.X, padx=10, pady=(8, 4))
 
@@ -339,22 +738,21 @@ class TuningBridgeApp:
             fg=FG_SECONDARY,
             bg=BG_INPUT,
             anchor='w',
+            cursor='hand2',
         )
         self.telemetry_label.pack(fill=tk.X)
+        self.telemetry_label.bind("<Button-1>", lambda _e: self.open_telemetry_graph())
 
     def _build_log_area(self, root):
-        """Build the split scrollable log areas (System/Events on top, Data on bottom) with a draggable splitter."""
         self.paned_window = ttk.PanedWindow(root, orient=tk.VERTICAL)
         self.paned_window.pack(padx=10, pady=4, fill=tk.BOTH, expand=True)
 
-        # 1. Top Pane: System & Event Log
         sys_frame = self._make_card(self.paned_window, "System & Event Log", padx=6, pady=4)
-
         sys_ctrl_bar = tk.Frame(sys_frame, bg=BG_CARD)
         sys_ctrl_bar.pack(fill=tk.X, pady=(0, 3))
 
         tk.Label(sys_ctrl_bar, text="Bridge lifecycle, discovery, and Wi-Fi diagnostics", font=FONT_SMALL, fg=FG_SECONDARY, bg=BG_CARD).pack(side='left')
-        tk.Checkbutton(sys_ctrl_bar, text="Auto-scroll", variable=self.sys_autoscroll_var, font=FONT_SMALL, bg=BG_CARD, activebackground=BG_CARD).pack(side='right')
+        ttk.Checkbutton(sys_ctrl_bar, text="Auto-scroll", variable=self.sys_autoscroll_var, style="CardSmall.TCheckbutton").pack(side='right')
         clear_sys_btn = self._make_btn(sys_ctrl_bar, "Clear", self.clear_sys_log, kind="secondary", font=FONT_SMALL, padx=8, pady=1)
         clear_sys_btn.pack(side='right', padx=(0, 6))
 
@@ -362,34 +760,42 @@ class TuningBridgeApp:
             sys_frame, height=9, font=FONT_MONO, bg=BG_INPUT, fg=FG_PRIMARY,
             state='disabled', wrap=tk.WORD, bd=1, relief="solid"
         )
+        self.sys_log_area.tag_configure("warn", foreground="#b45309")
+        self.sys_log_area.tag_configure("err", foreground="#dc2626")
+        self.sys_log_area.tag_configure("port", foreground="#0f766e")
+        self.sys_log_area.tag_configure("dbg", foreground="#64748b")
         self.sys_log_area.pack(fill=tk.BOTH, expand=True)
-        self.log_area = self.sys_log_area
-
         self.paned_window.add(sys_frame, weight=1)
 
-        # 2. Bottom Pane: Data Traffic Log (COM ⇄ ESP)
         data_frame = self._make_card(self.paned_window, "Data Traffic (COM ⇄ ESP)", padx=6, pady=4)
-
         data_ctrl_bar = tk.Frame(data_frame, bg=BG_CARD)
         data_ctrl_bar.pack(fill=tk.X, pady=(0, 3))
 
-        tk.Label(data_ctrl_bar, text="Real-time serial frames forwarded over ULL-RUDP", font=FONT_SMALL, fg=FG_SECONDARY, bg=BG_CARD).pack(side='left')
-        tk.Checkbutton(data_ctrl_bar, text="Auto-scroll", variable=self.data_autoscroll_var, font=FONT_SMALL, bg=BG_CARD, activebackground=BG_CARD).pack(side='right')
+        tk.Label(
+            data_ctrl_bar,
+            text="TX \u25b8 PC\u2192ESP (blue)   RX \u25c2 ESP\u2192PC (green)   \u2500\u2500 UART framing (amber)",
+            font=FONT_SMALL, fg=FG_SECONDARY, bg=BG_CARD,
+        ).pack(side='left')
+        ttk.Checkbutton(data_ctrl_bar, text="Auto-scroll", variable=self.data_autoscroll_var, style="CardSmall.TCheckbutton").pack(side='right')
         clear_data_btn = self._make_btn(data_ctrl_bar, "Clear", self.clear_data_log, kind="secondary", font=FONT_SMALL, padx=8, pady=1)
         clear_data_btn.pack(side='right', padx=(0, 6))
+        self.data_pause_btn = self._make_btn(data_ctrl_bar, "Pause", self.toggle_data_pause, kind="secondary", font=FONT_SMALL_BOLD, padx=8, pady=1)
+        self.data_pause_btn.pack(side='right', padx=(0, 6))
 
         self.data_log_area = scrolledtext.ScrolledText(
             data_frame, height=9, font=FONT_MONO, bg=BG_INPUT, fg=FG_PRIMARY,
             state='disabled', wrap=tk.CHAR, bd=1, relief="solid"
         )
+        self.data_log_area.tag_configure("tx", foreground="#1d4ed8")
+        self.data_log_area.tag_configure("rx", foreground="#047857")
+        self.data_log_area.tag_configure("uart", foreground="#b45309", font=FONT_MONO_BOLD)
         self.data_log_area.pack(fill=tk.BOTH, expand=True)
-
         self.paned_window.add(data_frame, weight=1)
 
     def _build_bottom_controls(self, root):
-        """Build the bottom control card with Settings, Reset ESP, COM/Bridge actions, and Wi-Fi Tuning toggle."""
-        bottom_card = tk.Frame(root, bg=BG_CARD, bd=1, relief="groove", padx=8, pady=6)
-        bottom_card.pack(fill=tk.X, padx=10, pady=(4, 8))
+        s = self.dpi_scale
+        bottom_card = tk.Frame(root, bg=BG_CARD, bd=1, relief="groove", padx=scale_px(8, s), pady=scale_px(6, s))
+        bottom_card.pack(fill=tk.X, padx=scale_px(10, s), pady=(scale_px(4, s), scale_px(8, s)))
 
         left_frame = tk.Frame(bottom_card, bg=BG_CARD)
         left_frame.pack(side='left')
@@ -397,8 +803,52 @@ class TuningBridgeApp:
         self.settings_btn = self._make_btn(left_frame, "Settings", self.open_settings_window, kind="secondary", padx=12, pady=4)
         self.settings_btn.pack(side='left')
 
-        self.reset_esp_btn = self._make_btn(left_frame, "Reset ESP", self.reset_esp, kind="secondary", padx=10, pady=4)
-        self.reset_esp_btn.pack(side='left', padx=6)
+        self.quick_actions_menu = tk.Menu(
+            root,
+            tearoff=0,
+            font=FONT_UI,
+            bg=BG_CARD,
+            fg=FG_PRIMARY,
+            activebackground=ACCENT_BLUE,
+            activeforeground="white",
+        )
+        # Group 1 — Live Monitoring & RF
+        self.quick_actions_menu.add_command(label="Live Latency Graph", command=self.open_telemetry_graph)
+        self.live_rate_menu = tk.Menu(
+            self.quick_actions_menu,
+            tearoff=0,
+            font=FONT_UI,
+            bg=BG_CARD,
+            fg=FG_PRIMARY,
+            activebackground=ACCENT_BLUE,
+            activeforeground="white",
+        )
+        self.quick_actions_menu.add_cascade(label="Live Data Rate", menu=self.live_rate_menu)
+        self.quick_actions_menu.add_separator()
+        # Group 2 — Low-Latency Wi-Fi Recovery
+        self._qa_reconnect_wifi_idx = 3
+        self.quick_actions_menu.add_command(
+            label="Reconnect Wi-Fi",
+            command=self.reconnect_low_latency_wifi,
+            state="disabled",
+        )
+        self._qa_scan_unlock_idx = 4
+        self.quick_actions_menu.add_command(
+            label="Unlock Wi-Fi Scan (20s)",
+            command=self.toggle_wifi_scan_unlock,
+            state="disabled",
+        )
+        self.quick_actions_menu.add_separator()
+        # Group 3 — ESP & Serial Actions
+        self.quick_actions_menu.add_command(label="Flush Buffers", command=self.flush_com_fifo)
+        self.quick_actions_menu.add_command(label="Reset ESP", command=self.reset_esp)
+        self.quick_actions_menu.add_command(label="Query ESP", command=self.query_esp_settings)
+        self._rebuild_live_rate_submenu()
+
+        self.quick_actions_btn = self._make_btn(
+            left_frame, "Quick Actions \u25be", self.show_quick_actions_menu, kind="secondary", padx=10, pady=4
+        )
+        self.quick_actions_btn.pack(side='left', padx=(6, 0))
 
         center_frame = tk.Frame(bottom_card, bg=BG_CARD)
         center_frame.pack(side='left', expand=True)
@@ -414,7 +864,7 @@ class TuningBridgeApp:
 
         self.wifi_tuning_btn = self._make_btn(
             right_frame,
-            "Wi-Fi Tuning Mode: OFF",
+            "Low-Latency Wi-Fi: OFF",
             self.toggle_wifi_tuning_mode,
             kind="dark",
             padx=10,
@@ -422,41 +872,533 @@ class TuningBridgeApp:
         )
         self.wifi_tuning_btn.pack(side='right')
 
-    # =========================================================================
-    # Wi-Fi Tuning Mode (Generic Low-Latency Adapter & OS Lockdown)
-    # =========================================================================
+        self.pc_hotspot_btn = self._make_btn(
+            right_frame,
+            "PC Hotspot: OFF",
+            self.toggle_pc_hotspot,
+            kind="dark",
+            padx=10,
+            pady=4,
+        )
+        self.pc_hotspot_btn.pack(side='right', padx=(0, 6))
+
+    def _safe_ui(self, fn, delay_ms: int = 0):
+        """Enqueue a UI callback for execution on the Tk main thread without touching Tcl from worker threads."""
+        q = getattr(self, '_ui_queue', None)
+        if q is not None:
+            if delay_ms > 0:
+                q.put_nowait(lambda f=fn, ms=delay_ms: self.root.after(ms, f))
+            else:
+                q.put_nowait(fn)
+
+    def show_quick_actions_menu(self):
+        """Pop up the bundled Quick Actions menu anchored above the Quick Actions button."""
+        if not hasattr(self, 'quick_actions_menu') or not hasattr(self, 'quick_actions_btn'):
+            return
+        self._rebuild_live_rate_submenu()
+        self._refresh_wifi_quick_actions_state()
+        try:
+            self.quick_actions_btn.update_idletasks()
+            x = self.quick_actions_btn.winfo_rootx()
+            req_h = self.quick_actions_menu.winfo_reqheight()
+            btn_y = self.quick_actions_btn.winfo_rooty()
+            y = (btn_y - req_h) if btn_y >= req_h else (btn_y + self.quick_actions_btn.winfo_height())
+            self.quick_actions_menu.tk_popup(x, y)
+        finally:
+            try:
+                self.quick_actions_menu.grab_release()
+            except Exception:
+                pass
+
+    def _rebuild_live_rate_submenu(self):
+        """Populate Quick Actions -> Live Data Rate submenu for the ESP's active PHY mode."""
+        if not hasattr(self, 'live_rate_menu') or not self.live_rate_menu:
+            return
+        try:
+            self.live_rate_menu.delete(0, tk.END)
+            phy = getattr(self, '_esp_active_phy_mode', '11G') or '11G'
+            cur_rate = (getattr(self, '_esp_active_rate', '12M') or '12M').upper()
+            rate_choices = {
+                '11G': [
+                    ('6M', '6 Mbps (BPSK 1/2 — Max Stability)'),
+                    ('9M', '9 Mbps (BPSK 3/4)'),
+                    ('12M', '12 Mbps (QPSK 1/2 — Recommended)'),
+                    ('18M', '18 Mbps (QPSK 3/4)'),
+                    ('24M', '24 Mbps (16-QAM 1/2)'),
+                    ('36M', '36 Mbps (16-QAM 3/4)'),
+                    ('48M', '48 Mbps (64-QAM 2/3)'),
+                    ('54M', '54 Mbps (64-QAM 3/4)'),
+                    ('AUTO', 'Auto (Dynamic 1-54 Mbps)'),
+                ],
+                '11N': [
+                    ('MCS0', 'MCS0 — 6.5 Mbps (Max Stability)'),
+                    ('MCS1', 'MCS1 — 13 Mbps (Recommended)'),
+                    ('MCS2', 'MCS2 — 19.5 Mbps'),
+                    ('MCS3', 'MCS3 — 26 Mbps'),
+                    ('MCS4', 'MCS4 — 39 Mbps'),
+                    ('MCS5', 'MCS5 — 52 Mbps'),
+                    ('MCS6', 'MCS6 — 58.5 Mbps'),
+                    ('MCS7', 'MCS7 — 65 Mbps'),
+                    ('MCS7S', 'MCS7S — 72.2 Mbps (Short-GI)'),
+                    ('AUTO', 'Auto (Dynamic MCS0-MCS7)'),
+                ],
+                '11B': [
+                    ('1M', '1 Mbps (DBPSK — Extreme Range)'),
+                    ('2M', '2 Mbps (DQPSK — Long Range)'),
+                    ('5.5M', '5.5 Mbps (CCK — Balanced)'),
+                    ('11M', '11 Mbps (CCK — Recommended)'),
+                    ('AUTO', 'Auto (Dynamic 1-11 Mbps)'),
+                ],
+            }.get(phy.upper(), [])
+            for code, desc in rate_choices:
+                prefix = "\u2713 " if code == cur_rate else "   "
+                self.live_rate_menu.add_command(
+                    label=f"{prefix}{desc}",
+                    command=lambda r=code: self.apply_live_rf(rate_code=r, power_val=None, save_eeprom=False),
+                )
+        except Exception:
+            pass
+
+    def apply_live_rf(self, rate_code=None, power_val=None, save_eeprom: bool = False):
+        """Send SET_LIVE_RF over TCP Port 24 to switch Data Rate and/or RF TX Power in real time
+        (zero reboot, zero Wi-Fi drop, zero EEPROM flash stall unless save_eeprom=True).
+        """
+        host = self.esp_host_var.get().strip() or '192.168.4.1'
+        r_tok = str(rate_code).strip().upper() if rate_code else "KEEP"
+        p_tok = str(power_val).strip() if (power_val is not None and str(power_val).strip()) else "KEEP"
+        cmd = f"SET_LIVE_RF {r_tok} {p_tok}" + (" SAVE" if save_eeprom else "")
+
+        def _worker():
+            try:
+                if self.engine and self.engine.is_connected():
+                    reply = self.engine.send_control_command(cmd, expect_prefix="OK", timeout=2.5)
+                else:
+                    reply = send_esp_control_command(host, cmd, timeout=2.5)
+            except Exception as e:
+                reply = f"ERR {e}"
+
+            if reply and reply.startswith("OK LIVE_RF"):
+                parsed = {}
+                for m in re.finditer(r'([A-Z_]+)=([^,\s\r\n]+)', reply):
+                    parsed[m.group(1)] = m.group(2)
+                new_phy = parsed.get('PHY', self._esp_active_phy_mode).upper()
+                new_rate = parsed.get('RATE', r_tok).upper()
+                new_pwr = parsed.get('POWER', '')
+                saved_flag = parsed.get('SAVED', '0') == '1'
+
+                def _sync_ui():
+                    self._esp_active_phy_mode = new_phy
+                    self._esp_active_rate = new_rate
+                    if hasattr(self, 'settings_dialog') and self.settings_dialog:
+                        self.settings_dialog.sync_phy_and_rate_from_esp(new_phy, new_rate)
+                    if new_pwr:
+                        for val in [
+                            '20.5 dBm (Max SNR - 82) [Recommended]',
+                            '17.0 dBm (High - 68)',
+                            '13.0 dBm (Medium - 52)',
+                            '10.0 dBm (Low - 40)',
+                        ]:
+                            if f"- {new_pwr})" in val:
+                                self.esp_tx_power_var.set(val)
+                                break
+                    self._rebuild_live_rate_submenu()
+
+                self._safe_ui(_sync_ui)
+                persist_note = "saved to EEPROM" if saved_flag else "live in RAM, no reboot"
+                self.logger.info(
+                    f"Live RF applied ({persist_note}): PHY={new_phy}, Rate={new_rate}, Power={new_pwr}",
+                    extra={"category": log_helpers.SYS},
+                )
+            else:
+                self.logger.warning(
+                    f"Live RF change failed ({cmd}): {reply}",
+                    extra={"category": log_helpers.WARN},
+                )
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def query_esp_settings(self):
+        if hasattr(self, 'settings_dialog') and self.settings_dialog:
+            self.settings_dialog.query_esp_settings()
+
+    def on_vcc_monitor_checkbox_changed(self):
+        self.set_vcc_monitor(bool(self.vcc_monitor_var.get()), quiet_if_offline=False)
+
+    def _on_bridge_session_connected(self):
+        """Synchronize the user's saved VCC Check preference to the ESP whenever UDP connects."""
+        desired = bool(self.vcc_monitor_enabled)
+        cmd = "VCC_MON 1" if desired else "VCC_MON 0"
+        eng = self.engine
+        if not eng:
+            return
+        try:
+            eng.send_control_command(cmd, expect_prefix="OK", timeout=2.0)
+        except Exception as e:
+            self.logger.debug(f"Auto-sync {cmd} on connect skipped: {e}")
+
+    def set_vcc_monitor(self, target_enable: bool, quiet_if_offline: bool = False):
+        target_enable = bool(target_enable)
+        self.vcc_monitor_var.set(target_enable)
+        self.vcc_monitor_enabled = target_enable
+        if not target_enable:
+            self._esp_vcc_summary = ""
+            if self.engine:
+                self.engine.esp_vcc_mv = 0
+                self.engine.esp_vcc_min_mv = 0
+        self.save_gui_settings()
+        if hasattr(self, 'settings_dialog') and self.settings_dialog:
+            self.settings_dialog.update_vcc_status_ui()
+
+        target_host = self.esp_host_var.get().strip() or '192.168.4.1'
+        cmd = "VCC_MON 1" if target_enable else "VCC_MON 0"
+        self.vcc_monitor_busy = True
+
+        def _worker():
+            ok = False
+            err_msg = None
+            try:
+                if self.engine and self.engine.is_connected():
+                    reply = self.engine.send_control_command(cmd, expect_prefix="OK", timeout=2.0)
+                else:
+                    reply = send_esp_control_command(target_host, cmd, timeout=2.0)
+                ok = bool(reply and reply.upper().startswith("OK"))
+                if not ok:
+                    err_msg = str(reply)
+            except Exception as e:
+                err_msg = str(e)
+
+            def _done():
+                self.vcc_monitor_busy = False
+                if ok:
+                    state_txt = "ENABLED" if target_enable else "DISABLED (zero ADC jitter)"
+                    self.logger.info(f"ESP VCC monitoring {state_txt}.", extra={"category": log_helpers.SYS})
+                elif not quiet_if_offline:
+                    self.logger.warning(
+                        f"Saved VCC monitoring preference locally; ESP offline ({cmd}): {err_msg}",
+                        extra={"category": log_helpers.WARN},
+                    )
+                if hasattr(self, 'settings_dialog') and self.settings_dialog:
+                    self.settings_dialog.update_vcc_status_ui()
+
+            self._safe_ui(_done)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def get_disabled_wifi_options_csv(self) -> str:
+        return ",".join(
+            k for k, _, _ in LOW_LATENCY_WIFI_OPTIONS
+            if not self.wifi_tuning_opt_vars[k].get()
+        )
+
+    def _load_wifi_option_results_from_backup(self, backup_path: str):
+        if not backup_path or not os.path.isfile(backup_path):
+            self.wifi_tuning_opt_results = {k: "" for k, _, _ in LOW_LATENCY_WIFI_OPTIONS}
+            return
+        try:
+            with open(backup_path, "r", encoding="utf-8-sig") as f:
+                data = json.load(f)
+            if isinstance(data, dict) and data.get("Active") is True and isinstance(data.get("OptionResults"), dict):
+                raw_res = data["OptionResults"]
+                self.wifi_tuning_opt_results = {
+                    k: str(raw_res.get(k, "")) for k, _, _ in LOW_LATENCY_WIFI_OPTIONS
+                }
+            elif isinstance(data, dict) and data.get("Active") is not True:
+                self.wifi_tuning_opt_results = {k: "" for k, _, _ in LOW_LATENCY_WIFI_OPTIONS}
+        except Exception:
+            pass
+
+    def restore_default_wifi_tuning_options(self):
+        for k, var in self.wifi_tuning_opt_vars.items():
+            var.set(True)
+        self.save_gui_settings()
+        if hasattr(self, 'settings_dialog') and self.settings_dialog:
+            self.settings_dialog.refresh_wifi_tuning_tab()
+        self.logger.info("Restored all Low-Latency Wi-Fi optimization toggles to ON (default).", extra={"category": log_helpers.SYS})
+
+    def reapply_wifi_tuning_mode(self):
+        if self.wifi_tuning_busy or not self.wifi_tuning_active:
+            return
+        self.set_wifi_tuning_mode(True, reapply=True)
 
     def _update_wifi_tuning_btn_ui(self):
-        """Update the Wi-Fi Tuning Mode button appearance based on current state."""
-        if not hasattr(self, 'wifi_tuning_btn') or not self.wifi_tuning_btn:
+        if hasattr(self, 'wifi_tuning_btn') and self.wifi_tuning_btn:
+            if self.wifi_tuning_busy or getattr(self, '_wifi_reconnect_busy', False):
+                busy_lbl = "Low-Latency Wi-Fi: Reconnecting..." if getattr(self, '_wifi_reconnect_busy', False) else "Low-Latency Wi-Fi: Working..."
+                self.wifi_tuning_btn.config(
+                    text=busy_lbl,
+                    bg=ACCENT_AMBER,
+                    activebackground=ACCENT_AMBER_ACTIVE,
+                    fg="white",
+                    state='disabled'
+                )
+            elif self.wifi_tuning_active and getattr(self, '_wifi_scan_unlocked', False):
+                rem = max(0, int(getattr(self, '_wifi_scan_unlock_remaining', 0)))
+                self.wifi_tuning_btn.config(
+                    text=f"Low-Latency Wi-Fi: Scan ({rem}s)",
+                    bg=ACCENT_AMBER,
+                    activebackground=ACCENT_AMBER_ACTIVE,
+                    fg="white",
+                    state='normal'
+                )
+            elif self.wifi_tuning_active:
+                self.wifi_tuning_btn.config(
+                    text="Low-Latency Wi-Fi: ON",
+                    bg=ACCENT_TEAL,
+                    activebackground=ACCENT_TEAL_ACTIVE,
+                    fg="white",
+                    state='normal'
+                )
+            else:
+                self.wifi_tuning_btn.config(
+                    text="Low-Latency Wi-Fi: OFF",
+                    bg=BTN_DARK_SLATE,
+                    activebackground="#334155",
+                    fg="white",
+                    state='normal'
+                )
+        self._refresh_wifi_quick_actions_state()
+        if hasattr(self, 'settings_dialog') and self.settings_dialog:
+            self.settings_dialog.refresh_wifi_tuning_tab()
+
+    def _abort_wifi_scan_unlock(self):
+        """Cancel any active 20s Wi-Fi scan unlock countdown WITHOUT calling -LockScan."""
+        self._wifi_scan_relock_on_cancel = False
+        if getattr(self, '_wifi_scan_unlock_cancel', None):
+            self._wifi_scan_unlock_cancel.set()
+
+    def _is_wifi_scan_lock_bypassed(self) -> bool:
+        """Return True if wlan_autoconfig_lock was skipped/protected so scanning is not locked."""
+        res = (getattr(self, 'wifi_tuning_opt_results', {}) or {}).get('wlan_autoconfig_lock', '')
+        return res in ('Skipped (OFF)', 'Protected (Hotspot)')
+
+    def _refresh_wifi_quick_actions_state(self):
+        """Enable/disable Quick Actions Wi-Fi entries based on Low-Latency Wi-Fi & Hotspot state."""
+        if not hasattr(self, 'quick_actions_menu'):
             return
-        if self.wifi_tuning_busy:
-            self.wifi_tuning_btn.config(
-                text="Wi-Fi Tuning: Working...",
-                bg=ACCENT_AMBER,
-                activebackground=ACCENT_AMBER_ACTIVE,
-                fg="white",
-                state='disabled'
+        try:
+            unlocked = bool(getattr(self, '_wifi_scan_unlocked', False))
+            busy = bool(
+                self.wifi_tuning_busy
+                or getattr(self, '_wifi_reconnect_busy', False)
+                or self.pc_hotspot_busy
             )
-        elif self.wifi_tuning_active:
-            self.wifi_tuning_btn.config(
-                text="Wi-Fi Tuning Mode: ON",
-                bg=ACCENT_TEAL,
-                activebackground=ACCENT_TEAL_ACTIVE,
-                fg="white",
-                state='normal'
+            eligible = bool(self.wifi_tuning_active and not self.pc_hotspot_active and not busy)
+            can_reconnect = bool(eligible and not unlocked)
+            can_scan_unlock = bool(
+                (unlocked and not busy)
+                or (eligible and not self._is_wifi_scan_lock_bypassed())
             )
-        else:
-            self.wifi_tuning_btn.config(
-                text="Wi-Fi Tuning Mode: OFF",
-                bg=BTN_DARK_SLATE,
-                activebackground="#334155",
-                fg="white",
-                state='normal'
+            if hasattr(self, '_qa_reconnect_wifi_idx'):
+                self.quick_actions_menu.entryconfig(
+                    self._qa_reconnect_wifi_idx,
+                    state=('normal' if can_reconnect else 'disabled'),
+                )
+            if hasattr(self, '_qa_scan_unlock_idx'):
+                if unlocked:
+                    rem = max(0, int(getattr(self, '_wifi_scan_unlock_remaining', 0)))
+                    lbl = f"Lock Wi-Fi Scan Now ({rem}s)"
+                else:
+                    lbl = "Unlock Wi-Fi Scan (20s)"
+                self.quick_actions_menu.entryconfig(
+                    self._qa_scan_unlock_idx,
+                    label=lbl,
+                    state=('normal' if can_scan_unlock else 'disabled'),
+                )
+        except Exception:
+            pass
+
+    def _run_wifi_scan_script_action(self, flag_arg: str, extra_args=None, timeout_s: int = 20):
+        """Run a fast, zero-adapter-restart action (-UnlockScan, -LockScan, -Reconnect) on wifi_tuning_mode.ps1."""
+        script_path = get_wifi_tuning_script_path()
+        if not script_path:
+            return -1, "Missing wifi_tuning_mode.ps1"
+        backup_path = get_wifi_tuning_backup_path()
+        creation_flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)
+        is_admin = False
+        try:
+            is_admin = bool(ctypes.windll.shell32.IsUserAnAdmin())
+        except Exception:
+            is_admin = False
+
+        extra = list(extra_args or [])
+        if is_admin:
+            cmd = [
+                "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                "-File", script_path, flag_arg, "-BackupFile", backup_path,
+            ] + extra
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, creationflags=creation_flags)
+            return res.returncode, ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
+
+        extra_ps = " ".join(_ps_quote(a) for a in extra)
+        arg_tail = f" {extra_ps}" if extra_ps else ""
+        elevated_body = f"& {_ps_quote(script_path)} {flag_arg} -BackupFile {_ps_quote(backup_path)}{arg_tail}; exit $LASTEXITCODE"
+        res = _run_elevated_powershell(elevated_body, timeout_s=timeout_s + 5)
+        return res.returncode, ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
+
+    @staticmethod
+    def _query_current_wifi_ssid():
+        """Return `(connected: bool, ssid: str)` from `netsh wlan show interfaces` without elevation."""
+        try:
+            flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)
+            res = subprocess.run(
+                ["netsh", "wlan", "show", "interfaces"],
+                capture_output=True, text=True, timeout=3, creationflags=flags,
             )
+            state_conn = False
+            ssid = ""
+            for line in (res.stdout or "").splitlines():
+                if re.match(r"^\s*State\s*:\s*connected\b", line, re.IGNORECASE):
+                    state_conn = True
+                elif re.match(r"^\s*SSID\s*:\s*(.+)$", line, re.IGNORECASE) and not re.match(r"^\s*BSSID", line, re.IGNORECASE):
+                    ssid = line.split(":", 1)[1].strip()
+            return state_conn, ssid
+        except Exception:
+            return False, ""
+
+    def reconnect_low_latency_wifi(self, auto: bool = False):
+        """Temporarily unlock Wi-Fi scan, reconnect to the locked ESP SSID, and immediately re-lock scan
+        without turning off Low-Latency Wi-Fi or restarting the Wi-Fi adapter.
+        No-op when Low-Latency Wi-Fi is OFF, PC Hotspot is ON/busy, or scan unlock is already active.
+        """
+        if (
+            not self.wifi_tuning_active
+            or self.wifi_tuning_busy
+            or self._wifi_reconnect_busy
+            or self._wifi_scan_unlocked
+            or self.pc_hotspot_active
+            or self.pc_hotspot_busy
+        ):
+            return
+
+        self._wifi_reconnect_busy = True
+        self._safe_ui(self._update_wifi_tuning_btn_ui)
+
+        def _worker():
+            prefix = "[Auto Wi-Fi Reconnect]" if auto else "[Wi-Fi Reconnect]"
+            try:
+                if auto:
+                    conn_now, cur_ssid = self._query_current_wifi_ssid()
+                    if conn_now and cur_ssid:
+                        return
+                    self.logger.warning(
+                        f"{prefix} Windows Wi-Fi disconnected while Low-Latency mode is ON — reconnecting to locked SSID...",
+                        extra={"category": log_helpers.WARN},
+                    )
+                else:
+                    self.logger.info(
+                        f"{prefix} Temporarily unlocking scan to reconnect locked Wi-Fi SSID (keeping Low-Latency mode ON)...",
+                        extra={"category": log_helpers.SYS},
+                    )
+
+                rc, out = self._run_wifi_scan_script_action("-Reconnect", timeout_s=22)
+                if rc == 0:
+                    self.logger.info(
+                        f"{prefix} Reconnected and re-locked Wi-Fi scanning (zero adapter restart).",
+                        extra={"category": log_helpers.SYS},
+                    )
+                else:
+                    self.logger.warning(
+                        f"{prefix} Could not reconnect automatically (rc={rc}). Use 'Quick Actions -> Unlock Wi-Fi Scan (20s)' to choose a network manually.",
+                        extra={"category": log_helpers.WARN},
+                    )
+            except Exception as e:
+                self.logger.warning(f"{prefix} Error: {e}", extra={"category": log_helpers.WARN})
+            finally:
+                self._wifi_reconnect_busy = False
+                self._safe_ui(self._update_wifi_tuning_btn_ui)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def toggle_wifi_scan_unlock(self, duration_s: int = 20):
+        """Temporarily unlock Windows Wi-Fi scanning (autoconfig=yes) so networks appear in the Windows tray
+        while keeping all Low-Latency Wi-Fi driver/power tweaks ON, then auto-relock on connect or timeout.
+        No-op when Low-Latency Wi-Fi is OFF, PC Hotspot is ON/busy, or scan lock was disabled.
+        """
+        if self.wifi_tuning_busy or self._wifi_reconnect_busy or self.pc_hotspot_busy:
+            return
+        if self._wifi_scan_unlocked:
+            # User clicked "Lock Wi-Fi Scan Now" -> end countdown immediately and relock
+            self._wifi_scan_relock_on_cancel = True
+            self._wifi_scan_unlock_cancel.set()
+            return
+        if (
+            not self.wifi_tuning_active
+            or self.pc_hotspot_active
+            or self._is_wifi_scan_lock_bypassed()
+        ):
+            return
+
+        self._wifi_scan_relock_on_cancel = True
+        self._wifi_scan_unlock_cancel.clear()
+        self._wifi_scan_unlocked = True
+        self._wifi_scan_unlock_remaining = int(duration_s)
+        self._safe_ui(self._update_wifi_tuning_btn_ui)
+
+        def _worker():
+            try:
+                was_conn, orig_ssid = self._query_current_wifi_ssid()
+                rc, _ = self._run_wifi_scan_script_action("-UnlockScan", timeout_s=12)
+                if rc != 0:
+                    self.logger.warning("Failed to unlock Wi-Fi scan (autoconfig=yes).", extra={"category": log_helpers.WARN})
+                    return
+
+                self.logger.info(
+                    f"Wi-Fi scan UNLOCKED for {duration_s}s (Low-Latency driver/power tweaks stay ON). "
+                    "Connect via Windows Wi-Fi tray — auto-relocking once connected or when timer ends.",
+                    extra={"category": log_helpers.SYS},
+                )
+
+                elapsed = 0
+                connect_grace = 0
+                while elapsed < duration_s and not self._wifi_scan_unlock_cancel.is_set():
+                    self._wifi_scan_unlock_remaining = max(0, duration_s - elapsed)
+                    self._safe_ui(self._update_wifi_tuning_btn_ui)
+                    self._wifi_scan_unlock_cancel.wait(1.0)
+                    if self._wifi_scan_unlock_cancel.is_set():
+                        break
+                    elapsed += 1
+                    if elapsed >= 2:
+                        now_conn, now_ssid = self._query_current_wifi_ssid()
+                        # Auto-relock early once a disconnected PC reconnects (or user switched SSID)
+                        if now_conn and now_ssid and ((not was_conn) or (now_ssid != orig_ssid)):
+                            connect_grace += 1
+                            if connect_grace >= 2:
+                                self.logger.info(
+                                    f"Connected to '{now_ssid}' — re-locking Wi-Fi scan now.",
+                                    extra={"category": log_helpers.SYS},
+                                )
+                                break
+                        else:
+                            connect_grace = 0
+
+                if (
+                    self._wifi_scan_relock_on_cancel
+                    and self.wifi_tuning_active
+                    and not self.wifi_tuning_busy
+                    and not self.pc_hotspot_active
+                    and not self.pc_hotspot_busy
+                ):
+                    rc_lock, _ = self._run_wifi_scan_script_action("-LockScan", timeout_s=12)
+                    if rc_lock == 0:
+                        _, final_ssid = self._query_current_wifi_ssid()
+                        ssid_note = f" onto '{final_ssid}'" if final_ssid else ""
+                        self.logger.info(
+                            f"Wi-Fi scan RE-LOCKED{ssid_note} (Low-Latency Wi-Fi active).",
+                            extra={"category": log_helpers.SYS},
+                        )
+                    else:
+                        self.logger.warning("Could not re-lock Wi-Fi scan automatically.", extra={"category": log_helpers.WARN})
+            except Exception as e:
+                self.logger.warning(f"Wi-Fi scan unlock error: {e}", extra={"category": log_helpers.WARN})
+            finally:
+                self._wifi_scan_unlocked = False
+                self._wifi_scan_unlock_remaining = 0
+                self._wifi_scan_unlock_cancel.clear()
+                self._safe_ui(self._update_wifi_tuning_btn_ui)
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def refresh_wifi_tuning_status(self, check_startup_recovery=False):
-        """Fast (~15ms) check of current Wi-Fi Tuning Mode status without spawning PowerShell."""
         def _query():
             backup_path = get_wifi_tuning_backup_path()
             is_active = False
@@ -470,67 +1412,80 @@ class TuningBridgeApp:
                 pass
 
             if not is_active:
-                try:
-                    creation_flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)
-                    proc = subprocess.run(
-                        ["netsh", "wlan", "show", "settings"],
-                        capture_output=True,
-                        text=True,
-                        timeout=3,
-                        creationflags=creation_flags,
-                    )
-                    out = (proc.stdout or "")
-                    if "Auto configuration logic is disabled on interface" in out:
-                        is_active = True
-                except Exception:
-                    pass
+                script_p = get_wifi_tuning_script_path()
+                if script_p:
+                    try:
+                        creation_flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)
+                        proc = subprocess.run(
+                            [
+                                "powershell.exe",
+                                "-NoProfile",
+                                "-ExecutionPolicy", "Bypass",
+                                "-File", script_p,
+                                "-Status",
+                                "-BackupFile", backup_path,
+                            ],
+                            capture_output=True,
+                            text=True,
+                            timeout=4,
+                            creationflags=creation_flags,
+                        )
+                        out = (proc.stdout or "")
+                        if "STATUS: ACTIVE" in out:
+                            is_active = True
+                    except Exception:
+                        pass
 
-            self.wifi_tuning_active = is_active
-            self.root.after(0, self._update_wifi_tuning_btn_ui)
+            if not (self.wifi_tuning_busy or self.pc_hotspot_busy):
+                self.wifi_tuning_active = is_active
+                self._load_wifi_option_results_from_backup(backup_path)
+                self._safe_ui(self._update_wifi_tuning_btn_ui)
 
-            if check_startup_recovery and is_active:
+            if check_startup_recovery and is_active and not (self.wifi_tuning_busy or self.pc_hotspot_busy):
                 def _prompt_recovery():
                     self.logger.warning(
-                        "[Wi-Fi Tuning] Detected active Wi-Fi Tuning Mode from a previous session.",
+                        "[Low-Latency Wi-Fi] Detected active Low-Latency Wi-Fi profile from a previous session.",
                         extra={"category": log_helpers.WARN}
                     )
                     restore = messagebox.askyesno(
-                        "Wi-Fi Tuning Mode Recovery",
-                        "Wi-Fi Tuning Mode was left ACTIVE from a previous session (or after an unexpected exit).\n\n"
+                        "Low-Latency Wi-Fi Recovery",
+                        "Low-Latency Wi-Fi optimizations were left ACTIVE from a previous session (or after an unexpected exit).\n\n"
                         "Would you like to restore normal Wi-Fi settings now?"
                     )
                     if restore:
                         self.set_wifi_tuning_mode(False)
 
-                self.root.after(150, _prompt_recovery)
+                self._safe_ui(_prompt_recovery, delay_ms=150)
 
         threading.Thread(target=_query, daemon=True).start()
 
     def toggle_wifi_tuning_mode(self):
-        """Toggle Wi-Fi Tuning Mode regardless of bridge connection state."""
-        if self.wifi_tuning_busy:
+        if self.wifi_tuning_busy or self.pc_hotspot_busy or self._wifi_reconnect_busy:
             return
         self.set_wifi_tuning_mode(not self.wifi_tuning_active)
 
-    def set_wifi_tuning_mode(self, target_enable):
-        """Explicitly enable (True) or disable (False) Wi-Fi Tuning Mode."""
-        if self.wifi_tuning_busy:
+    def set_wifi_tuning_mode(self, target_enable, reapply=False):
+        if self.wifi_tuning_busy or self.pc_hotspot_busy or self._wifi_reconnect_busy:
             return
+        if getattr(self, '_wifi_scan_unlocked', False):
+            self._abort_wifi_scan_unlock()
         script_path = get_wifi_tuning_script_path()
         if not script_path:
             messagebox.showerror("Missing Script", "Could not locate wifi_tuning_mode.ps1.")
             return
 
+        self.save_gui_settings()
+        disabled_csv = self.get_disabled_wifi_options_csv() if target_enable else ""
         action_flag = "-Enable" if target_enable else "-Disable"
-        action_label = "Enabling" if target_enable else "Disabling"
+        action_label = "Re-applying" if reapply else ("Enabling" if target_enable else "Disabling")
         backup_path = get_wifi_tuning_backup_path()
 
         self.wifi_tuning_busy = True
         self._update_wifi_tuning_btn_ui()
 
         def _worker():
-            self.logger.info(
-                f"{action_label} Wi-Fi Tuning Mode ({os.path.basename(script_path)} {action_flag})...",
+            self.logger.debug(
+                f"{action_label} Low-Latency Wi-Fi ({os.path.basename(script_path)} {action_flag})...",
                 extra={"category": log_helpers.SYS}
             )
             final_state_parsed = None
@@ -544,16 +1499,22 @@ class TuningBridgeApp:
 
                 creation_flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)
 
-                if is_admin:
+                def _run_ps_direct(flag_arg, dis_csv, skip_hs_restart=False):
+                    nonlocal final_state_parsed
+                    cmd_args = [
+                        "powershell.exe",
+                        "-NoProfile",
+                        "-ExecutionPolicy", "Bypass",
+                        "-File", script_path,
+                        flag_arg,
+                        "-BackupFile", backup_path,
+                    ]
+                    if dis_csv:
+                        cmd_args.extend(["-DisabledOptions", dis_csv])
+                    if skip_hs_restart:
+                        cmd_args.append("-SkipHotspotRestart")
                     proc = subprocess.Popen(
-                        [
-                            "powershell.exe",
-                            "-NoProfile",
-                            "-ExecutionPolicy", "Bypass",
-                            "-File", script_path,
-                            action_flag,
-                            "-BackupFile", backup_path,
-                        ],
+                        cmd_args,
                         stdout=subprocess.PIPE,
                         stderr=subprocess.STDOUT,
                         text=True,
@@ -564,31 +1525,47 @@ class TuningBridgeApp:
                             clean = line.strip()
                             if not clean:
                                 continue
+                            if clean.startswith("OPTION_STATUS:") and "=" in clean:
+                                k_v = clean[len("OPTION_STATUS:"):].split("=", 1)
+                                opt_k, opt_v = k_v[0].strip(), k_v[1].strip()
+                                if opt_k in self.wifi_tuning_opt_results:
+                                    self.wifi_tuning_opt_results[opt_k] = opt_v
+                                continue
                             if clean.startswith("FINAL_STATE:"):
                                 final_state_parsed = "ACTIVE" in clean and "INACTIVE" not in clean
                                 continue
                             if clean.startswith("[ERROR]"):
                                 error_lines.append(clean)
-                                self.logger.error(f"[Wi-Fi Tuning] {clean}", extra={"category": log_helpers.ERR})
+                                self.logger.error(f"[Low-Latency Wi-Fi] {clean}", extra={"category": log_helpers.ERR})
                             else:
-                                self.logger.info(f"[Wi-Fi Tuning] {clean}", extra={"category": log_helpers.SYS})
-                    rc = proc.wait()
+                                self.logger.debug(f"[Low-Latency Wi-Fi] {clean}", extra={"category": log_helpers.SYS})
+                    return proc.wait()
+
+                if is_admin:
+                    if reapply:
+                        rc = _run_ps_direct("-Disable", "", skip_hs_restart=True)
+                        if rc == 0:
+                            rc = _run_ps_direct("-Enable", disabled_csv)
+                    else:
+                        rc = _run_ps_direct(action_flag, disabled_csv)
                 else:
                     self.logger.info(
-                        "[Wi-Fi Tuning] Requesting Administrator elevation (UAC)...",
+                        "[Low-Latency Wi-Fi] Requesting Administrator elevation (UAC)...",
                         extra={"category": log_helpers.SYS}
                     )
-                    ps_cmd = (
-                        f"$p = Start-Process powershell.exe -ArgumentList "
-                        f"' -NoProfile -ExecutionPolicy Bypass -File \"{script_path}\" {action_flag} -BackupFile \"{backup_path}\" ' "
-                        f"-Verb RunAs -WindowStyle Hidden -Wait -PassThru; exit $p.ExitCode"
-                    )
-                    res = subprocess.run(
-                        ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd],
-                        capture_output=True,
-                        text=True,
-                        creationflags=creation_flags,
-                    )
+                    dis_arg = f" -DisabledOptions {_ps_quote(disabled_csv)}" if disabled_csv else ""
+                    if reapply:
+                        elevated_body = (
+                            f"& {_ps_quote(script_path)} -Disable -SkipHotspotRestart -BackupFile {_ps_quote(backup_path)}; "
+                            f"if ($LASTEXITCODE -eq 0) {{ & {_ps_quote(script_path)} -Enable -BackupFile {_ps_quote(backup_path)}{dis_arg} }}; "
+                            f"exit $LASTEXITCODE"
+                        )
+                    else:
+                        elevated_body = (
+                            f"& {_ps_quote(script_path)} {action_flag} -BackupFile {_ps_quote(backup_path)}{dis_arg}; "
+                            f"exit $LASTEXITCODE"
+                        )
+                    res = _run_elevated_powershell(elevated_body)
                     rc = res.returncode
 
                 if final_state_parsed is not None:
@@ -596,34 +1573,619 @@ class TuningBridgeApp:
                 elif rc == 0:
                     self.wifi_tuning_active = target_enable
 
+                self._load_wifi_option_results_from_backup(backup_path)
                 if rc == 0:
-                    state_str = "ACTIVE (Low-Latency Lockdown ON)" if self.wifi_tuning_active else "INACTIVE (Normal Wi-Fi Restored)"
-                    self.logger.info(
-                        f"Wi-Fi Tuning Mode is now {state_str}.",
-                        extra={"category": log_helpers.SYS}
-                    )
+                    if self.pc_hotspot_active:
+                        hs_st = _read_pc_hotspot_state_json(get_pc_hotspot_state_path())
+                        if hs_st.get("LoopbackTouched") and not self._ncsi_responder:
+                            self._start_offline_ncsi_responder()
+                    if self.wifi_tuning_active:
+                        applied_n = sum(1 for v in self.wifi_tuning_opt_results.values() if v.lower().startswith("applied"))
+                        already_n = sum(1 for v in self.wifi_tuning_opt_results.values() if "already" in v.lower())
+                        parts = []
+                        if applied_n:
+                            parts.append(f"{applied_n} applied")
+                        if already_n:
+                            parts.append(f"{already_n} already set")
+                        detail = f" ({', '.join(parts)})" if parts else ""
+                        self.logger.info(
+                            f"Low-Latency Wi-Fi: ON{detail}",
+                            extra={"category": log_helpers.SYS}
+                        )
+                    else:
+                        self.logger.info(
+                            "Low-Latency Wi-Fi: OFF (normal Wi-Fi restored)",
+                            extra={"category": log_helpers.SYS}
+                        )
                 else:
                     err_msg = "\n".join(error_lines) if error_lines else f"Script exited with code {rc}."
                     self.logger.error(
-                        f"Wi-Fi Tuning Mode {action_label.lower()} failed: {err_msg}",
+                        f"Low-Latency Wi-Fi {action_label.lower()} failed: {err_msg}",
                         extra={"category": log_helpers.ERR}
                     )
-                    self.root.after(0, lambda m=err_msg: messagebox.showwarning("Wi-Fi Tuning Mode", m))
+                    self._safe_ui(lambda m=err_msg: messagebox.showwarning("Low-Latency Wi-Fi", m))
             except Exception as e:
-                self.logger.error(f"Failed to toggle Wi-Fi Tuning Mode: {e}", extra={"category": log_helpers.ERR})
+                self.logger.error(f"Failed to toggle Low-Latency Wi-Fi: {e}", extra={"category": log_helpers.ERR})
             finally:
                 self.wifi_tuning_busy = False
-                self.root.after(0, self._update_wifi_tuning_btn_ui)
+                self._safe_ui(self._update_wifi_tuning_btn_ui)
                 self.refresh_wifi_tuning_status(check_startup_recovery=False)
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    # =========================================================================
-    # Port helpers
-    # =========================================================================
+    def _update_pc_hotspot_btn_ui(self):
+        if hasattr(self, 'pc_hotspot_btn') and self.pc_hotspot_btn:
+            if self.pc_hotspot_busy:
+                self.pc_hotspot_btn.config(
+                    text="PC Hotspot: Working...",
+                    bg=ACCENT_AMBER,
+                    activebackground=ACCENT_AMBER_ACTIVE,
+                    fg="white",
+                    state='disabled',
+                )
+            elif self.pc_hotspot_active:
+                self.pc_hotspot_btn.config(
+                    text="PC Hotspot: ON",
+                    bg=ACCENT_TEAL,
+                    activebackground=ACCENT_TEAL_ACTIVE,
+                    fg="white",
+                    state='normal',
+                )
+            else:
+                self.pc_hotspot_btn.config(
+                    text="PC Hotspot: OFF",
+                    bg=BTN_DARK_SLATE,
+                    activebackground="#334155",
+                    fg="white",
+                    state='normal',
+                )
+        self._refresh_wifi_quick_actions_state()
+        if hasattr(self, 'settings_dialog') and self.settings_dialog:
+            self.settings_dialog.update_pc_hotspot_ui()
+
+    def copy_pc_hotspot_to_esp_sta(self):
+        """Copy PC Mobile Hotspot credentials into ESP Wi-Fi & RF Station settings and switch to that tab."""
+        ssid = self.pc_hotspot_ssid_var.get().strip()
+        pw = self.pc_hotspot_pass_var.get().strip()
+        parent_win = (
+            self.settings_dialog.win
+            if hasattr(self, 'settings_dialog') and getattr(self.settings_dialog, 'win', None) and self.settings_dialog.win.winfo_exists()
+            else self.root
+        )
+        if not ssid:
+            messagebox.showwarning("PC Hotspot", "Please enter a PC Hotspot SSID first.", parent=parent_win)
+            return
+        if len(pw) < 8:
+            messagebox.showwarning("PC Hotspot", "Hotspot WPA2 password must be at least 8 characters.", parent=parent_win)
+            return
+
+        self.esp_sta_ssid_var.set(ssid)
+        self.esp_sta_pass_var.set(pw)
+        self.esp_wifi_mode_var.set('STA')
+        if hasattr(self, 'settings_dialog') and self.settings_dialog:
+            self.settings_dialog.on_esp_mode_change()
+            if getattr(self.settings_dialog, 'notebook', None):
+                try:
+                    self.settings_dialog.notebook.select(2)
+                except Exception:
+                    pass
+        self.logger.info(
+            f"Copied PC Hotspot credentials ('{ssid}') to ESP Station config.",
+            extra={"category": log_helpers.SYS},
+        )
+
+    def _start_offline_ncsi_responder(self):
+        self._stop_offline_ncsi_responder()
+        try:
+            resp = OfflineNcsiResponder("10.254.254.1", dns_port=53, http_port=80)
+            resp.start()
+            self._ncsi_responder = resp
+        except Exception:
+            self._ncsi_responder = None
+
+    def _stop_offline_ncsi_responder(self):
+        if getattr(self, "_ncsi_responder", None):
+            try:
+                self._ncsi_responder.stop()
+            except Exception:
+                pass
+            self._ncsi_responder = None
+
+    def _run_network_teardown_sync(self, disable_hotspot: bool, disable_low_latency: bool, timeout_s: int = 25):
+        """Synchronously tear down active PC Hotspot / Loopback adapter and/or Low-Latency Wi-Fi."""
+        if not disable_hotspot and not disable_low_latency:
+            return 0
+        if disable_hotspot:
+            self._stop_offline_ncsi_responder()
+        hs_script = get_pc_hotspot_script_path()
+        hs_state = get_pc_hotspot_state_path()
+        wt_script = get_wifi_tuning_script_path()
+        wt_backup = get_wifi_tuning_backup_path()
+        creation_flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)
+
+        try:
+            is_admin = bool(ctypes.windll.shell32.IsUserAnAdmin())
+        except Exception:
+            is_admin = False
+
+        rc = 0
+        hs_rc = 0
+        wt_rc = 0
+        if is_admin:
+            if disable_hotspot and hs_script:
+                res = subprocess.run(
+                    [
+                        "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                        "-File", hs_script, "-Disable", "-StateFile", hs_state, "-WifiBackupFile", wt_backup,
+                    ],
+                    capture_output=True, text=True, timeout=timeout_s, creationflags=creation_flags,
+                )
+                hs_rc = res.returncode
+                rc = hs_rc
+            if disable_low_latency and wt_script:
+                res2 = subprocess.run(
+                    [
+                        "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                        "-File", wt_script, "-Disable", "-BackupFile", wt_backup,
+                    ],
+                    capture_output=True, text=True, timeout=timeout_s, creationflags=creation_flags,
+                )
+                wt_rc = res2.returncode
+                if wt_rc != 0:
+                    rc = wt_rc
+        else:
+            cmds = []
+            if disable_hotspot and hs_script:
+                cmds.append(f"& {_ps_quote(hs_script)} -Disable -StateFile {_ps_quote(hs_state)} -WifiBackupFile {_ps_quote(wt_backup)}")
+            if disable_low_latency and wt_script:
+                cmds.append(f"& {_ps_quote(wt_script)} -Disable -BackupFile {_ps_quote(wt_backup)}")
+            if cmds:
+                elevated_body = "; ".join(cmds) + "; exit $LASTEXITCODE"
+                res = _run_elevated_powershell(elevated_body, timeout_s=timeout_s + 15)
+                rc = res.returncode
+                hs_rc = rc
+                wt_rc = rc
+
+        if disable_hotspot and hs_rc == 0:
+            self.pc_hotspot_active = False
+        if disable_low_latency and wt_rc == 0:
+            self.wifi_tuning_active = False
+            self.wifi_tuning_opt_results = {k: "" for k, _, _ in LOW_LATENCY_WIFI_OPTIONS}
+        return rc
+
+    def _detect_stranded_states(self):
+        """Return (hotspot_stranded_or_active, low_latency_active, hs_status_info)."""
+        hs_state_path = get_pc_hotspot_state_path()
+        hs_script = get_pc_hotspot_script_path()
+        hs_state_active = False
+        hs_loopback_touched = False
+        try:
+            if os.path.isfile(hs_state_path):
+                with open(hs_state_path, "r", encoding="utf-8-sig") as f:
+                    d = json.load(f)
+                if isinstance(d, dict):
+                    hs_state_active = bool(d.get("Active") is True)
+                    hs_loopback_touched = bool(d.get("LoopbackTouched") is True)
+        except Exception:
+            pass
+
+        hs_info = {"active": hs_state_active, "ssid": "", "pass": "", "ip": "192.168.137.1", "loopback": False}
+        if hs_script:
+            try:
+                creation_flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)
+                proc = subprocess.run(
+                    [
+                        "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                        "-File", hs_script, "-Status", "-StateFile", hs_state_path,
+                    ],
+                    capture_output=True, text=True, timeout=6, creationflags=creation_flags,
+                )
+                for line in (proc.stdout or "").splitlines():
+                    s = line.strip()
+                    if s.startswith("HOTSPOT_STATUS:"):
+                        hs_info["active"] = ("ACTIVE" in s and "INACTIVE" not in s)
+                    elif s.startswith("HOTSPOT_IP:"):
+                        val = s.split(":", 1)[1].strip()
+                        if val:
+                            hs_info["ip"] = val
+                    elif s.startswith("HOTSPOT_SSID:"):
+                        hs_info["ssid"] = s.split(":", 1)[1].strip()
+                    elif s.startswith("HOTSPOT_PASS:"):
+                        hs_info["pass"] = s.split(":", 1)[1].strip()
+                    elif s.startswith("LOOPBACK_ACTIVE:"):
+                        hs_info["loopback"] = ("true" in s.lower())
+            except Exception:
+                pass
+
+        wt_backup = get_wifi_tuning_backup_path()
+        wt_script = get_wifi_tuning_script_path()
+        ll_active = False
+        try:
+            if os.path.isfile(wt_backup):
+                with open(wt_backup, "r", encoding="utf-8-sig") as f:
+                    wb = json.load(f)
+                if isinstance(wb, dict) and wb.get("Active") is True:
+                    ll_active = True
+        except Exception:
+            pass
+        if not ll_active and wt_script:
+            try:
+                creation_flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)
+                proc = subprocess.run(
+                    [
+                        "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                        "-File", wt_script, "-Status", "-BackupFile", wt_backup,
+                    ],
+                    capture_output=True, text=True, timeout=4, creationflags=creation_flags,
+                )
+                if "STATUS: ACTIVE" in (proc.stdout or ""):
+                    ll_active = True
+            except Exception:
+                pass
+
+        hs_stranded = bool(hs_state_active or hs_loopback_touched or hs_info["loopback"])
+        return hs_stranded, ll_active, hs_info
+
+    def check_startup_network_modes(self, check_recovery=True):
+        """Sync initial PC Hotspot & Low-Latency Wi-Fi states and recover from any prior crash."""
+        def _worker():
+            hs_stranded, ll_active, hs_info = self._detect_stranded_states()
+            wt_backup = get_wifi_tuning_backup_path()
+            self.wifi_tuning_active = ll_active
+            self.pc_hotspot_active = bool(hs_info.get("active"))
+            if hs_info.get("ip"):
+                self.pc_hotspot_ip = hs_info["ip"]
+            self._load_wifi_option_results_from_backup(wt_backup)
+
+            def _sync_ui():
+                if not self._pc_hotspot_custom_saved:
+                    if not self.pc_hotspot_ssid_var.get().strip() and hs_info.get("ssid"):
+                        self.pc_hotspot_ssid_var.set(hs_info["ssid"])
+                    if not self.pc_hotspot_pass_var.get().strip() and hs_info.get("pass"):
+                        self.pc_hotspot_pass_var.set(hs_info["pass"])
+                self._update_wifi_tuning_btn_ui()
+                self._update_pc_hotspot_btn_ui()
+
+            self._safe_ui(_sync_ui)
+
+            if check_recovery and (ll_active or hs_stranded):
+                def _prompt_recovery():
+                    items = []
+                    if hs_stranded or self.pc_hotspot_active:
+                        items.append("PC Hotspot / Loopback Adapter")
+                    if ll_active:
+                        items.append("Low-Latency Wi-Fi")
+                    joined = " and ".join(items)
+                    self.logger.warning(
+                        f"[Recovery] Detected active {joined} from a previous session.",
+                        extra={"category": log_helpers.WARN},
+                    )
+                    restore = messagebox.askyesno(
+                        "Network Mode Recovery",
+                        f"{joined} remained ACTIVE from a previous session (or after an unexpected exit).\n\n"
+                        "Would you like to turn them OFF and restore normal Wi-Fi / disable the loopback adapter now?",
+                    )
+                    if restore:
+                        self.pc_hotspot_busy = bool(hs_stranded or self.pc_hotspot_active)
+                        self.wifi_tuning_busy = bool(ll_active)
+                        self._update_pc_hotspot_btn_ui()
+                        self._update_wifi_tuning_btn_ui()
+
+                        def _do_recover():
+                            try:
+                                self._run_network_teardown_sync(
+                                    disable_hotspot=bool(hs_stranded or self.pc_hotspot_active),
+                                    disable_low_latency=bool(ll_active),
+                                )
+                                self.logger.info(
+                                    f"Recovered and restored normal Windows settings ({joined} -> OFF).",
+                                    extra={"category": log_helpers.SYS},
+                                )
+                            finally:
+                                self.pc_hotspot_busy = False
+                                self.wifi_tuning_busy = False
+                                self._safe_ui(self._update_pc_hotspot_btn_ui)
+                                self._safe_ui(self._update_wifi_tuning_btn_ui)
+
+                        threading.Thread(target=_do_recover, daemon=True).start()
+
+                self._safe_ui(_prompt_recovery, delay_ms=150)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def toggle_pc_hotspot(self):
+        if self.pc_hotspot_busy or self.wifi_tuning_busy or self._wifi_reconnect_busy:
+            return
+        self.set_pc_hotspot(not self.pc_hotspot_active)
+
+    def set_pc_hotspot(self, target_enable: bool):
+        if self.pc_hotspot_busy or self.wifi_tuning_busy or self._wifi_reconnect_busy:
+            return
+        if getattr(self, '_wifi_scan_unlocked', False):
+            self._abort_wifi_scan_unlock()
+        hs_script = get_pc_hotspot_script_path()
+        if not hs_script:
+            messagebox.showerror("Missing Script", "Could not locate pc_hotspot_mode.ps1.")
+            return
+
+        ssid = self.pc_hotspot_ssid_var.get().strip() or "UART_Bridge_PC"
+        pw = self.pc_hotspot_pass_var.get().strip() or "12345678"
+        if target_enable:
+            if len(ssid) > 32:
+                messagebox.showwarning("PC Hotspot", "Hotspot SSID cannot exceed 32 characters.")
+                return
+            if len(pw) < 8 or len(pw) > 63:
+                messagebox.showwarning("PC Hotspot", "Hotspot WPA2 password must be 8 to 63 characters.")
+                return
+            if not self.pc_hotspot_ssid_var.get().strip():
+                self.pc_hotspot_ssid_var.set(ssid)
+            if not self.pc_hotspot_pass_var.get().strip():
+                self.pc_hotspot_pass_var.set(pw)
+
+        hs_state = get_pc_hotspot_state_path()
+        wt_script = get_wifi_tuning_script_path()
+        wt_backup = get_wifi_tuning_backup_path()
+
+        also_disable_ll = False
+        if not target_enable:
+            also_disable_ll = bool(self.wifi_tuning_active)
+            if not also_disable_ll and os.path.isfile(wt_backup):
+                try:
+                    with open(wt_backup, "r", encoding="utf-8-sig") as f:
+                        wb = json.load(f)
+                    if isinstance(wb, dict) and wb.get("Active") is True:
+                        also_disable_ll = True
+                except Exception:
+                    pass
+
+        self.pc_hotspot_busy = True
+        if also_disable_ll:
+            self.wifi_tuning_busy = True
+        self._update_pc_hotspot_btn_ui()
+        if also_disable_ll:
+            self._update_wifi_tuning_btn_ui()
+
+        def _worker():
+            action_label = "Enabling" if target_enable else "Disabling"
+            self.logger.debug(
+                f"{action_label} 2.4 GHz Offline PC Hotspot"
+                + (" & restoring Low-Latency Wi-Fi..." if also_disable_ll else "..."),
+                extra={"category": log_helpers.SYS},
+            )
+            final_hs_state = None
+            error_lines = []
+            try:
+                creation_flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)
+                try:
+                    is_admin = bool(ctypes.windll.shell32.IsUserAnAdmin())
+                except Exception:
+                    is_admin = False
+
+                if target_enable:
+                    if is_admin:
+                        proc = subprocess.Popen(
+                            [
+                                "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                                "-File", hs_script, "-Enable", "-Ssid", ssid, "-Password", pw,
+                                "-StateFile", hs_state, "-WifiBackupFile", wt_backup,
+                            ],
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, creationflags=creation_flags,
+                        )
+                        if proc.stdout:
+                            for line in proc.stdout:
+                                clean = line.strip()
+                                if not clean:
+                                    continue
+                                if clean.startswith("HOTSPOT_IP:"):
+                                    self.pc_hotspot_ip = clean.split(":", 1)[1].strip() or "192.168.137.1"
+                                elif clean.startswith("FINAL_STATE:"):
+                                    final_hs_state = ("ACTIVE" in clean and "INACTIVE" not in clean)
+                                elif clean.startswith("[ERROR]"):
+                                    error_lines.append(clean)
+                                    self.logger.error(f"[PC Hotspot] {clean}", extra={"category": log_helpers.ERR})
+                                else:
+                                    self.logger.debug(f"[PC Hotspot] {clean}", extra={"category": log_helpers.SYS})
+                        rc = proc.wait()
+                    else:
+                        self.logger.info("[PC Hotspot] Requesting Administrator elevation (UAC)...", extra={"category": log_helpers.SYS})
+                        elevated_body = (
+                            f"& {_ps_quote(hs_script)} -Enable -Ssid {_ps_quote(ssid)} -Password {_ps_quote(pw)} "
+                            f"-StateFile {_ps_quote(hs_state)} -WifiBackupFile {_ps_quote(wt_backup)}; exit $LASTEXITCODE"
+                        )
+                        res = _run_elevated_powershell(elevated_body)
+                        rc = res.returncode
+                    if final_hs_state is not None:
+                        self.pc_hotspot_active = final_hs_state
+                    elif rc == 0:
+                        self.pc_hotspot_active = True
+
+                    self._load_wifi_option_results_from_backup(wt_backup)
+                    hs_state_data = _read_pc_hotspot_state_json(hs_state)
+                    if rc == 0 and self.pc_hotspot_active:
+                        if hs_state_data.get("HotspotIp"):
+                            self.pc_hotspot_ip = hs_state_data["HotspotIp"]
+                        if hs_state_data.get("LoopbackTouched"):
+                            self._start_offline_ncsi_responder()
+                        self.logger.info(
+                            f"PC Hotspot ACTIVE (SSID: '{ssid}', Gateway: {self.pc_hotspot_ip}, Band: 2.4 GHz).",
+                            extra={"category": log_helpers.SYS},
+                        )
+                    else:
+                        if not error_lines:
+                            last_err = str(hs_state_data.get("LastError", "") or "").strip()
+                            if last_err:
+                                error_lines.append(last_err)
+                        err_msg = "\n".join(error_lines) if error_lines else f"Script exited with code {rc}."
+                        self.logger.error(f"PC Hotspot enable failed: {err_msg}", extra={"category": log_helpers.ERR})
+                        self._safe_ui(lambda m=err_msg: messagebox.showwarning("PC Hotspot", m))
+                else:
+                    rc = self._run_network_teardown_sync(
+                        disable_hotspot=True,
+                        disable_low_latency=also_disable_ll,
+                    )
+                    if rc == 0:
+                        msg = (
+                            "PC Hotspot and Low-Latency Wi-Fi are now OFF (loopback disabled & normal Wi-Fi restored)."
+                            if also_disable_ll
+                            else "PC Hotspot is now OFF (loopback adapter disabled)."
+                        )
+                        self.logger.info(msg, extra={"category": log_helpers.SYS})
+                    else:
+                        self.logger.warning(f"PC Hotspot teardown returned exit code {rc}.", extra={"category": log_helpers.WARN})
+            except Exception as e:
+                self.logger.error(f"PC Hotspot operation error: {e}", extra={"category": log_helpers.ERR})
+            finally:
+                self.pc_hotspot_busy = False
+                if also_disable_ll:
+                    self.wifi_tuning_busy = False
+                self._safe_ui(self._update_pc_hotspot_btn_ui)
+                self._safe_ui(self._update_wifi_tuning_btn_ui)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def reset_all_settings_and_esp(self):
+        """Factory-reset the connected ESP (first), disable Hotspot & Low-Latency Wi-Fi, and reset all PC preferences."""
+        parent_win = (
+            self.settings_dialog.win
+            if hasattr(self, 'settings_dialog') and getattr(self.settings_dialog, 'win', None) and self.settings_dialog.win.winfo_exists()
+            else self.root
+        )
+        confirmed = messagebox.askyesno(
+            "Reset All Settings (App & ESP)",
+            "This will reset ALL application settings AND factory-reset the ESP-01S:\n\n"
+            "• Send FACTORY_RESET to the ESP (resets Wi-Fi/RF/AP/STA to defaults)\n"
+            "• Turn OFF PC Hotspot (disable loopback) & Low-Latency Wi-Fi if active\n"
+            "• Stop any active bridge session and reset all COM / Framing / Wi-Fi / Diagnostics settings\n\n"
+            "Continue?",
+            parent=parent_win,
+        )
+        if not confirmed:
+            return
+
+        current_host = self.esp_host_var.get().strip() or '192.168.4.1'
+
+        def _worker():
+            self.logger.info(
+                f"Resetting ESP ({current_host}:24) and restoring all PC Bridge defaults...",
+                extra={"category": log_helpers.SYS},
+            )
+            # 1. Factory reset ESP BEFORE tearing down PC Hotspot (in case ESP is connected to PC Hotspot)
+            try:
+                if self.engine and hasattr(self.engine, 'is_connected') and self.engine.is_connected():
+                    esp_res = self.engine.send_control_command("FACTORY_RESET", expect_prefix="OK", timeout=3.0)
+                else:
+                    esp_res = send_esp_control_command(current_host, "FACTORY_RESET", timeout=3.0)
+                self.logger.info(f"ESP Factory Reset response: {esp_res}", extra={"category": log_helpers.SYS})
+            except Exception as e:
+                self.logger.warning(
+                    f"ESP unreachable during Reset All ({current_host}): {e}. Resetting PC app settings anyway.",
+                    extra={"category": log_helpers.WARN},
+                )
+
+            # 2. Tear down PC Hotspot & Low-Latency Wi-Fi if active
+            self._abort_wifi_scan_unlock()
+            need_hs = bool(self.pc_hotspot_active)
+            need_ll = bool(self.wifi_tuning_active)
+            if not need_hs and os.path.isfile(get_pc_hotspot_state_path()):
+                try:
+                    with open(get_pc_hotspot_state_path(), "r", encoding="utf-8-sig") as f:
+                        d = json.load(f)
+                    if isinstance(d, dict) and (d.get("Active") or d.get("LoopbackTouched")):
+                        need_hs = True
+                except Exception:
+                    pass
+            if not need_ll and os.path.isfile(get_wifi_tuning_backup_path()):
+                try:
+                    with open(get_wifi_tuning_backup_path(), "r", encoding="utf-8-sig") as f:
+                        wb = json.load(f)
+                    if isinstance(wb, dict) and wb.get("Active"):
+                        need_ll = True
+                except Exception:
+                    pass
+            if need_hs or need_ll:
+                try:
+                    self._run_network_teardown_sync(disable_hotspot=need_hs, disable_low_latency=need_ll)
+                except Exception as e:
+                    self.logger.warning(f"Network mode teardown during Reset All warning: {e}", extra={"category": log_helpers.WARN})
+
+            def _apply_app_defaults():
+                if self.engine:
+                    try:
+                        self._stop_bridge()
+                    except Exception:
+                        pass
+
+                self.port_mode.set('cng')
+                self.selected_com.set('')
+                port_manager.set_selected_driver(port_manager.DEFAULT_DRIVER)
+                self.com0com_driver_var.set(port_manager.DRIVER_LABELS[port_manager.DEFAULT_DRIVER])
+                self._com0com_driver_saved = False
+                self.com_setting_policy.set('whitelist')
+                self.com_parity_option.set('None')
+                self.com_bytesize_option.set('8')
+                self.com_stopbits_option.set('1')
+                self.force_baud_var.set('9600')
+                self.baud_min_var.set(str(ESP_BAUD_MIN))
+                self.baud_max_var.set(str(ESP_BAUD_MAX))
+                self.whitelist_default_baud_var.set('9600')
+                for v in self.whitelist_parity_vars.values():
+                    v.set(True)
+                for v in self.whitelist_bytesize_vars.values():
+                    v.set(True)
+                for v in self.whitelist_stopbits_vars.values():
+                    v.set(True)
+
+                if self.file_logging_var.get():
+                    self.file_logging_var.set(False)
+                    self.toggle_file_logging()
+                self.log_file_path = None
+                self.verbose_logging_var.set(False)
+                self.data_paused_var.set(False)
+                self._update_data_pause_btn_ui()
+                self.sys_autoscroll_var.set(True)
+                self.data_autoscroll_var.set(True)
+
+                self.esp_host_var.set('192.168.4.1')
+                self.esp_wifi_mode_var.set('AP')
+                self.esp_phy_mode_var.set('11G (802.11g - 54 Mbps OFDM) [Recommended]')
+                self.esp_data_rate_var.set('12 Mbps Fixed (QPSK 1/2 - Low Jitter) [Recommended]')
+                self.esp_tx_power_var.set('20.5 dBm (Max SNR - 82)')
+                self.esp_ap_ssid_var.set('ESP-01S_Bridge')
+                self.esp_ap_pass_var.set('12345678')
+                self.esp_ap_channel_var.set('11')
+                self.esp_sta_ssid_var.set('')
+                self.esp_sta_pass_var.set('')
+                self.esp_sta_ip_var.set('DHCP')
+                self.esp_auto_discover_var.set(True)
+
+                self.ota_firmware_path_var.set('')
+                self.ota_is_embedded_var.set(True)
+                self.ota_wipe_eeprom_var.set(False)
+                self.ota_status_var.set('Ready')
+
+                self.vcc_monitor_var.set(False)
+                self.vcc_monitor_enabled = False
+                for v in self.wifi_tuning_opt_vars.values():
+                    v.set(True)
+                self.wifi_tuning_opt_results = {k: "" for k, _, _ in LOW_LATENCY_WIFI_OPTIONS}
+                self._pc_hotspot_custom_saved = False
+                self.pc_hotspot_ssid_var.set('')
+                self.pc_hotspot_pass_var.set('')
+                self.pc_hotspot_active = False
+                self.wifi_tuning_active = False
+
+                self.save_gui_settings()
+                self._update_pc_hotspot_btn_ui()
+                self._update_wifi_tuning_btn_ui()
+                if hasattr(self, 'settings_dialog') and self.settings_dialog:
+                    self.settings_dialog.update_view()
+                self.logger.info("All App & ESP settings reset to factory defaults.", extra={"category": log_helpers.SYS})
+
+            self._safe_ui(_apply_app_defaults)
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def get_com_ports(self):
-        """Return a list of available COM port names."""
         ports = []
         try:
             for p in serial.tools.list_ports.comports():
@@ -633,16 +2195,120 @@ class TuningBridgeApp:
         return ports
 
     def refresh_ports(self):
-        """Refresh the COM port combobox with currently available ports."""
-        vals = self.get_com_ports()
-        if hasattr(self, 'combobox') and self.combobox is not None:
-            self.combobox['values'] = vals
-            if vals:
-                self.combobox.current(0)
-                self.selected_com.set(vals[0])
+        self.settings_dialog.refresh_ports()
+
+    def get_selected_com0com_driver_key(self) -> str:
+        """Map the Settings Virtual Driver combobox value to 'v3' or 'v2'."""
+        val = self.com0com_driver_var.get()
+        for k, lbl in port_manager.DRIVER_LABELS.items():
+            if val == lbl:
+                return k
+        return port_manager.DRIVER_V2 if "2.2" in val else port_manager.DEFAULT_DRIVER
+
+    def switch_com0com_driver(self):
+        """Uninstall existing com0com pairs/driver and switch cleanly between v3.0.0.0 (Ports class) and v2.2.2.0."""
+        if self.com0com_driver_busy:
+            return
+        target_key = self.get_selected_com0com_driver_key()
+        target_label = port_manager.DRIVER_LABELS[target_key]
+        parent_win = (
+            self.settings_dialog.win
+            if hasattr(self, 'settings_dialog') and getattr(self.settings_dialog, 'win', None) and self.settings_dialog.win.winfo_exists()
+            else self.root
+        )
+        confirmed = messagebox.askyesno(
+            "Switch Virtual COM Driver",
+            f"Switch the Windows virtual COM driver to:\n\n  • {target_label}\n\n"
+            "This will disconnect any active COM/bridge session, remove existing com0com pairs, "
+            "and install the selected driver package.\n\nContinue?",
+            parent=parent_win,
+        )
+        if parent_win is not self.root and parent_win.winfo_exists():
+            parent_win.lift()
+            parent_win.focus_force()
+        if not confirmed:
+            return
+
+        if self.connected_to_com or self.engine:
+            self.created_cng = False
+            self.disconnect_com()
+
+        self.com0com_driver_busy = True
+        self._com0com_driver_saved = True
+        if hasattr(self, 'settings_dialog') and self.settings_dialog:
+            self.settings_dialog.refresh_com0com_driver_ui()
+
+        def _worker():
+            self.logger.info(f"Switching virtual COM driver to {target_label}...", extra={"category": log_helpers.PORT})
+            try:
+                ok, msg = port_manager.switch_driver(target_key)
+            except Exception as e:
+                ok, msg = False, f"Driver switch error: {e}"
+
+            def _done():
+                self.com0com_driver_busy = False
+                self.save_gui_settings()
+                if hasattr(self, 'settings_dialog') and self.settings_dialog:
+                    self.settings_dialog.refresh_com0com_driver_ui()
+                self.refresh_ports()
+                if ok:
+                    self.logger.info(
+                        f"{msg} Click 'Connect to COM' to create a fresh port pair.",
+                        extra={"category": log_helpers.PORT},
+                    )
+                else:
+                    p_win = (
+                        self.settings_dialog.win
+                        if hasattr(self, 'settings_dialog') and getattr(self.settings_dialog, 'win', None) and self.settings_dialog.win.winfo_exists()
+                        else self.root
+                    )
+                    self.logger.error(msg, extra={"category": log_helpers.ERR})
+                    messagebox.showwarning("Virtual COM Driver", msg, parent=p_win)
+
+            self._safe_ui(_done)
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def cleanup_virtual_ports(self):
-        """Run the com0com cleanup loop in a background thread."""
+        parent_win = (
+            self.settings_dialog.win
+            if hasattr(self, 'settings_dialog') and getattr(self.settings_dialog, 'win', None) and self.settings_dialog.win.winfo_exists()
+            else self.root
+        )
+        pairs = port_manager.list_com0com_pairs()
+        if not pairs:
+            messagebox.showinfo(
+                "com0com Cleanup",
+                "No com0com virtual port pairs were found on this system.",
+                parent=parent_win,
+            )
+            if parent_win is not self.root and parent_win.winfo_exists():
+                parent_win.lift()
+                parent_win.focus_force()
+            return
+
+        pairs_bullet_list = "\n".join(f"  • {desc}" for _, desc in pairs)
+        active_note = (
+            "\n\nNote: The active bridge/COM connection will be disconnected first."
+            if (self.connected_to_com or self.engine)
+            else ""
+        )
+        confirmed = messagebox.askyesno(
+            "Confirm com0com Port Cleanup",
+            f"Remove ALL {len(pairs)} com0com virtual port pair(s) listed below?\n\n"
+            f"{pairs_bullet_list}{active_note}",
+            parent=parent_win,
+        )
+        if parent_win is not self.root and parent_win.winfo_exists():
+            parent_win.lift()
+            parent_win.focus_force()
+        if not confirmed:
+            return
+
+        if self.connected_to_com or self.engine:
+            self.created_cng = False  # Cleanup loop removes all pairs directly
+            self.disconnect_com()
+
         def _do_cleanup():
             self.logger.info("Cleaning up virtual COM ports in background...", extra={"category": log_helpers.PORT})
             try:
@@ -658,886 +2324,29 @@ class TuningBridgeApp:
         threading.Thread(target=_do_cleanup, daemon=True).start()
 
     def on_port_mode_change(self):
-        """Enable/disable the port combobox based on port mode selection."""
-        mode = self.port_mode.get()
-        if mode == 'existing':
-            self.combobox.config(state='readonly')
-            if not self.combobox['values']:
-                self.refresh_ports()
-        else:
-            self.combobox.config(state='disabled')
+        self.settings_dialog.on_port_mode_change()
 
-    # =========================================================================
-    # Settings window (Pre-built in withdrawn mode for instant <1ms opening)
-    # =========================================================================
+    def get_embedded_firmware_path(self):
+        """Return the path to the bundled or built firmware.bin."""
+        return get_embedded_firmware_path()
 
     def _prebuild_settings_window(self):
-        """Construct the Settings window while hidden so clicking 'Settings' is instantaneous."""
-        if self.settings_window and tk.Toplevel.winfo_exists(self.settings_window):
-            return
-        self._create_settings_window(show=False)
+        try:
+            self.settings_dialog.prebuild()
+            self.settings_window = self.settings_dialog.win
+        except Exception as e:
+            self.logger.warning(f"Settings pre-build deferred: {e}", extra={"category": log_helpers.SYS})
 
     def open_settings_window(self):
-        """Open the settings window immediately, or bring it to front if already open."""
-        if self.settings_window and tk.Toplevel.winfo_exists(self.settings_window):
-            self.update_settings_window()
-            self.settings_window.deiconify()
-            self.settings_window.lift()
-            self.settings_window.focus_force()
-            return
-        self._create_settings_window(show=True)
-
-    def _create_settings_window(self, show=True):
-        """Build the Settings window with unified card styling across both tabs."""
-        win = tk.Toplevel(self.root)
-        # Withdraw immediately while constructing widgets so Windows GDI does not repaint 75 times
-        win.withdraw()
-        win.title(f"Settings — Wireless UART Bridge v{APP_VERSION}")
-        win.geometry("560x660")
-        win.resizable(False, False)
-        win.configure(bg=BG_WINDOW)
-        win.protocol("WM_DELETE_WINDOW", self.close_settings_window)
-        self.settings_window = win
-
-        self.settings_notebook = ttk.Notebook(win)
-        self.settings_notebook.pack(fill=tk.BOTH, expand=True, padx=10, pady=(10, 4))
-
-        tab_com = tk.Frame(self.settings_notebook, bg=BG_WINDOW, padx=8, pady=8)
-        tab_esp = tk.Frame(self.settings_notebook, bg=BG_WINDOW, padx=8, pady=8)
-        self.settings_notebook.add(tab_com, text="  COM Port & Framing Policy  ")
-        self.settings_notebook.add(tab_esp, text="  ESP Wi-Fi & Firmware OTA  ")
-
-        self._build_port_settings(tab_com)
-        self._build_policy_settings(tab_com)
-        self._build_logging_settings(tab_com)
-        self._build_esp_wifi_settings(tab_esp)
-
-        close_frame = tk.Frame(win, bg=BG_WINDOW, padx=10, pady=4)
-        close_frame.pack(fill=tk.X, pady=(0, 8))
-        close_btn = self._make_btn(close_frame, "Close Settings", self.close_settings_window, kind="primary", padx=14, pady=4)
-        close_btn.pack(side='right')
-
-        self.update_settings_window()
-        if show:
-            win.deiconify()
-            win.lift()
-            win.focus_force()
-
-    def _build_port_settings(self, parent):
-        port_frame = self._make_card(parent, "COM Port Selection", padx=10, pady=6)
-        port_frame.pack(fill=tk.X, pady=(0, 8))
-
-        status_row = tk.Frame(port_frame, bg=BG_CARD)
-        status_row.pack(fill=tk.X, pady=(0, 6))
-        self.port_status_label = tk.Label(
-            status_row,
-            text="Current port: Not connected",
-            font=FONT_SMALL_BOLD,
-            fg=FG_ACCENT,
-            bg=BG_CARD,
-            anchor='w',
-        )
-        self.port_status_label.pack(side='left', fill=tk.X, expand=True)
-
-        cleanup_btn = self._make_btn(
-            status_row, "Cleanup com0com Ports", self.cleanup_virtual_ports,
-            kind="secondary", font=FONT_SMALL, padx=8, pady=2
-        )
-        cleanup_btn.pack(side='right')
-
-        virtual_row = tk.Frame(port_frame, bg=BG_CARD)
-        virtual_row.pack(fill=tk.X, pady=2)
-        tk.Radiobutton(
-            virtual_row,
-            text="Use virtual CNG1 pair (com0com automatic pairing)",
-            variable=self.port_mode,
-            value='cng',
-            font=FONT_UI,
-            bg=BG_CARD,
-            activebackground=BG_CARD,
-            command=self.on_port_mode_change,
-        ).pack(side='left', anchor='w')
-
-        existing_row = tk.Frame(port_frame, bg=BG_CARD)
-        existing_row.pack(fill=tk.X, pady=(4, 2))
-        tk.Radiobutton(
-            existing_row,
-            text="Use existing physical/virtual COM port:",
-            variable=self.port_mode,
-            value='existing',
-            font=FONT_UI,
-            bg=BG_CARD,
-            activebackground=BG_CARD,
-            command=self.on_port_mode_change,
-        ).pack(side='left', anchor='w')
-
-        refresh_btn = self._make_btn(
-            existing_row, "Refresh", self.refresh_ports,
-            kind="secondary", font=FONT_SMALL, padx=8, pady=1
-        )
-        refresh_btn.pack(side='right')
-
-        self.combobox = ttk.Combobox(
-            existing_row, values=[], textvariable=self.selected_com,
-            state='disabled', width=14, font=FONT_UI
-        )
-        self.combobox.pack(side='right', padx=6)
-        self.on_port_mode_change()
-
-    def _build_policy_settings(self, parent):
-        policy_frame = self._make_card(parent, "Serial Framing & Baud Rate Policy", padx=10, pady=6)
-        policy_frame.pack(fill=tk.X, pady=(0, 8))
-
-        mode_row = tk.Frame(policy_frame, bg=BG_CARD)
-        mode_row.pack(fill=tk.X, pady=(0, 6))
-        tk.Label(mode_row, text="Policy Mode:", font=FONT_UI_BOLD, bg=BG_CARD, fg=FG_PRIMARY).pack(side='left', padx=(0, 8))
-        tk.Radiobutton(
-            mode_row, text="Whitelist (Dynamic RFC2217)", variable=self.com_setting_policy,
-            value='whitelist', font=FONT_UI, bg=BG_CARD, activebackground=BG_CARD,
-            command=self.update_settings_window
-        ).pack(side='left', padx=4)
-        tk.Radiobutton(
-            mode_row, text="Force Fixed Framing", variable=self.com_setting_policy,
-            value='force', font=FONT_UI, bg=BG_CARD, activebackground=BG_CARD,
-            command=self.update_settings_window
-        ).pack(side='left', padx=10)
-
-        # Force mode sub-frame
-        self.force_frame = tk.LabelFrame(
-            policy_frame, text=" Forced Serial Parameters ", font=FONT_SMALL_BOLD,
-            bg=BG_CARD, fg=FG_SECONDARY, padx=8, pady=6
-        )
-
-        f_grid = tk.Frame(self.force_frame, bg=BG_CARD)
-        f_grid.pack(fill=tk.X)
-
-        tk.Label(f_grid, text="Force Baud:", font=FONT_UI, bg=BG_CARD, width=12, anchor='w').grid(row=0, column=0, pady=3, sticky='w')
-        self.force_baud_entry = tk.Entry(f_grid, textvariable=self.force_baud_var, width=14, font=FONT_UI, bg=BG_INPUT)
-        self.force_baud_entry.grid(row=0, column=1, padx=6, pady=3, sticky='w')
-
-        tk.Label(f_grid, text="Parity:", font=FONT_UI, bg=BG_CARD, width=10, anchor='w').grid(row=0, column=2, padx=(12, 0), pady=3, sticky='w')
-        self.parity_menu = ttk.Combobox(f_grid, values=['None', 'Even', 'Odd'], textvariable=self.com_parity_option, state='readonly', width=12, font=FONT_UI)
-        self.parity_menu.grid(row=0, column=3, padx=6, pady=3, sticky='w')
-
-        tk.Label(f_grid, text="Data Bits:", font=FONT_UI, bg=BG_CARD, width=12, anchor='w').grid(row=1, column=0, pady=3, sticky='w')
-        self.bytesize_menu = ttk.Combobox(f_grid, values=['5', '6', '7', '8'], textvariable=self.com_bytesize_option, state='readonly', width=12, font=FONT_UI)
-        self.bytesize_menu.grid(row=1, column=1, padx=6, pady=3, sticky='w')
-
-        tk.Label(f_grid, text="Stop Bits:", font=FONT_UI, bg=BG_CARD, width=10, anchor='w').grid(row=1, column=2, padx=(12, 0), pady=3, sticky='w')
-        self.stopbits_menu = ttk.Combobox(f_grid, values=['1', '2'], textvariable=self.com_stopbits_option, state='readonly', width=12, font=FONT_UI)
-        self.stopbits_menu.grid(row=1, column=3, padx=6, pady=3, sticky='w')
-
-        # Whitelist mode sub-frame
-        self.whitelist_frame = tk.Frame(policy_frame, bg=BG_CARD)
-
-        wl_top = tk.Frame(self.whitelist_frame, bg=BG_CARD)
-        wl_top.pack(fill=tk.X, pady=2)
-
-        parity_wl = tk.LabelFrame(wl_top, text=" Allowed Parity ", font=FONT_SMALL_BOLD, bg=BG_CARD, fg=FG_SECONDARY, padx=6, pady=3)
-        parity_wl.pack(side='left', fill=tk.X, expand=True, padx=(0, 4))
-        for option in ['None', 'Even', 'Odd']:
-            tk.Checkbutton(
-                parity_wl, text=option, variable=self.whitelist_parity_vars[option],
-                font=FONT_SMALL, bg=BG_CARD, activebackground=BG_CARD, command=self.update_settings_window
-            ).pack(side='left', padx=3)
-
-        stops_wl = tk.LabelFrame(wl_top, text=" Allowed Stop Bits ", font=FONT_SMALL_BOLD, bg=BG_CARD, fg=FG_SECONDARY, padx=6, pady=3)
-        stops_wl.pack(side='left', fill=tk.X, expand=True, padx=(4, 0))
-        for value in ['1', '2']:
-            tk.Checkbutton(
-                stops_wl, text=value, variable=self.whitelist_stopbits_vars[value],
-                font=FONT_SMALL, bg=BG_CARD, activebackground=BG_CARD, command=self.update_settings_window
-            ).pack(side='left', padx=4)
-
-        bytesize_wl = tk.LabelFrame(self.whitelist_frame, text=" Allowed Data Bits (Bytesize) ", font=FONT_SMALL_BOLD, bg=BG_CARD, fg=FG_SECONDARY, padx=6, pady=3)
-        bytesize_wl.pack(fill=tk.X, pady=4)
-        for value in ['5', '6', '7', '8']:
-            tk.Checkbutton(
-                bytesize_wl, text=f"{value}-bit", variable=self.whitelist_bytesize_vars[value],
-                font=FONT_SMALL, bg=BG_CARD, activebackground=BG_CARD, command=self.update_settings_window
-            ).pack(side='left', padx=8)
-
-        baud_frame = tk.LabelFrame(self.whitelist_frame, text=" Allowed Baud Rate Range & Default ", font=FONT_SMALL_BOLD, bg=BG_CARD, fg=FG_SECONDARY, padx=8, pady=5)
-        baud_frame.pack(fill=tk.X, pady=(2, 0))
-        tk.Label(baud_frame, text="Min Baud:", font=FONT_SMALL, bg=BG_CARD).pack(side='left')
-        self.baud_min_entry = tk.Entry(baud_frame, textvariable=self.baud_min_var, width=8, font=FONT_UI, bg=BG_INPUT)
-        self.baud_min_entry.pack(side='left', padx=(4, 8))
-        tk.Label(baud_frame, text="Max Baud:", font=FONT_SMALL, bg=BG_CARD).pack(side='left')
-        self.baud_max_entry = tk.Entry(baud_frame, textvariable=self.baud_max_var, width=8, font=FONT_UI, bg=BG_INPUT)
-        self.baud_max_entry.pack(side='left', padx=(4, 12))
-        tk.Label(baud_frame, text="Default:", font=FONT_SMALL, bg=BG_CARD).pack(side='left')
-        self.whitelist_default_baud_entry = tk.Entry(baud_frame, textvariable=self.whitelist_default_baud_var, width=8, font=FONT_UI, bg=BG_INPUT)
-        self.whitelist_default_baud_entry.pack(side='left', padx=(4, 0))
-
-    def _build_logging_settings(self, parent):
-        log_frame = self._make_card(parent, "Diagnostic File Logging", padx=10, pady=6)
-        log_frame.pack(fill=tk.X, pady=(0, 4))
-
-        row1 = tk.Frame(log_frame, bg=BG_CARD)
-        row1.pack(fill=tk.X, pady=2)
-        tk.Checkbutton(
-            row1, text="Enable continuous session logging to disk",
-            variable=self.file_logging_var, font=FONT_UI, bg=BG_CARD, activebackground=BG_CARD,
-            command=self.toggle_file_logging
-        ).pack(side='left')
-
-        browse_btn = self._make_btn(
-            row1, "Choose Log File...", self.browse_log_file,
-            kind="secondary", font=FONT_SMALL, padx=8, pady=2
-        )
-        browse_btn.pack(side='right')
-
-        row2 = tk.Frame(log_frame, bg=BG_CARD)
-        row2.pack(fill=tk.X, pady=(2, 0))
-        tk.Label(row2, text="Active File:", font=FONT_SMALL, fg=FG_SECONDARY, bg=BG_CARD).pack(side='left')
-        self.log_file_label = tk.Label(
-            row2, text=self.log_file_path or "No file selected",
-            font=FONT_SMALL_BOLD, fg=FG_ACCENT, bg=BG_CARD, anchor='w'
-        )
-        self.log_file_label.pack(side='left', padx=6, fill=tk.X, expand=True)
-
-    def _build_esp_wifi_settings(self, parent):
-        # 1. Target Host & Discovery
-        host_frame = self._make_card(parent, "ESP Address & Discovery", padx=8, pady=5)
-        host_frame.pack(fill=tk.X, pady=(0, 6))
-
-        h_row = tk.Frame(host_frame, bg=BG_CARD)
-        h_row.pack(fill=tk.X, pady=2)
-        tk.Label(h_row, text="Target IP / Host:", font=FONT_UI, bg=BG_CARD).pack(side='left')
-        self.esp_host_entry = tk.Entry(h_row, textvariable=self.esp_host_var, width=16, font=FONT_MONO_BOLD, bg=BG_INPUT)
-        self.esp_host_entry.pack(side='left', padx=6)
-
-        read_btn = self._make_btn(h_row, "Query ESP", self.query_esp_settings, kind="secondary", font=FONT_SMALL_BOLD, padx=8, pady=2)
-        read_btn.pack(side='right', padx=2)
-
-        discover_btn = self._make_btn(h_row, "Discover ESP", self.discover_esp_bridge, kind="primary", font=FONT_SMALL_BOLD, padx=8, pady=2)
-        discover_btn.pack(side='right', padx=4)
-
-        h_row2 = tk.Frame(host_frame, bg=BG_CARD)
-        h_row2.pack(fill=tk.X, pady=(2, 0))
-        tk.Checkbutton(
-            h_row2, text="Auto-discover ESP IP on Start & Reconnect",
-            variable=self.esp_auto_discover_var, font=FONT_SMALL, bg=BG_CARD, activebackground=BG_CARD
-        ).pack(side='left')
-
-        # 2. Operating Mode
-        mode_frame = self._make_card(parent, "Wi-Fi Operating Mode", padx=8, pady=5)
-        mode_frame.pack(fill=tk.X, pady=(0, 6))
-
-        m_row = tk.Frame(mode_frame, bg=BG_CARD)
-        m_row.pack(fill=tk.X, pady=2)
-        tk.Radiobutton(
-            m_row, text="SoftAP (ESP Creates Hotspot)", variable=self.esp_wifi_mode_var,
-            value='AP', font=FONT_UI, bg=BG_CARD, activebackground=BG_CARD, command=self.on_esp_mode_change
-        ).pack(side='left', padx=4)
-        tk.Radiobutton(
-            m_row, text="Station (ESP Joins Router/Hotspot)", variable=self.esp_wifi_mode_var,
-            value='STA', font=FONT_UI, bg=BG_CARD, activebackground=BG_CARD, command=self.on_esp_mode_change
-        ).pack(side='left', padx=10)
-
-        # 2a. SoftAP settings sub-frame
-        self.ap_frame = tk.LabelFrame(
-            mode_frame, text=" SoftAP Hotspot Parameters ", font=FONT_SMALL_BOLD,
-            bg=BG_CARD, fg=FG_SECONDARY, padx=6, pady=4
-        )
-        self.ap_frame.pack(fill=tk.X, pady=4)
-
-        ap_row1 = tk.Frame(self.ap_frame, bg=BG_CARD, pady=2)
-        ap_row1.pack(fill=tk.X)
-        tk.Label(ap_row1, text="SSID:", width=12, anchor='w', font=FONT_UI, bg=BG_CARD).pack(side='left')
-        tk.Entry(ap_row1, textvariable=self.esp_ap_ssid_var, width=26, font=FONT_UI, bg=BG_INPUT).pack(side='left', padx=4)
-
-        ap_row2 = tk.Frame(self.ap_frame, bg=BG_CARD, pady=2)
-        ap_row2.pack(fill=tk.X)
-        tk.Label(ap_row2, text="Password:", width=12, anchor='w', font=FONT_UI, bg=BG_CARD).pack(side='left')
-        tk.Entry(ap_row2, textvariable=self.esp_ap_pass_var, width=26, font=FONT_UI, bg=BG_INPUT).pack(side='left', padx=4)
-
-        ap_row3 = tk.Frame(self.ap_frame, bg=BG_CARD, pady=2)
-        ap_row3.pack(fill=tk.X)
-        tk.Label(ap_row3, text="RF Channel:", width=12, anchor='w', font=FONT_UI, bg=BG_CARD).pack(side='left')
-        self.ap_channel_combo = ttk.Combobox(
-            ap_row3,
-            values=[str(ch) for ch in range(1, 14)],
-            textvariable=self.esp_ap_channel_var,
-            width=24,
-            state='readonly',
-            font=FONT_UI,
-        )
-        self.ap_channel_combo.pack(side='left', padx=4)
-
-        # 2b. STA settings sub-frame
-        self.sta_frame = tk.LabelFrame(
-            mode_frame, text=" Station (STA) Parameters ", font=FONT_SMALL_BOLD,
-            bg=BG_CARD, fg=FG_SECONDARY, padx=6, pady=4
-        )
-
-        sta_row1 = tk.Frame(self.sta_frame, bg=BG_CARD, pady=2)
-        sta_row1.pack(fill=tk.X)
-        tk.Label(sta_row1, text="Router SSID:", width=12, anchor='w', font=FONT_UI, bg=BG_CARD).pack(side='left')
-        self.sta_ssid_combo = ttk.Combobox(sta_row1, textvariable=self.esp_sta_ssid_var, width=36, font=FONT_UI)
-        self.sta_ssid_combo.pack(side='left', padx=4)
-        self.sta_ssid_combo.bind('<<ComboboxSelected>>', self._on_sta_ssid_selected)
-
-        # Note: Avoid non-BMP emoji (U+1F50D) so Tcl/Tk on Windows does not freeze scanning system fonts
-        self.scan_wifi_btn = self._make_btn(
-            sta_row1, "Scan Networks", self.scan_wifi_networks,
-            kind="primary", font=FONT_SMALL_BOLD, padx=8, pady=2
-        )
-        self.scan_wifi_btn.pack(side='right', padx=2)
-
-        sta_row2 = tk.Frame(self.sta_frame, bg=BG_CARD, pady=2)
-        sta_row2.pack(fill=tk.X)
-        tk.Label(sta_row2, text="Password:", width=12, anchor='w', font=FONT_UI, bg=BG_CARD).pack(side='left')
-        tk.Entry(sta_row2, textvariable=self.esp_sta_pass_var, width=26, font=FONT_UI, bg=BG_INPUT).pack(side='left', padx=4)
-
-        sta_row3 = tk.Frame(self.sta_frame, bg=BG_CARD, pady=2)
-        sta_row3.pack(fill=tk.X)
-        tk.Label(sta_row3, text="Static IP:", width=12, anchor='w', font=FONT_UI, bg=BG_CARD).pack(side='left')
-        tk.Entry(sta_row3, textvariable=self.esp_sta_ip_var, width=26, font=FONT_UI, bg=BG_INPUT).pack(side='left', padx=4)
-        tk.Label(sta_row3, text="(use DHCP or IP)", font=FONT_SMALL, fg=FG_SECONDARY, bg=BG_CARD).pack(side='left', padx=4)
-
-        sta_note = tk.Label(
-            self.sta_frame,
-            text="* Fail-safe: ESP falls back to SoftAP (ESP-01S_Bridge) if router is unreachable for 20s.",
-            font=FONT_SMALL_ITALIC, fg=FG_ACCENT, bg=BG_CARD
-        )
-        sta_note.pack(anchor='w', pady=(2, 2))
-
-        # 3. PHY & RF Power Settings
-        phy_frame = self._make_card(parent, "PHY Mode & RF Power", padx=8, pady=5)
-        phy_frame.pack(fill=tk.X, pady=(0, 6))
-
-        p_row1 = tk.Frame(phy_frame, bg=BG_CARD, pady=2)
-        p_row1.pack(fill=tk.X)
-        tk.Label(p_row1, text="PHY Mode:", width=12, anchor='w', font=FONT_UI, bg=BG_CARD).pack(side='left')
-        phy_combo = ttk.Combobox(p_row1, values=[
-            '11N (802.11n - Lowest Latency)',
-            '11G (802.11g - 54 Mbps)',
-            '11B (802.11b - Long Range)'
-        ], textvariable=self.esp_phy_mode_var, width=32, state='readonly', font=FONT_UI)
-        phy_combo.pack(side='left', padx=4)
-
-        p_row2 = tk.Frame(phy_frame, bg=BG_CARD, pady=2)
-        p_row2.pack(fill=tk.X)
-        tk.Label(p_row2, text="RF TX Power:", width=12, anchor='w', font=FONT_UI, bg=BG_CARD).pack(side='left')
-        pwr_combo = ttk.Combobox(p_row2, values=[
-            '20.5 dBm (Max SNR - 82)',
-            '17.0 dBm (High - 68)',
-            '13.0 dBm (Medium - 52)',
-            '10.0 dBm (Low - 40)'
-        ], textvariable=self.esp_tx_power_var, width=32, state='readonly', font=FONT_UI)
-        pwr_combo.pack(side='left', padx=4)
-
-        btn_row = tk.Frame(phy_frame, bg=BG_CARD, pady=4)
-        btn_row.pack(fill=tk.X, pady=(4, 0))
-        apply_btn = self._make_btn(
-            btn_row, "Apply to ESP & Reboot", self.apply_esp_settings,
-            kind="primary", font=FONT_UI_BOLD, padx=12, pady=3
-        )
-        apply_btn.pack(side='left')
-
-        reset_btn = self._make_btn(
-            btn_row, "Factory Reset ESP", self.factory_reset_esp,
-            kind="danger", font=FONT_SMALL_BOLD, padx=10, pady=3
-        )
-        reset_btn.pack(side='right')
-
-        # 4. Over-The-Air (OTA) Firmware Flashing
-        ota_frame = self._make_card(parent, "Wireless Firmware Update (OTA)", padx=8, pady=5)
-        ota_frame.pack(fill=tk.X, pady=(0, 2))
-
-        ota_row1 = tk.Frame(ota_frame, bg=BG_CARD, pady=2)
-        ota_row1.pack(fill=tk.X)
-
-        self.ota_reset_btn = self._make_btn(
-            ota_row1, "Use Embedded", self.reset_ota_to_embedded,
-            kind="secondary", font=FONT_SMALL, padx=6, pady=1
-        )
-        self.ota_reset_btn.pack(side='right', padx=(2, 0))
-
-        self.ota_select_btn = self._make_btn(
-            ota_row1, "Select .bin...", self.select_ota_file,
-            kind="secondary", font=FONT_SMALL, padx=6, pady=1
-        )
-        self.ota_select_btn.pack(side='right', padx=2)
-
-        self.ota_file_label = tk.Label(
-            ota_row1, text=self._get_ota_display_name(),
-            font=FONT_SMALL_BOLD, fg=FG_ACCENT, bg=BG_CARD, anchor='w'
-        )
-        self.ota_file_label.pack(side='left', fill=tk.X, expand=True, padx=(2, 4))
-
-        ota_row2 = tk.Frame(ota_frame, bg=BG_CARD, pady=2)
-        ota_row2.pack(fill=tk.X)
-        self.ota_progress = ttk.Progressbar(ota_row2, orient='horizontal', mode='determinate')
-        self.ota_progress.pack(side='left', fill=tk.X, expand=True, padx=(2, 4))
-        self.ota_status_lbl = tk.Label(
-            ota_row2, textvariable=self.ota_status_var,
-            font=FONT_SMALL, fg=FG_SECONDARY, bg=BG_CARD, width=18, anchor='e'
-        )
-        self.ota_status_lbl.pack(side='right', padx=(0, 2))
-
-        ota_row3 = tk.Frame(ota_frame, bg=BG_CARD, pady=2)
-        ota_row3.pack(fill=tk.X, pady=(2, 2))
-        self.ota_flash_btn = self._make_btn(
-            ota_row3, "Upload Firmware Over-The-Air (OTA)", self.start_ota_upload,
-            kind="primary", font=FONT_UI_BOLD, padx=12, pady=3
-        )
-        self.ota_flash_btn.pack(fill=tk.X)
-
-        self.on_esp_mode_change()
-
-    def _get_ota_display_name(self):
-        if self.ota_is_embedded_var.get():
-            emb = get_embedded_firmware_path()
-            if emb and os.path.exists(emb):
-                size_kb = os.path.getsize(emb) // 1024
-                return f"Embedded v{APP_VERSION} ({size_kb} KB)"
-            return f"Embedded v{APP_VERSION}"
-        custom_path = self.ota_firmware_path_var.get()
-        if custom_path:
-            return os.path.basename(custom_path)
-        return "No file selected"
-
-    def select_ota_file(self):
-        file_path = filedialog.askopenfilename(
-            title="Select ESP Firmware Binary",
-            filetypes=[("ESP Firmware Binary", "*.bin"), ("All Files", "*.*")]
-        )
-        if file_path:
-            self.ota_firmware_path_var.set(file_path)
-            self.ota_is_embedded_var.set(False)
-            if hasattr(self, 'ota_file_label'):
-                self.ota_file_label.config(text=self._get_ota_display_name(), fg=FG_PRIMARY)
-            self.logger.info(f"Selected custom OTA firmware: {file_path}", extra={"category": log_helpers.SYS})
-
-    def reset_ota_to_embedded(self):
-        self.ota_is_embedded_var.set(True)
-        self.ota_firmware_path_var.set("")
-        if hasattr(self, 'ota_file_label'):
-            self.ota_file_label.config(text=self._get_ota_display_name(), fg=FG_ACCENT)
-        self.logger.info("Reset OTA firmware to embedded default.", extra={"category": log_helpers.SYS})
-
-    def start_ota_upload(self):
-        host = self.esp_host_var.get().strip() or '192.168.4.1'
-
-        if self.ota_is_embedded_var.get():
-            fw_path = get_embedded_firmware_path()
-            if not fw_path or not os.path.isfile(fw_path):
-                messagebox.showerror("OTA Error", "Embedded firmware.bin not found!")
-                return
-        else:
-            fw_path = self.ota_firmware_path_var.get()
-            if not fw_path or not os.path.isfile(fw_path):
-                messagebox.showerror("OTA Error", "Please select a valid .bin firmware file!")
-                return
-
-        fw_size_kb = os.path.getsize(fw_path) // 1024
-        source_name = "embedded firmware" if self.ota_is_embedded_var.get() else os.path.basename(fw_path)
-
-        if not messagebox.askyesno(
-            "Confirm OTA Firmware Update",
-            f"Flash ESP at {host} with {source_name} ({fw_size_kb} KB) over Wi-Fi?\n\n"
-            "• Active serial traffic will be paused during flashing.\n"
-            "• EEPROM settings will be erased to clean defaults to avoid corruption.\n"
-            "• ESP will automatically reboot when complete."
-        ):
-            return
-
-        if self.engine:
-            self.logger.info("Stopping active serial bridge to dedicate Port 24 to OTA...", extra={"category": log_helpers.SYS})
-            self._stop_bridge()
-
-        self.ota_flash_btn.config(state='disabled')
-        if hasattr(self, 'ota_select_btn'):
-            self.ota_select_btn.config(state='disabled')
-        if hasattr(self, 'ota_reset_btn'):
-            self.ota_reset_btn.config(state='disabled')
-        self.ota_progress['value'] = 0
-        self.ota_status_var.set("Connecting...")
-
-        def _progress_cb(sent, total):
-            pct = int((sent / total) * 100)
-            def _update():
-                self.ota_progress['value'] = pct
-                self.ota_status_var.set(f"{pct}% ({sent // 1024}/{total // 1024} KB)")
-            self.root.after(0, _update)
-
-        def _do_ota():
-            self.logger.info(f"Starting wireless OTA flash to {host}:24 ({source_name}, {fw_size_kb} KB)...",
-                             extra={"category": log_helpers.SYS})
-            success, msg = ota_upload_firmware(host, fw_path, progress_callback=_progress_cb)
-
-            def _done():
-                self.ota_flash_btn.config(state='normal')
-                if hasattr(self, 'ota_select_btn'):
-                    self.ota_select_btn.config(state='normal')
-                if hasattr(self, 'ota_reset_btn'):
-                    self.ota_reset_btn.config(state='normal')
-
-                if success:
-                    self.ota_progress['value'] = 100
-                    self.ota_status_var.set("Complete! Bridge auto-starting...")
-                    self.logger.info(f"OTA SUCCESS: {msg} (EEPROM wiped to defaults)", extra={"category": log_helpers.SYS})
-                    self.logger.info("Firmware update complete. Auto-starting bridge in 2 seconds...", extra={"category": log_helpers.SYS})
-                    self._auto_restart_bridge_after_ota(host)
-                else:
-                    self.ota_status_var.set("Failed")
-                    self.logger.error(f"OTA FAILED: {msg}", extra={"category": log_helpers.ERR})
-                    messagebox.showerror("OTA Failed", f"Firmware upload failed:\n\n{msg}")
-
-            self.root.after(0, _done)
-
-        threading.Thread(target=_do_ota, daemon=True).start()
-
-    def _auto_restart_bridge_after_ota(self, host=None):
-        def _wait_and_start():
-            self.logger.info("Waiting 2.0s for ESP reboot...", extra={"category": log_helpers.SYS})
-            time.sleep(2.0)
-
-            def _do_start():
-                if not self.engine:
-                    if not self.mapped_port:
-                        if self.port_mode.get() == 'cng':
-                            try:
-                                n, port, created = port_manager.ensure_cng_port()
-                                if n and port:
-                                    self.pair_id = n
-                                    self.mapped_port = r'\\.\CNG1'
-                                    self.created_cng = created
-                                    self.use_com0com = True
-                                    self.connected_to_com = True
-                                    self.connect_btn.config(text="Disconnect COM", bg=ACCENT_AMBER, activebackground=ACCENT_AMBER_ACTIVE)
-                                    self.port_info.config(text=f"Port: {port} ⇄ CNG1 (Ready — Start bridge to use)")
-                                    self.logger.info(f"System Ready. CNCB{n} mapped to {port}", extra={"category": log_helpers.PORT})
-                                    self.update_settings_window()
-                            except Exception as e:
-                                self.logger.error(f"Auto-connect CNG1 error: {e}", extra={"category": log_helpers.ERR})
-                    if self.mapped_port:
-                        self.logger.info("Auto-starting bridge now...", extra={"category": log_helpers.SYS})
-                        self._start_bridge()
-                    else:
-                        self.logger.warning("Could not auto-start bridge: No COM port selected/connected.", extra={"category": log_helpers.WARN})
-
-            self.root.after(0, _do_start)
-
-        threading.Thread(target=_wait_and_start, daemon=True).start()
-
-    def on_esp_mode_change(self):
-        if not hasattr(self, 'ap_frame') or not hasattr(self, 'sta_frame'):
-            return
-        mode = self.esp_wifi_mode_var.get()
-        if mode == 'STA':
-            self.ap_frame.pack_forget()
-            self.sta_frame.pack(fill=tk.X, pady=4)
-        else:
-            self.sta_frame.pack_forget()
-            self.ap_frame.pack(fill=tk.X, pady=4)
-
-    def _on_sta_ssid_selected(self, event=None):
-        val = self.esp_sta_ssid_var.get()
-        if hasattr(self, '_scanned_ssids_map') and val in self._scanned_ssids_map:
-            self.esp_sta_ssid_var.set(self._scanned_ssids_map[val])
-        elif "  (" in val:
-            raw_ssid = val.split("  (")[0].strip()
-            self.esp_sta_ssid_var.set(raw_ssid)
-
-    def scan_wifi_networks(self):
-        host = self.esp_host_var.get().strip() or '192.168.4.1'
-
-        if hasattr(self, 'scan_wifi_btn') and self.scan_wifi_btn.winfo_exists():
-            self.scan_wifi_btn.config(state='disabled', text="Scanning...")
-
-        def _do_scan():
-            self.logger.info(f"Scanning 2.4GHz Wi-Fi networks via ESP ({host}:24)...",
-                             extra={"category": log_helpers.SYS})
-            try:
-                if self.engine and self.engine.is_connected():
-                    networks = self.engine.scan_networks(timeout=8.0)
-                else:
-                    networks = scan_esp_networks(host, timeout=8.0)
-            except Exception as e:
-                self.logger.error(f"Scan error: {e}", extra={"category": log_helpers.ERR})
-                networks = []
-
-            def _update_ui():
-                if hasattr(self, 'scan_wifi_btn') and self.scan_wifi_btn.winfo_exists():
-                    self.scan_wifi_btn.config(state='normal', text="Scan Networks")
-
-                if not hasattr(self, 'sta_ssid_combo') or not self.sta_ssid_combo.winfo_exists():
-                    return
-
-                if not networks:
-                    self.logger.warning("No Wi-Fi networks found or ESP scan timed out.",
-                                        extra={"category": log_helpers.WARN})
-                    return
-
-                self._scanned_ssids_map = {}
-                display_list = []
-                for net in networks:
-                    ssid = net.get('ssid', '')
-                    if not ssid:
-                        continue
-                    rssi = net.get('rssi', -100)
-                    auth = net.get('auth', 'UNKNOWN')
-                    display_str = f"{ssid}  ({rssi} dBm, {auth})"
-                    self._scanned_ssids_map[display_str] = ssid
-                    display_list.append(display_str)
-
-                self.sta_ssid_combo['values'] = display_list
-                self.logger.info(f"Discovered {len(display_list)} 2.4GHz Wi-Fi networks. Select from Router SSID dropdown.",
-                                 extra={"category": log_helpers.SYS})
-
-            self.root.after(0, _update_ui)
-
-        threading.Thread(target=_do_scan, daemon=True).start()
-
-    def discover_esp_bridge(self):
-        def _do_discover():
-            self.logger.info("Broadcasting UDP discovery beacon (port 2424)...", extra={"category": log_helpers.SYS})
-            bridges = discover_esp(timeout=1.5)
-            if bridges:
-                found_ip = bridges[0].get('ip')
-                mac = bridges[0].get('mac', 'N/A')
-                mode = bridges[0].get('mode', 'UNKNOWN')
-                phy = bridges[0].get('phy', '11N')
-                ver = bridges[0].get('ver', '5.0')
-                self.logger.info(
-                    f"Discovered ESP Bridge v{ver} at {found_ip} (MAC: {mac}, Mode: {mode}, PHY: {phy})",
-                    extra={"category": log_helpers.SYS}
-                )
-                if found_ip:
-                    self.root.after(0, lambda ip=found_ip: self.esp_host_var.set(ip))
-            else:
-                self.logger.warning("No ESP bridge responded to UDP discovery broadcast", extra={"category": log_helpers.WARN})
-
-        threading.Thread(target=_do_discover, daemon=True).start()
-
-    def query_esp_settings(self):
-        def _do_query():
-            host = self.esp_host_var.get().strip() or '192.168.4.1'
-            self.logger.info(f"Querying ESP system & configuration from {host}:24...", extra={"category": log_helpers.SYS})
-
-            def _send_cmd(cmd, expect_prefix=None):
-                if self.engine and self.engine.is_connected():
-                    return self.engine.send_control_command(cmd, expect_prefix=expect_prefix, timeout=3.0)
-                else:
-                    return send_esp_control_command(host, cmd, timeout=3.0)
-
-            try:
-                reply = _send_cmd("QUERY", expect_prefix=("+STATUS", "+QUERY"))
-            except Exception as e:
-                reply = f"ERR {e}"
-
-            if reply and reply.startswith(("+STATUS:", "+QUERY:")):
-                report, cfg = format_esp_status_report(reply, app_version=APP_VERSION, default_ip=host)
-                self._handle_esp_status(cfg)
-                self.logger.info(report, extra={"category": log_helpers.SYS})
-            else:
-                self.logger.error(f"Failed to query ESP configuration: {reply}", extra={"category": log_helpers.ERR})
-
-        threading.Thread(target=_do_query, daemon=True).start()
-
-    def _handle_esp_status(self, cfg):
-        def _update_ui():
-            esp_ver = cfg.get('VER', 'Unknown')
-            self.esp_firmware_ver_var.set(esp_ver)
-            mode = cfg.get('MODE', 'AP').upper()
-            is_fallback = (cfg.get('FALLBACK') == '1' or mode == 'FALLBACK_AP')
-            if is_fallback:
-                self.esp_wifi_mode_var.set('STA')
-                self.logger.warning("ESP is currently running in SoftAP Fallback mode (router connection timed out).",
-                                    extra={"category": log_helpers.WARN})
-            elif mode in ('AP', 'STA'):
-                self.esp_wifi_mode_var.set(mode)
-
-            phy = cfg.get('PHY', '11N').upper()
-            for val in ['11N (802.11n - Lowest Latency)', '11G (802.11g - 54 Mbps)', '11B (802.11b - Long Range)']:
-                if phy in val:
-                    self.esp_phy_mode_var.set(val)
-                    break
-
-            power = cfg.get('POWER', '82')
-            for val in ['20.5 dBm (Max SNR - 82)', '17.0 dBm (High - 68)', '13.0 dBm (Medium - 52)', '10.0 dBm (Low - 40)']:
-                if power in val:
-                    self.esp_tx_power_var.set(val)
-                    break
-
-            ch = cfg.get('AP_CH') or cfg.get('CH')
-            if ch:
-                self.esp_ap_channel_var.set(ch)
-            if 'AP_SSID' in cfg:
-                self.esp_ap_ssid_var.set(cfg['AP_SSID'])
-            if 'AP_PASS' in cfg:
-                self.esp_ap_pass_var.set(cfg['AP_PASS'])
-            if 'STA_SSID' in cfg:
-                self.esp_sta_ssid_var.set(cfg['STA_SSID'])
-            if 'STA_PASS' in cfg:
-                self.esp_sta_pass_var.set(cfg['STA_PASS'])
-            if 'STA_IP' in cfg:
-                self.esp_sta_ip_var.set(cfg['STA_IP'])
-            if 'IP' in cfg and cfg['IP']:
-                self.esp_host_var.set(cfg['IP'])
-            self.on_esp_mode_change()
-
-        self.root.after(0, _update_ui)
-
-    def apply_esp_settings(self):
-        def _do_apply():
-            host = self.esp_host_var.get().strip() or '192.168.4.1'
-            self.logger.info(f"Applying settings to ESP ({host}:24)...", extra={"category": log_helpers.SYS})
-
-            def _send_cmd(cmd, expect_prefix="OK"):
-                try:
-                    if self.engine and self.engine.is_connected():
-                        return self.engine.send_control_command(cmd, expect_prefix=expect_prefix, timeout=3.0)
-                    else:
-                        return send_esp_control_command(host, cmd, timeout=3.0)
-                except Exception as e:
-                    return f"ERR {e}"
-
-            phy_raw = self.esp_phy_mode_var.get()
-            phy_code = '11N'
-            if '11B' in phy_raw:
-                phy_code = '11B'
-            elif '11G' in phy_raw:
-                phy_code = '11G'
-
-            pwr_raw = self.esp_tx_power_var.get()
-            pwr_val = '82'
-            for token in pwr_raw.replace('(', ' ').replace(')', ' ').split():
-                if token.isdigit():
-                    pwr_val = token
-                    break
-
-            phy_cmd = f"SET_PHY {phy_code} {pwr_val}"
-            res1 = _send_cmd(phy_cmd)
-            self.logger.info(f"Set PHY: {res1}", extra={"category": log_helpers.SYS})
-
-            mode = self.esp_wifi_mode_var.get()
-            if mode == 'STA':
-                ssid = self.esp_sta_ssid_var.get().strip()
-                password = self.esp_sta_pass_var.get().strip() or 'NONE'
-                ip_val = self.esp_sta_ip_var.get().strip() or 'DHCP'
-                if not ssid:
-                    self.logger.error("STA SSID cannot be empty!", extra={"category": log_helpers.ERR})
-                    return
-                if hasattr(self, '_scanned_ssids_map') and ssid in self._scanned_ssids_map:
-                    ssid = self._scanned_ssids_map[ssid]
-                elif "  (" in ssid:
-                    ssid = ssid.split("  (")[0].strip()
-
-                ssid_clean = ssid.replace('"', '')
-                pass_clean = password.replace('"', '')
-                sta_cmd = f'SET_STA_CFG "{ssid_clean}" "{pass_clean}" "{ip_val}"'
-                res2 = _send_cmd(sta_cmd)
-                self.logger.info(f"Set STA Config: {res2}", extra={"category": log_helpers.SYS})
-
-                res3 = _send_cmd("SET_WIFI_MODE STA")
-                self.logger.info(f"Set Wi-Fi Mode STA: {res3}", extra={"category": log_helpers.SYS})
-            else:
-                ssid = self.esp_ap_ssid_var.get().strip() or 'ESP-01S_Bridge'
-                password = self.esp_ap_pass_var.get().strip() or 'NONE'
-                if password != 'NONE' and 0 < len(password) < 8:
-                    self.logger.error("SoftAP WPA2 password must be at least 8 characters (or empty/NONE for open network)!",
-                                      extra={"category": log_helpers.ERR})
-                    return
-                ch = self.esp_ap_channel_var.get().strip() or '11'
-                ssid_clean = ssid.replace('"', '')
-                pass_clean = password.replace('"', '')
-                ap_cmd = f'SET_AP_CFG "{ssid_clean}" "{pass_clean}" {ch}'
-                res2 = _send_cmd(ap_cmd)
-                self.logger.info(f"Set SoftAP Config: {res2}", extra={"category": log_helpers.SYS})
-
-                res3 = _send_cmd("SET_WIFI_MODE AP")
-                self.logger.info(f"Set Wi-Fi Mode AP: {res3}", extra={"category": log_helpers.SYS})
-
-            res4 = _send_cmd("SAVE_CONFIG")
-            self.logger.info(f"Save Config: {res4}", extra={"category": log_helpers.SYS})
-
-            res5 = _send_cmd("RESTART")
-            self.logger.info(f"Restarting ESP: {res5}", extra={"category": log_helpers.SYS})
-            self.logger.info("ESP is rebooting. If switching to STA mode, ensure your PC joins the same Wi-Fi router.", extra={"category": log_helpers.SYS})
-
-        threading.Thread(target=_do_apply, daemon=True).start()
-
-    def factory_reset_esp(self):
-        if not messagebox.askyesno("Factory Reset", "Are you sure you want to restore the ESP to factory default settings?"):
-            return
-
-        def _do_reset():
-            host = self.esp_host_var.get().strip() or '192.168.4.1'
-            self.logger.info(f"Sending FACTORY_RESET to ESP ({host}:24)...", extra={"category": log_helpers.SYS})
-            try:
-                if self.engine and self.engine.is_connected():
-                    res = self.engine.send_control_command("FACTORY_RESET", expect_prefix="OK")
-                else:
-                    res = send_esp_control_command(host, "FACTORY_RESET")
-            except Exception as e:
-                res = f"ERR {e}"
-            self.logger.info(f"Factory Reset response: {res}", extra={"category": log_helpers.SYS})
-
-        threading.Thread(target=_do_reset, daemon=True).start()
-
-    def close_settings_window(self):
-        if self.settings_window:
-            try:
-                if tk.Toplevel.winfo_exists(self.settings_window):
-                    self.settings_window.withdraw()
-            except Exception:
-                self.settings_window = None
+        self.settings_dialog.show()
+        self.settings_window = self.settings_dialog.win
+
+    def open_telemetry_graph(self):
+        if hasattr(self, 'telemetry_graph') and self.telemetry_graph:
+            self.telemetry_graph.show()
 
     def update_settings_window(self):
-        if not self.settings_window or not tk.Toplevel.winfo_exists(self.settings_window):
-            return
-
-        try:
-            if hasattr(self, 'port_status_label'):
-                if self.connected_to_com and self.mapped_port:
-                    self.port_status_label.config(text=f"Connected: {self.mapped_port}", fg=ACCENT_GREEN)
-                else:
-                    self.port_status_label.config(text="Current port: Not connected", fg=FG_ACCENT)
-            if hasattr(self, 'log_file_label'):
-                self.log_file_label.config(text=self.log_file_path or "No file selected")
-            if hasattr(self, 'parity_menu'):
-                self.parity_menu.set(self.com_parity_option.get())
-            if hasattr(self, 'bytesize_menu'):
-                self.bytesize_menu.set(self.com_bytesize_option.get())
-            if hasattr(self, 'stopbits_menu'):
-                self.stopbits_menu.set(self.com_stopbits_option.get())
-
-            if hasattr(self, 'force_baud_entry'):
-                val = self.force_baud_var.get() or '9600'
-                self.force_baud_entry.delete(0, tk.END)
-                self.force_baud_entry.insert(0, val)
-            if hasattr(self, 'baud_min_entry'):
-                val = self.baud_min_var.get() or '1200'
-                self.baud_min_entry.delete(0, tk.END)
-                self.baud_min_entry.insert(0, val)
-            if hasattr(self, 'baud_max_entry'):
-                val = self.baud_max_var.get() or '115200'
-                self.baud_max_entry.delete(0, tk.END)
-                self.baud_max_entry.insert(0, val)
-            if hasattr(self, 'whitelist_default_baud_entry'):
-                val = self.whitelist_default_baud_var.get() or '9600'
-                self.whitelist_default_baud_entry.delete(0, tk.END)
-                self.whitelist_default_baud_entry.insert(0, val)
-
-            policy_mode = self.com_setting_policy.get()
-            if hasattr(self, 'force_frame') and hasattr(self, 'whitelist_frame'):
-                if policy_mode == 'force':
-                    self.whitelist_frame.pack_forget()
-                    self.force_frame.pack(fill=tk.X, pady=2)
-                else:
-                    self.force_frame.pack_forget()
-                    self.whitelist_frame.pack(fill=tk.X, pady=2)
-
-            if hasattr(self, 'ap_frame') and hasattr(self, 'sta_frame'):
-                self.on_esp_mode_change()
-
-            self._sync_live_engine_settings()
-        except tk.TclError:
-            pass
+        self.settings_dialog.update_view()
 
     def _sync_live_engine_settings(self):
         if not self.engine or not hasattr(self.engine, 'update_settings'):
@@ -1569,40 +2378,128 @@ class TuningBridgeApp:
         except Exception as e:
             self.logger.debug(f"Live engine settings sync error: {e}")
 
-    # =========================================================================
-    # Logging & Telemetry Queue Processing
-    # =========================================================================
-
     def browse_log_file(self):
-        path = filedialog.asksaveasfilename(defaultextension='.log', filetypes=[('Log files', '*.log'), ('All files', '*.*')])
+        parent_win = (
+            self.settings_dialog.win
+            if hasattr(self, 'settings_dialog') and getattr(self.settings_dialog, 'win', None) and self.settings_dialog.win.winfo_exists()
+            else self.root
+        )
+        path = filedialog.asksaveasfilename(
+            defaultextension='.log',
+            filetypes=[('Log files', '*.log'), ('All files', '*.*')],
+            parent=parent_win,
+        )
+        if parent_win is not self.root and parent_win.winfo_exists():
+            parent_win.lift()
+            parent_win.focus_force()
         if path:
             self.log_file_path = path
             self.logger.info(f"Log file set to: {path}")
-            if hasattr(self, 'log_file_label'):
-                self.log_file_label.config(text=self.log_file_path)
+            if hasattr(self.settings_dialog, 'log_file_label'):
+                self.settings_dialog.log_file_label.config(text=self.log_file_path)
+            self.save_gui_settings()
             self.update_settings_window()
+
+    def _stop_async_file_logging(self):
+        if getattr(self, '_file_log_queue_handler', None):
+            try:
+                self.logger.removeHandler(self._file_log_queue_handler)
+            except Exception:
+                pass
+            self._file_log_queue_handler = None
+        if getattr(self, '_file_log_listener', None):
+            try:
+                self._file_log_listener.stop()
+            except Exception:
+                pass
+            self._file_log_listener = None
+        if self.file_handler:
+            try:
+                self.logger.removeHandler(self.file_handler)
+                self.file_handler.close()
+            except Exception:
+                pass
+            self.file_handler = None
 
     def toggle_file_logging(self):
         enabled = self.file_logging_var.get()
         if enabled and self.log_file_path:
             if not self.file_handler:
-                fh = logging.FileHandler(self.log_file_path, mode='a', encoding='utf-8')
-                fh.setFormatter(log_helpers.CategoryFormatter('%(message)s'))
-                self.logger.addHandler(fh)
-                self.file_handler = fh
-                self.logger.info(f"File logging enabled: {self.log_file_path}", extra={"category": log_helpers.SYS})
+                try:
+                    # Non-blocking QueueHandler -> QueueListener keeps slow-HDD disk writes off bridge I/O threads
+                    fh = logging.FileHandler(self.log_file_path, mode='a', encoding='utf-8')
+                    fh.setFormatter(log_helpers.CategoryFormatter('%(message)s'))
+                    log_q = queue.Queue(maxsize=4096)
+
+                    class _NonBlockingQueueHandler(logging.handlers.QueueHandler):
+                        def enqueue(self, record):
+                            try:
+                                self.queue.put_nowait(record)
+                            except queue.Full:
+                                pass
+
+                    qh = _NonBlockingQueueHandler(log_q)
+                    qh.addFilter(_CleanLogFilter(self))
+                    listener = logging.handlers.QueueListener(log_q, fh, respect_handler_level=False)
+                    listener.start()
+                    self.logger.addHandler(qh)
+                    self.file_handler = fh
+                    self._file_log_queue_handler = qh
+                    self._file_log_listener = listener
+                    self.logger.info(f"File logging enabled (async non-blocking): {self.log_file_path}", extra={"category": log_helpers.SYS})
+                except OSError as e:
+                    self.file_logging_var.set(False)
+                    self.logger.error(f"Could not open log file '{self.log_file_path}': {e}", extra={"category": log_helpers.ERR})
+                    messagebox.showerror("Log File Error", f"Could not open log file:\n{self.log_file_path}\n\n{e}")
         elif enabled and not self.log_file_path:
             messagebox.showwarning("Log file", "Please choose a log file path before enabling file logging.")
             self.file_logging_var.set(False)
         else:
-            if self.file_handler:
-                try:
-                    self.logger.removeHandler(self.file_handler)
-                    self.file_handler.close()
-                except Exception:
-                    pass
-                self.file_handler = None
+            self._stop_async_file_logging()
             self.logger.info("File logging disabled", extra={"category": log_helpers.SYS})
+
+    def toggle_verbose_logging(self):
+        enabled = bool(self.verbose_logging_var.get())
+        if self.engine is not None:
+            self.engine.verbose_logging = enabled
+        self.save_gui_settings()
+        self.logger.info(
+            "Verbose / Debug logging: ON" if enabled else "Verbose / Debug logging: OFF (clean log mode)",
+            extra={"category": log_helpers.SYS},
+        )
+
+    def _update_data_pause_btn_ui(self):
+        btn = getattr(self, 'data_pause_btn', None)
+        if btn is None:
+            return
+        try:
+            if not btn.winfo_exists():
+                return
+            if self.data_paused_var.get():
+                btn.config(
+                    text="Resume (Paused)",
+                    bg=ACCENT_AMBER,
+                    activebackground=ACCENT_AMBER_ACTIVE,
+                    fg="white",
+                    activeforeground="white",
+                )
+            else:
+                btn.config(
+                    text="Pause",
+                    bg=BTN_SLATE_BG,
+                    activebackground=BTN_SLATE_ACTIVE,
+                    fg=FG_PRIMARY,
+                    activeforeground=FG_PRIMARY,
+                )
+        except Exception:
+            pass
+
+    def toggle_data_pause(self):
+        paused = not bool(self.data_paused_var.get())
+        self.data_paused_var.set(paused)
+        if self.engine is not None:
+            self.engine.log_hex_traffic = not paused
+        self._update_data_pause_btn_ui()
 
     def clear_sys_log(self):
         try:
@@ -1622,15 +2519,53 @@ class TuningBridgeApp:
         except Exception:
             pass
 
-    def _on_engine_telemetry(self, tel: dict):
-        """Thread-safe callback storing the latest ULL-RUDP telemetry snapshot."""
-        self._latest_telemetry = tel
+    @staticmethod
+    def _insert_tagged_runs(widget, items):
+        """Insert (text, tag) pairs with minimal Tk calls by coalescing adjacent same-tag entries."""
+        if not items:
+            return
+        cur_tag = items[0][1]
+        buf = [items[0][0]]
+        for text, tag in items[1:]:
+            if tag == cur_tag:
+                buf.append(text)
+            else:
+                chunk = "".join(buf)
+                if cur_tag:
+                    widget.insert(tk.END, chunk, cur_tag)
+                else:
+                    widget.insert(tk.END, chunk)
+                cur_tag = tag
+                buf = [text]
+        chunk = "".join(buf)
+        if cur_tag:
+            widget.insert(tk.END, chunk, cur_tag)
+        else:
+            widget.insert(tk.END, chunk)
 
     def process_log_queue(self):
-        """Drain the log queue and update telemetry & log panes on the main UI thread."""
+        if getattr(self, '_log_poll_after_id', None) is not None:
+            try:
+                self.root.after_cancel(self._log_poll_after_id)
+            except Exception:
+                pass
+            self._log_poll_after_id = None
+
         try:
-            sys_chunks = []
-            data_chunks = []
+            ui_q = getattr(self, '_ui_queue', None)
+            while ui_q is not None:
+                try:
+                    cb = ui_q.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    cb()
+                except Exception:
+                    pass
+
+            sys_items = []
+            data_items = []
+            data_paused = bool(getattr(self, 'data_paused_var', None) and self.data_paused_var.get())
             while True:
                 try:
                     item = self.log_queue.get_nowait()
@@ -1640,88 +2575,141 @@ class TuningBridgeApp:
                 if isinstance(item, dict):
                     msg = item.get('msg', '')
                     category = item.get('category')
-                    if category in (log_helpers.COM2ESP, log_helpers.ESP2COM):
-                        data_chunks.append(msg)
+                    level = item.get('level', 'INFO')
+                    levelno = item.get('levelno', logging.INFO)
+                    if category == log_helpers.COM2ESP:
+                        if not data_paused:
+                            data_items.append((msg, "tx"))
+                    elif category == log_helpers.ESP2COM:
+                        if not data_paused:
+                            data_items.append((msg, "rx"))
+                    elif category == log_helpers.DATA_UART:
+                        data_items.append((msg, "uart"))
                     else:
-                        sys_chunks.append(msg)
+                        if category == log_helpers.ERR or level == 'ERROR':
+                            tag = "err"
+                        elif category == log_helpers.WARN or level == 'WARNING':
+                            tag = "warn"
+                        elif levelno < logging.INFO:
+                            tag = "dbg"
+                        elif category in (log_helpers.PORT, log_helpers.PORT_CFG):
+                            tag = "port"
+                        else:
+                            tag = None
+                        sys_items.append((msg, tag))
                 else:
-                    sys_chunks.append(str(item))
+                    sys_items.append((str(item), None))
 
-            if sys_chunks and hasattr(self, 'sys_log_area') and tk.Text.winfo_exists(self.sys_log_area):
-                combined_sys = "".join(sys_chunks)
+            if sys_items and hasattr(self, 'sys_log_area') and tk.Text.winfo_exists(self.sys_log_area):
                 self.sys_log_area.config(state='normal')
-                self.sys_log_area.insert(tk.END, combined_sys)
+                self._insert_tagged_runs(self.sys_log_area, sys_items)
                 try:
                     line_count = int(float(self.sys_log_area.index('end-1c')))
-                    if line_count > 5000:
-                        self.sys_log_area.delete('1.0', f'{line_count - 4000}.0')
+                    if line_count > 1000:
+                        self.sys_log_area.delete('1.0', f'{line_count - 800}.0')
                 except Exception:
                     pass
                 if getattr(self, 'sys_autoscroll_var', None) is None or self.sys_autoscroll_var.get():
                     self.sys_log_area.see(tk.END)
                 self.sys_log_area.config(state='disabled')
 
-            if data_chunks and hasattr(self, 'data_log_area') and tk.Text.winfo_exists(self.data_log_area):
-                if len(data_chunks) > 40:
-                    data_chunks = data_chunks[-40:]
-                combined_data = "".join(data_chunks)
+            if data_items and hasattr(self, 'data_log_area') and tk.Text.winfo_exists(self.data_log_area):
+                if len(data_items) > 30:
+                    dropped_uart = [it for it in data_items[:-30] if it[1] == "uart"]
+                    data_items = dropped_uart + data_items[-30:]
                 self.data_log_area.config(state='normal')
-                self.data_log_area.insert(tk.END, combined_data)
+                self._insert_tagged_runs(self.data_log_area, data_items)
                 try:
                     line_count = int(float(self.data_log_area.index('end-1c')))
-                    if line_count > 1500:
-                        self.data_log_area.delete('1.0', f'{line_count - 1000}.0')
+                    if line_count > 350:
+                        self.data_log_area.delete('1.0', f'{line_count - 300}.0')
                 except Exception:
                     pass
                 if getattr(self, 'data_autoscroll_var', None) is None or self.data_autoscroll_var.get():
                     self.data_log_area.see(tk.END)
                 self.data_log_area.config(state='disabled')
 
-            # Refresh ULL-RUDP live telemetry bar
             if hasattr(self, 'telemetry_label') and self.telemetry_label.winfo_exists():
-                if self.engine and self.engine.is_connected():
-                    t = self.engine.get_telemetry()
-                    last_ms = t['last_rtt_ms']
-                    avg_ms = t['avg_rtt_ms']
-                    max_ms = t['max_rtt_ms']
-                    fec = t['fec_recoveries']
-                    retries = t['arq_retries']
-                    color = ACCENT_GREEN if avg_ms < 20.0 else (ACCENT_AMBER if avg_ms < 40.0 else ACCENT_RED)
-                    self.telemetry_label.config(
-                        text=(
+                now_m = time.monotonic()
+                eng = self.engine
+                is_conn = bool(eng and eng.is_connected())
+                eng_key = (id(eng) if eng is not None else 0, is_conn)
+                need_telem_refresh = (
+                    self._last_telem_ui_t == 0.0
+                    or eng_key != self._last_telem_engine_key
+                    or (now_m - self._last_telem_ui_t) >= 0.4
+                )
+                if need_telem_refresh:
+                    self._last_telem_ui_t = now_m
+                    self._last_telem_engine_key = eng_key
+                    if is_conn:
+                        self._udp_disconnected_since = 0.0
+                        t = eng.get_telemetry()
+                        last_ms = t['last_rtt_ms']
+                        avg_ms = t.get('avg_60s_rtt_ms', t['avg_rtt_ms'])
+                        p99_ms = t.get('p99_rtt_ms', t['max_rtt_ms'])
+                        fec = t['fec_recoveries']
+                        pc_arq = t['arq_retries']
+                        esp_arq = t.get('esp_arq_retries', 0)
+                        dups = t.get('dup_acks', 0)
+                        vcc_now = t.get('esp_vcc_mv', 0)
+                        vcc_min = t.get('esp_vcc_min_mv', 0)
+                        if not self.vcc_monitor_enabled:
+                            vcc_part = " | VCC: Off"
+                        elif vcc_now > 0:
+                            vcc_part = f" | VCC: {vcc_now / 1000.0:.2f}V (Min {(vcc_min or vcc_now) / 1000.0:.2f}V)"
+                        elif self._esp_vcc_summary:
+                            vcc_part = f" | {self._esp_vcc_summary}"
+                        else:
+                            vcc_part = ""
+                        if avg_ms < 20.0 and p99_ms < 40.0:
+                            color = ACCENT_GREEN
+                        elif avg_ms < 40.0 and p99_ms < 80.0:
+                            color = ACCENT_AMBER
+                        else:
+                            color = ACCENT_RED
+                        new_text = (
                             f"UDP Active | RTT: {last_ms:4.1f} ms "
-                            f"(Avg: {avg_ms:4.1f} ms, Max: {max_ms:4.1f} ms) | "
-                            f"FEC: {fec} | Fast-ARQ: {retries}"
-                        ),
-                        fg=color
-                    )
-                elif self.engine:
-                    self.telemetry_label.config(text="UDP Telemetry: Handshaking with ESP...", fg=ACCENT_AMBER)
-                else:
-                    self.telemetry_label.config(text="UDP Telemetry: Standby", fg=FG_SECONDARY)
+                            f"(1% Worst: {p99_ms:4.1f}, Avg: {avg_ms:4.1f}) | "
+                            f"FEC: {fec} | PC-ARQ: {pc_arq} | ESP-ARQ: {esp_arq} | Dup: {dups}{vcc_part}"
+                        )
+                        new_state = (new_text, color)
+                        if new_state != self._last_telem_ui_state:
+                            self._last_telem_ui_state = new_state
+                            self.telemetry_label.config(text=new_text, fg=color)
+                    elif eng is not None:
+                        new_state = ("UDP Telemetry: Handshaking with ESP...", ACCENT_AMBER)
+                        if new_state != self._last_telem_ui_state:
+                            self._last_telem_ui_state = new_state
+                            self.telemetry_label.config(text=new_state[0], fg=new_state[1])
+                        if self._udp_disconnected_since == 0.0:
+                            self._udp_disconnected_since = now_m
+                        elif (
+                            "unittest" not in sys.modules
+                            and self.wifi_tuning_active
+                            and not self.wifi_tuning_busy
+                            and not self._wifi_reconnect_busy
+                            and not self._wifi_scan_unlocked
+                            and not self.pc_hotspot_active
+                            and (now_m - self._udp_disconnected_since) >= 3.0
+                            and (now_m - self._last_auto_wifi_reconnect) >= 15.0
+                        ):
+                            self._last_auto_wifi_reconnect = now_m
+                            self.reconnect_low_latency_wifi(auto=True)
+                    else:
+                        self._udp_disconnected_since = 0.0
+                        new_state = ("UDP Telemetry: Standby", FG_SECONDARY)
+                        if new_state != self._last_telem_ui_state:
+                            self._last_telem_ui_state = new_state
+                            self.telemetry_label.config(text=new_state[0], fg=new_state[1])
         except Exception:
             pass
 
         try:
             if hasattr(self, 'root') and self.root and tk.Tk.winfo_exists(self.root):
-                self.root.after(100, self.process_log_queue)
+                self._log_poll_after_id = self.root.after(250, self.process_log_queue)
         except Exception:
             pass
-
-    def log(self, msg):
-        try:
-            target = getattr(self, 'sys_log_area', getattr(self, 'log_area', None))
-            if target and tk.Text.winfo_exists(target):
-                target.config(state='normal')
-                target.insert(tk.END, msg)
-                target.see(tk.END)
-                target.config(state='disabled')
-        except Exception:
-            pass
-
-    # =========================================================================
-    # COM settings getters
-    # =========================================================================
 
     def _get_parity_code(self):
         mapping = {'None': 'N', 'Even': 'E', 'Odd': 'O'}
@@ -1751,7 +2739,7 @@ class TuningBridgeApp:
             high = max(ESP_BAUD_MIN, min(high, ESP_BAUD_MAX))
             return (low, high)
         except ValueError:
-            return (1200, 115200)
+            return (ESP_BAUD_MIN, ESP_BAUD_MAX)
 
     def _get_baud_force(self):
         try:
@@ -1789,10 +2777,6 @@ class TuningBridgeApp:
             if var.get() and int(key) in (1, 2)
         }
 
-    # =========================================================================
-    # Connection
-    # =========================================================================
-
     def connect_to_com(self):
         if self.connected_to_com:
             self.disconnect_com()
@@ -1810,9 +2794,11 @@ class TuningBridgeApp:
     def _connect_cng_port(self):
         self.connect_btn.config(state='disabled', text="Connecting...")
         self.port_info.config(text="Setting up virtual CNG1 port...", fg=ACCENT_AMBER)
-        self.logger.info("Requested: Ensure CNG1 (com0com) mapping", extra={"category": log_helpers.PORT})
+        self.logger.debug("Requested: Ensure CNG1 (com0com) mapping", extra={"category": log_helpers.PORT})
+        drv_key = self.get_selected_com0com_driver_key()
 
         def _do_connect():
+            port_manager.set_selected_driver(drv_key)
             try:
                 n, port, created = port_manager.ensure_cng_port()
             except Exception as e:
@@ -1820,6 +2806,8 @@ class TuningBridgeApp:
                 self.logger.error(f"Port setup error: {e}", extra={"category": log_helpers.ERR})
 
             def _done():
+                if not hasattr(self, 'connect_btn') or not self.connect_btn.winfo_exists():
+                    return
                 self.connect_btn.config(state='normal')
                 if not (n and port):
                     self.connect_btn.config(text="Connect to COM", bg=ACCENT_BLUE, activebackground=ACCENT_BLUE_ACTIVE)
@@ -1834,10 +2822,12 @@ class TuningBridgeApp:
                 self.connected_to_com = True
                 self.connect_btn.config(text="Disconnect COM", bg=ACCENT_AMBER, activebackground=ACCENT_AMBER_ACTIVE)
                 self.port_info.config(text=f"Port: {port} ⇄ CNG1 (Ready — Start bridge to use)", fg=ACCENT_GREEN)
-                self.logger.info(f"System Ready. CNCB{n} mapped to {port} (created_now={created})", extra={"category": log_helpers.PORT})
+                inst_ver = port_manager.get_installed_driver_version() or drv_key
+                self.logger.info(f"Port Ready: {port} \u21c4 CNG1 (com0com {inst_ver})", extra={"category": log_helpers.PORT})
+                self.logger.debug(f"CNCB{n} mapped to {port} (created_now={created})", extra={"category": log_helpers.PORT})
                 self.update_settings_window()
 
-            self.root.after(0, _done)
+            self._safe_ui(_done)
 
         threading.Thread(target=_do_connect, daemon=True).start()
         return True
@@ -1846,10 +2836,10 @@ class TuningBridgeApp:
         err = getattr(port_manager, 'last_error', None)
         if err:
             self.logger.error(f"Could not create/verify CNG1: {err}", extra={"category": log_helpers.ERR})
-            messagebox.showerror("CNG1 Error", f"Could not create/verify CNG1: {err}\n\nThis operation may require Administrator privileges.")
+            messagebox.showerror("CNG1 Error", f"Could not create/verify CNG1:\n\n{err}")
         else:
             self.logger.error("Could not verify or create CNG1 port. Check logs for details.", extra={"category": log_helpers.ERR})
-            messagebox.showerror("Error", "Could not verify or create CNG1 port. Check logs for details.")
+            messagebox.showerror("CNG1 Error", "Could not verify or create CNG1 port. Check the System Log for details.")
 
     def _connect_existing_port(self):
         com = self.selected_com.get()
@@ -1877,7 +2867,7 @@ class TuningBridgeApp:
         if self.created_cng and self.pair_id:
             try:
                 port_manager.remove_cng_port(self.pair_id)
-                self.logger.info(f"Removed com0com pair {self.pair_id} on disconnect", extra={"category": log_helpers.PORT})
+                self.logger.debug(f"Removed com0com pair {self.pair_id} on disconnect", extra={"category": log_helpers.PORT})
             except Exception as e:
                 self.logger.error(f"Failed to remove com0com pair {self.pair_id}: {e}", extra={"category": log_helpers.ERR})
             self.created_cng = False
@@ -1889,10 +2879,6 @@ class TuningBridgeApp:
         self.connect_btn.config(text="Connect to COM", bg=ACCENT_BLUE, activebackground=ACCENT_BLUE_ACTIVE)
         self.port_info.config(text="Port: Not connected", fg=FG_ACCENT)
         self.update_settings_window()
-
-    # =========================================================================
-    # Bridge control
-    # =========================================================================
 
     def toggle(self):
         if not self.engine:
@@ -1920,8 +2906,8 @@ class TuningBridgeApp:
             'stopbits': self._get_whitelist_stopbits(),
         }
         target_esp_host = self.esp_host_var.get().strip() or '192.168.4.1'
+        self.save_gui_settings()
         self.engine = BridgeEngine(
-            self.log,
             serial_port=self.mapped_port,
             use_com0com=self.use_com0com,
             com_setting_policy=policy,
@@ -1936,11 +2922,15 @@ class TuningBridgeApp:
             auto_discover=self.esp_auto_discover_var.get(),
             on_esp_discovered=lambda ip: self.root.after(0, lambda: self.esp_host_var.set(ip)),
             on_esp_status=self._handle_esp_status,
-            on_telemetry=self._on_engine_telemetry,
+            on_session_connected=self._on_bridge_session_connected,
         )
+        if hasattr(self.engine, 'desync_gap_timeout_s'):
+            self.engine.desync_gap_timeout_s = config.DESYNC_GAP_TIMEOUT_S_DEFAULT
+        self.engine.log_hex_traffic = not bool(self.data_paused_var.get())
+        self.engine.verbose_logging = bool(self.verbose_logging_var.get())
         self.engine.start()
         self.btn.config(text="STOP BRIDGE", bg=ACCENT_RED, activebackground=ACCENT_RED_ACTIVE)
-        self.logger.info(f"Bridge started (Target ESP: {target_esp_host}, Transport: ULL-RUDP)", extra={"category": log_helpers.SYS})
+        self.logger.debug(f"Bridge started (Target ESP: {target_esp_host}, Transport: ULL-RUDP)", extra={"category": log_helpers.SYS})
 
     def _stop_bridge(self):
         if self.engine:
@@ -1951,6 +2941,8 @@ class TuningBridgeApp:
             self.logger.info("Bridge stopped", extra={"category": log_helpers.SYS})
 
     def reset_esp(self):
+        target_esp_host = self.esp_host_var.get().strip() or '192.168.4.1'
+
         def _do_reset():
             if self.engine and hasattr(self.engine, 'is_connected') and self.engine.is_connected():
                 self.logger.info("Sending restart command to ESP...", extra={"category": log_helpers.SYS})
@@ -1960,7 +2952,6 @@ class TuningBridgeApp:
                 else:
                     self.logger.error("Failed to restart ESP via active bridge", extra={"category": log_helpers.ERR})
             else:
-                target_esp_host = self.esp_host_var.get().strip() or '192.168.4.1'
                 self.logger.info(f"Connecting to ESP ({target_esp_host}:24) to send restart...", extra={"category": log_helpers.SYS})
                 reply = send_esp_control_command(target_esp_host, "RESTART", timeout=3.0)
                 if reply and not reply.startswith("ERR"):
@@ -1970,22 +2961,205 @@ class TuningBridgeApp:
 
         threading.Thread(target=_do_reset, daemon=True).start()
 
-    # =========================================================================
-    # Lifecycle
-    # =========================================================================
+    def flush_com_fifo(self):
+        """Purge Windows COM driver queues, bridge software buffers, and ESP hardware UART FIFOs."""
+        target_host = self.esp_host_var.get().strip() or '192.168.4.1'
+
+        def _do_flush():
+            self.logger.info("Flushing COM port buffers, software queues, and ESP FIFOs...", extra={"category": log_helpers.SYS})
+            # 1. Flush Python engine reorder, sliding window, and Win32 COM buffers under _serial_lock
+            if self.engine and hasattr(self.engine, 'flush_buffers'):
+                self.engine.flush_buffers()
+            elif self.engine and getattr(self.engine, 'ser', None) and self.engine.ser.is_open:
+                try:
+                    from core.win32_utils import purge_comm_all
+                    purge_comm_all(self.engine.ser)
+                except Exception as e:
+                    self.logger.warning(f"Win32 COM flush warning: {e}", extra={"category": log_helpers.WARN})
+
+            # 2. Send FLUSH command to ESP via TCP Port 24 (using engine._ctrl_lock when connected)
+            try:
+                if self.engine and self.engine.is_connected():
+                    reply = self.engine.send_control_command("FLUSH", expect_prefix="OK", timeout=2.0)
+                else:
+                    reply = send_esp_control_command(target_host, "FLUSH", timeout=2.0)
+                if reply and "OK" in reply:
+                    self.logger.info("Flush complete: COM buffers, reorder queues, and ESP UART FIFOs cleared.", extra={"category": log_helpers.SYS})
+                else:
+                    self.logger.info(f"Local COM and bridge queues flushed (ESP FLUSH response: {reply})", extra={"category": log_helpers.SYS})
+            except Exception as e:
+                self.logger.warning(f"ESP TCP flush command warning: {e}", extra={"category": log_helpers.WARN})
+
+        threading.Thread(target=_do_flush, daemon=True).start()
+
+    def _auto_restart_bridge_after_ota(self, host=None):
+        def _wait_and_start():
+            self.logger.info("Waiting 2.0s for ESP reboot...", extra={"category": log_helpers.SYS})
+            time.sleep(2.0)
+
+            def _do_start():
+                if not self.engine:
+                    if not self.mapped_port:
+                        if self.port_mode.get() == 'cng':
+                            try:
+                                n, port, created = port_manager.ensure_cng_port()
+                                if n and port:
+                                    self.pair_id = n
+                                    self.mapped_port = r'\\.\CNG1'
+                                    self.created_cng = created
+                                    self.use_com0com = True
+                                    self.connected_to_com = True
+                                    self.connect_btn.config(text="Disconnect COM", bg=ACCENT_AMBER, activebackground=ACCENT_AMBER_ACTIVE)
+                                    self.port_info.config(text=f"Port: {port} ⇄ CNG1 (Ready — Start bridge to use)")
+                                    self.logger.info(f"Port Ready: {port} \u21c4 CNG1", extra={"category": log_helpers.PORT})
+                                    self.update_settings_window()
+                            except Exception as e:
+                                self.logger.error(f"Auto-connect CNG1 error: {e}", extra={"category": log_helpers.ERR})
+                    if self.mapped_port:
+                        self.logger.info("Auto-starting bridge now...", extra={"category": log_helpers.SYS})
+                        self._start_bridge()
+                    else:
+                        self.logger.warning("Could not auto-start bridge: No COM port selected/connected.", extra={"category": log_helpers.WARN})
+
+            self._safe_ui(_do_start)
+
+        threading.Thread(target=_wait_and_start, daemon=True).start()
+
+    def _handle_esp_status(self, cfg):
+        def _update_ui():
+            esp_ver = cfg.get('VER', 'Unknown')
+            self.esp_firmware_ver_var.set(esp_ver)
+            mode = cfg.get('MODE', 'AP').upper()
+            is_fallback = (cfg.get('FALLBACK') == '1' or mode == 'FALLBACK_AP')
+            if is_fallback:
+                self.esp_wifi_mode_var.set('STA')
+                self.logger.warning("ESP is currently running in SoftAP Fallback mode (router connection timed out).",
+                                    extra={"category": log_helpers.WARN})
+            elif mode in ('AP', 'STA'):
+                self.esp_wifi_mode_var.set(mode)
+
+            phy = cfg.get('PHY', '11G').upper()
+            rate = cfg.get('RATE', '12M').upper()
+            self._esp_active_phy_mode = phy
+            self._esp_active_rate = rate
+            self.settings_dialog.sync_phy_and_rate_from_esp(phy, rate)
+            self._rebuild_live_rate_submenu()
+
+            power = cfg.get('POWER', '82')
+            for val in [
+                '20.5 dBm (Max SNR - 82) [Recommended]',
+                '17.0 dBm (High - 68)',
+                '13.0 dBm (Medium - 52)',
+                '10.0 dBm (Low - 40)',
+            ]:
+                if f"- {power})" in val:
+                    self.esp_tx_power_var.set(val)
+                    break
+
+            ch = cfg.get('AP_CH') or cfg.get('CH')
+            if ch:
+                self.esp_ap_channel_var.set(ch)
+            if 'AP_SSID' in cfg:
+                self.esp_ap_ssid_var.set(cfg['AP_SSID'])
+            if 'AP_PASS' in cfg:
+                self.esp_ap_pass_var.set(cfg['AP_PASS'])
+            if 'STA_SSID' in cfg:
+                self.esp_sta_ssid_var.set(cfg['STA_SSID'])
+            if 'STA_PASS' in cfg:
+                self.esp_sta_pass_var.set(cfg['STA_PASS'])
+            if 'STA_IP' in cfg:
+                self.esp_sta_ip_var.set(cfg['STA_IP'])
+            if 'IP' in cfg and cfg['IP']:
+                self.esp_host_var.set(cfg['IP'])
+
+            if 'VCC_MON' in cfg:
+                esp_vcc_mon = (str(cfg['VCC_MON']).strip() != '0')
+                desired_vcc_mon = bool(self.vcc_monitor_var.get())
+                if esp_vcc_mon != desired_vcc_mon:
+                    self.set_vcc_monitor(desired_vcc_mon, quiet_if_offline=True)
+                else:
+                    self.settings_dialog.update_vcc_status_ui()
+
+            if 'VCC' in cfg:
+                try:
+                    v_now = int(cfg['VCC'])
+                    v_min = int(cfg.get('VCC_MIN', v_now))
+                    v_boot = int(cfg.get('VCC_BOOT', v_now))
+                    v_rip = int(cfg.get('VCC_RIPPLE', max(0, v_now - v_min)))
+                    if v_now > 0:
+                        self._esp_vcc_summary = f"VCC: {v_now / 1000.0:.2f}V (Min {v_min / 1000.0:.2f}V)"
+                        if v_min < 3050 or (v_boot - v_min) > 150 or v_rip > 150:
+                            self.logger.warning(
+                                f"ESP 3.3V power rail sag/ripple detected! Now={v_now} mV, Min={v_min} mV, "
+                                f"Boot={v_boot} mV, Ripple={v_rip} mV (check regulator & 470uF bulk cap)",
+                                extra={"category": log_helpers.WARN},
+                            )
+                except ValueError:
+                    pass
+
+            self.settings_dialog.on_esp_mode_change()
+
+        self._safe_ui(_update_ui)
 
     def on_exit(self):
+        if getattr(self, '_log_poll_after_id', None) is not None:
+            try:
+                self.root.after_cancel(self._log_poll_after_id)
+            except Exception:
+                pass
+            self._log_poll_after_id = None
+        self._abort_wifi_scan_unlock()
+        self._stop_offline_ncsi_responder()
+        self._stop_async_file_logging()
+        self.save_gui_settings()
         try:
             self.disconnect_com()
         except Exception as e:
             self.logger.error(f"Error during disconnect on exit: {e}")
 
-        if hasattr(self, 'settings_window') and self.settings_window:
+        # Auto-cleanup: if PC Hotspot (or *MSLOOP) or Low-Latency Wi-Fi is active, disable both cleanly on exit.
+        need_hs = bool(self.pc_hotspot_active)
+        need_ll = bool(self.wifi_tuning_active)
+        hs_state_path = get_pc_hotspot_state_path()
+        wt_backup_path = get_wifi_tuning_backup_path()
+        if not need_hs and os.path.isfile(hs_state_path):
             try:
-                if tk.Toplevel.winfo_exists(self.settings_window):
-                    self.settings_window.destroy()
+                with open(hs_state_path, "r", encoding="utf-8-sig") as f:
+                    d = json.load(f)
+                if isinstance(d, dict) and (d.get("Active") is True or d.get("LoopbackTouched") is True):
+                    need_hs = True
             except Exception:
                 pass
+        if not need_ll and os.path.isfile(wt_backup_path):
+            try:
+                with open(wt_backup_path, "r", encoding="utf-8-sig") as f:
+                    wb = json.load(f)
+                if isinstance(wb, dict) and wb.get("Active") is True:
+                    need_ll = True
+            except Exception:
+                pass
+        if need_hs or need_ll:
+            try:
+                self._run_network_teardown_sync(
+                    disable_hotspot=need_hs,
+                    disable_low_latency=need_ll,
+                )
+            except Exception as e:
+                self.logger.error(f"Error restoring network state on exit: {e}")
+
+        if hasattr(self, 'telemetry_graph') and self.telemetry_graph:
+            try:
+                self.telemetry_graph.destroy()
+            except Exception:
+                pass
+
+        if hasattr(self, 'settings_dialog') and self.settings_dialog and self.settings_dialog.win:
+            try:
+                if tk.Toplevel.winfo_exists(self.settings_dialog.win):
+                    self.settings_dialog.win.destroy()
+            except Exception:
+                pass
+            self.settings_dialog.win = None
             self.settings_window = None
 
         try:
@@ -1996,6 +3170,8 @@ class TuningBridgeApp:
 
 
 if __name__ == "__main__":
+    enable_windows_dpi_awareness()
     root = tk.Tk()
     app = TuningBridgeApp(root)
     root.mainloop()
+
