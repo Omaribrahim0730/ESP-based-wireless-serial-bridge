@@ -26,7 +26,7 @@ Your PC Software (COM3) ⇄ Wireless Serial Bridge (Windows) ⇄ Wi-Fi ⇄ ESP82
 
 ### Option A — Pre-Built Windows App (Recommended)
 1. Download **`Wireless serial bridge v7.exe`** and **`firmware.bin`** from the **[Releases](../../releases)** page.
-2. Flash `firmware.bin` to your ESP8266 (`1 MB+` flash, `dout`, address `0x00000`) using esptool or PlatformIO, then wire ESP `TX`/`RX`/`GND` to your target serial device.
+2. Flash `firmware.bin` to your ESP8266 (`1 MB+` flash, `dout`, address `0x00000`) using esptool or PlatformIO, then wire ESP to your target serial device (**`TX → RX`**, **`RX → TX`**, **`GND → GND`**).
 3. Run **`Wireless serial bridge v7.exe`** as Administrator:
    - Connect your laptop Wi-Fi to **`ESP-01S_Bridge`** (default password `12345678`), or click **PC Hotspot** for strict flashing sessions.
    - Click **Connect to COM** (automatically installs the bundled virtual COM port driver and assigns a `COM#` port).
@@ -105,7 +105,7 @@ Safe choices are clearly tagged **`[Recommended]`** right inside the dropdowns, 
 
 Measured end-to-end on a real **ESP-01S** (hardware UART TX↔RX loopback, `16 B` frames, `115200` baud) paired with an **Intel Dual Band Wireless-AC 8260** Windows 11 laptop over **2-minute continuous runs**:
 
-| Mode | Packets (0 Lost) | Median (ms) | P95 (ms) | P99 (ms) | Max (ms) | `≥40ms` | ESP-ARQ |
+| Mode | Packets (0 Lost) | Median (ms) | P95 (ms) | P99 (ms) | Max (ms) | `≥ 40 ms` | ESP Retries |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **ESP Hotspot (`SoftAP`)**<br>`11G 12M`, Ch 6, Low-Latency ON | 7,769 / 7,769 | **3.44** | **5.21** | **7.44** | 113.75\* | 6 | **0** |
 | **PC Mobile Hotspot (`ESP STA`)**<br>`11N MCS0`, Ch 11 | 7,773 / 7,773 | 3.84 | 8.85 | 15.65 | **36.45** | **0** | **0** |
