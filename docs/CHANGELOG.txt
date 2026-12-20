@@ -6,8 +6,12 @@ change MUST be logged here briefly — even when VERSION is not bumped.
 ================================================================================
 
 [v7.0.0] - 2026-12-20
-- Comprehensive README Expansion & UI Showcase (`README.md`, `docs/images/gui_settings_framing.png`,
-  `docs/images/gui_settings_lowlat.png`):
+- Comprehensive README Expansion & UI Showcase (`README.md`, `docs/images/gui_settings_connection.png`,
+  `docs/images/gui_settings_framing.png`, `docs/images/gui_settings_lowlat.png`):
+  - Verified wire-protocol table (`magic=0xA5`, `pkt_type`, `seq`, `ack`, `prev_len`, `flags`),
+    directional Mermaid RUDP/reorder diagram, `SET_LIVE_RF` (rate/power live; PHY change requires reboot),
+    ESP MAC-retry exhaustion trigger, 3.3 V UART logic-level + `EN`/`CH_PD` hardware safety notes,
+    Quick Navigation bar, Quick Troubleshooting block, and all 5 Settings tab screenshots.
   - Replaced hero text flow line with a machine-independent Mermaid `flowchart LR` and renamed
     headline to `How This Differs From Other Wi-Fi Serial Bridges`.
   - Added accurate hardware/flash guidance (tested on `ESP-01S` 1 MB, bare modules vs. dev boards

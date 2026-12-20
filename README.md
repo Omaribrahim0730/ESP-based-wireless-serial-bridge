@@ -14,7 +14,17 @@ flowchart LR
   <img src="docs/images/gui_main.png" alt="Wireless Serial Bridge Main Window" width="760">
 </p>
 
-### How This Differs From Other Wi-Fi Serial Bridges
+<p align="center">
+  <a href="#quick-start">Quick Start</a> &nbsp;·&nbsp;
+  <a href="#how-it-works-plain-english-guide">Plain-English Guide</a> &nbsp;·&nbsp;
+  <a href="#configuration-reference-all-5-settings-tabs--quick-actions">Settings Reference</a> &nbsp;·&nbsp;
+  <a href="#measured-live-silicon-performance-v700">Benchmarks</a> &nbsp;·&nbsp;
+  <a href="#quick-troubleshooting">Troubleshooting</a> &nbsp;·&nbsp;
+  <a href="#technical-deep-dive-for-engineers--contributors">Technical Deep-Dive</a> &nbsp;·&nbsp;
+  <a href="#building--automated-verification">Build &amp; Test</a>
+</p>
+
+## How This Differs From Other Wi-Fi Serial Bridges
 Most ESP8266 Wi-Fi-to-serial projects (transparent TCP bridges, ESP-Link, Telnet/raw-socket forwarders) treat UART data like a bulk TCP byte stream. That works for interactive terminals, but breaks strict request-response protocols:
 
 - **Reliable UDP instead of TCP:** Standard TCP bridges freeze for `200–300 ms` whenever a single Wi-Fi packet glitches (waiting on TCP's retransmission timer and blocking all later packets behind it). This bridge runs a custom **Reliable UDP (`RUDP`)** transport that recovers dropped packets in `0–16 ms` without losing or reordering bytes — keeping latency safely below strict `50–100 ms` serial timeouts.
@@ -32,8 +42,9 @@ Most ESP8266 Wi-Fi-to-serial projects (transparent TCP bridges, ESP-Link, Telnet
   - **Legacy 512 KB ESP-01 modules are NOT supported** — the compiled firmware (`~314 KB`, `esp01_1m` layout) requires at least **1 MB flash** to fit the binary and the OTA update slot.
 
 ### Bare Modules vs. Development Boards
-- **Bare modules (`ESP-01S`, `ESP-12F`):** Do **not** include a voltage regulator or USB port. Supply clean **3.3 V** from an external regulator *(never power directly from 5 V)*, and use a USB-to-TTL serial adapter **once** for the initial flash *(all later updates happen wirelessly over Wi-Fi via OTA)*.
+- **Bare modules (`ESP-01S`, `ESP-12F`):** Do **not** include a voltage regulator or USB port. Supply clean **3.3 V** from an external regulator *(never power directly from 5 V)*, tie `EN`/`CH_PD` to `3.3 V` for normal boot (pull `GPIO0` to `GND` only during initial serial flashing), and use a USB-to-TTL adapter **once** for the first flash *(all later updates happen wirelessly over Wi-Fi via OTA)*.
 - **Development boards (`NodeMCU`, `Wemos D1 Mini`):** Include an onboard **3.3 V regulator** and **USB-to-serial chip** for initial flashing — no separate USB-to-TTL flasher needed. When wiring `UART0` (`TX`/`RX`) to your target hardware in normal operation, power the board without USB data fighting `UART0` (or isolate the onboard USB-UART bridge).
+- **UART Logic Levels (All ESP8266 Boards):** ESP8266 `TX`/`RX` pins are **3.3 V logic**. If your target ECU, PLC, or microcontroller uses **5 V TTL UART**, place a 3.3 V level shifter (or simple voltage divider) on the line feeding ESP `RX`.
 
 ### PC Requirements
 - Windows 10 or Windows 11 (64-bit) with Administrator privileges (needed by the virtual COM driver and Windows Wi-Fi tuning).
@@ -107,19 +118,19 @@ The ESP8266 operates on the **2.4 GHz** band, which has **3 common Wi-Fi modes**
 Every setting is organized into 5 tabs inside **Settings** plus a **Quick Actions ▾** menu on the main window:
 
 ### Tab 1 — Connection
-- **COM Port Selection:** Choose **Virtual `CNG1` pair (`com0com` automatic pairing)** *(recommended default — creates a new `COM#` port for your serial software)* or bind directly to an existing physical COM port.
+- **COM Port Selection:** Choose **Virtual `CNG1` pair (`com0com` automatic pairing)** *(recommended default — creates a new `COM#` port for your serial software)* or bind directly to an **existing physical/virtual COM port**.
 - **Virtual Driver (`com0com`):** Switch between **`v3.0.0.0 (Ports Class)`** *(default — registers under Windows `Ports (COM & LPT)` so older ECU/industrial apps detect it)* and **`v2.2.2.0 (Legacy)`** *(fallback)*, plus **Cleanup com0com Ports** to remove orphaned pairs.
-- **ESP Address & Discovery:** Target ESP IP (`192.168.4.1` default), **Auto-discover ESP IP on Start & Reconnect** (UDP Port 2424 broadcast), and manual **Discover** button.
-- **PC Mobile Hotspot:** Configure SSID/password for an offline 2.4 GHz Windows Mobile Hotspot, **Copy to ESP Station**, and start/stop it from the main window or tab.
+- **ESP Address & Discovery:** Target ESP IP (`192.168.4.1` default), **Auto-discover ESP IP on Start & Reconnect** (UDP Port 2424 broadcast), plus **Discover ESP** and **Query ESP** buttons.
+- **PC Mobile Hotspot:** Configure SSID/password for an offline 2.4 GHz Windows Mobile Hotspot, **Copy to ESP STA**, and **Start/Stop Hotspot** from either this tab or the main window.
 
 ### Tab 2 — Serial Framing
 - **Whitelist (`Dynamic RFC2217`)** *(Default)*: Lets your serial software change baud rate, parity, data bits, and stop bits automatically mid-session — constrained to your allowed parity (`None`/`Even`/`Odd`), stop bits (`1`/`2`), data bits (`5`–`8`), baud range (`100`–`2,000,000`), and startup default baud (`9600`).
 - **Force Fixed Framing:** Locks the ESP UART to one fixed baud rate, parity, data bits, and stop bits regardless of what the PC serial software requests.
 
 ### Tab 3 — ESP Wi-Fi & RF
-- **Wi-Fi Operating Mode:** Switch between **SoftAP** (SSID, Password, RF Channel `1–13`) and **Station (`STA`)** (scan nearby SSIDs, password, DHCP or Static IP/Gateway/Subnet).
+- **Wi-Fi Operating Mode:** Switch between **SoftAP** (SSID, Password, RF Channel `1–13`) and **Station (`STA`)** (scan nearby SSIDs, password, and `DHCP`, static `IP`, or `IP/GW` with a fixed `255.255.255.0` subnet mask).
 - **PHY Mode, Data Rate & RF Power:** Choose `11G` / `11N` / `11B`, exact fixed or `Auto` data rate, and TX Power (`10.0`–`20.5 dBm`).
-- **Apply Live (No Reboot):** Applies PHY, Data Rate, and TX Power in ESP RAM immediately with zero disconnect. **Apply to ESP & Reboot** writes settings permanently to EEPROM. **Factory Reset ESP** restores default SoftAP settings.
+- **Apply Live (No Reboot):** Applies **Data Rate** and **RF TX Power** live in ESP RAM within the active PHY mode with zero disconnect *(changing PHY mode `11B` ↔ `11G` ↔ `11N` requires **Apply to ESP & Reboot**)*. **Apply to ESP & Reboot** writes all settings permanently to EEPROM. **Factory Reset ESP** restores default SoftAP settings.
 
 ### Tab 4 — Diagnostics & Firmware
 - **ESP Power-Rail Diagnostics (`VDD3P3`):** Optional live 3.3 V rail voltage monitoring *(default **OFF** for zero ADC RF jitter; boot-time PA calibration still runs automatically on every startup)*.
@@ -147,12 +158,17 @@ Click the live telemetry bar (or **Quick Actions → Live Latency Graph**) to in
   <img src="docs/images/gui_latency_graph.png" alt="Live 60-Second Latency and Jitter Graph" width="700">
 </p>
 
-### Guided Settings Across Every Layer
+### Guided Settings Across All 5 Tabs
 
-| Serial Framing Policy | ESP Wi-Fi & RF Settings |
+<p align="center">
+  <strong>Tab 1 — Connection, Virtual COM Driver &amp; Offline PC Hotspot</strong><br>
+  <img src="docs/images/gui_settings_connection.png" alt="Connection, com0com Driver, and PC Hotspot Tab" width="620">
+</p>
+
+| Tab 2 — Serial Framing Policy | Tab 3 — ESP Wi-Fi & RF Settings |
 | :---: | :---: |
 | ![Serial Framing Tab](docs/images/gui_settings_framing.png) | ![ESP Wi-Fi and RF Tab](docs/images/gui_settings_wifi.png) |
-| **Diagnostics & Wireless OTA** | **Low-Latency Wi-Fi Tuning (13 Reversible Tweaks)** |
+| **Tab 4 — Diagnostics & Wireless OTA** | **Tab 5 — Low-Latency Wi-Fi (13 Reversible Tweaks)** |
 | ![Diagnostics and OTA Tab](docs/images/gui_settings_ota.png) | ![Low-Latency Wi-Fi Tab](docs/images/gui_settings_lowlat.png) |
 
 ---
@@ -176,42 +192,52 @@ At **9600 baud** (`16 B` frames where raw UART wire + idle gap alone takes `17.9
 
 ---
 
+## Quick Troubleshooting
+
+- **Serial app does not list the virtual `COM#` port:** Click **Connect to COM** *before* opening your serial app, and ensure **Settings → Connection → Virtual Driver** is set to **`v3.0.0.0 (Ports Class)`** (some legacy tools only scan Windows `Ports (COM & LPT)`).
+- **Windows Wi-Fi network list looks empty while Low-Latency Mode is ON:** This is expected because background scanning is paused (`autoconfig=no`). Click **Quick Actions → Unlock Wi-Fi Scan (20s)** to pick a network without disabling Low-Latency Mode.
+- **Entered the wrong router SSID/password in Station (`STA`) mode:** Wait **20 seconds** — if the ESP cannot associate, it automatically falls back to its default SoftAP (`ESP-01S_Bridge`, `192.168.4.1`).
+- **Seeing a periodic ~100 ms spike roughly once a minute in SoftAP mode:** Switch to **PC Hotspot** (`ESP STA`) to eliminate laptop client-mode firmware dwells, or switch SoftAP to a quieter channel (`1`, `6`, `11`) and `11G 6M`.
+
+---
+
 ## Technical Deep-Dive (For Engineers & Contributors)
 
 <details>
 <summary><strong>1. Reliable UDP Wire Protocol, Reorder Buffers, Loss Recovery & Backpressure</strong></summary>
 
-Every data-plane datagram on **UDP Port 23** begins with an **8-byte little-endian header** (`struct.Struct('<BBHHBB')`):
+Every data-plane datagram on **UDP Port 23** begins with an **8-byte little-endian header** (`UllHeader` / `struct.Struct('<BBHHBB')`), followed immediately by `[prev_data (prev_len B)][curr_data (remaining UDP bytes, 0..256 B)]`:
 
 | Byte(s) | Field | Purpose |
 | :---: | :--- | :--- |
-| `0` | `type` | Opcode (`PKT_DATA`, `PKT_ACK`, `PKT_PING`, `PKT_PONG`, `PKT_SYN`, `PKT_SYN_ACK`, `PKT_UART_SET`, `PKT_RST`) |
-| `1` | `flags` | Bitmask (`FLAG_NACK`, `FLAG_HAS_REDUNDANT`, `FLAG_PURE_ACK`, etc.) |
+| `0` | `magic` | Frame sync constant (`0xA5` / `ULL_MAGIC`) |
+| `1` | `pkt_type` | Opcode (`PKT_SYN`, `PKT_SYN_ACK`, `PKT_DATA`, `PKT_ACK`, `PKT_PING`, `PKT_PONG`, `PKT_UART_SET`, `PKT_UART_ACK`, `PKT_RST`) |
 | `2–3` | `seq` | 16-bit wrapping sequence number (compared via signed modular `seq_diff`) |
 | `4–5` | `ack` | Cumulative sequence number of the last in-order packet delivered |
-| `6` | `curr_len` | Payload length of `seq` (`0..256` bytes; `0` = valid sequence tombstone on buffer flush) |
-| `7` | `prev_len` | Optional piggybacked length of `seq - 1` (`0..128` bytes for Tier 1 `N−1 FEC`) |
+| `6` | `prev_len` | Optional piggybacked length of `seq - 1` (`0..128` bytes for Tier 1 `N−1 FEC`) |
+| `7` | `flags` | Bitmask: `FLAG_NACK` (`0x01`), `FLAG_FAST_UART` (`0x08`), `FLAG_RETRY_MASK` (`0x70`), `FLAG_DUP_ACK` (`0x80`) |
+
+*`curr_len` is implicit from `udp_len - 8 - prev_len` (`0..256 B`; `0 B` carries a valid sequence tombstone on buffer flushes).*
 
 ```mermaid
 flowchart LR
     subgraph PC["Windows Bridge Engine"]
-        TX["TX Sliced Reader (256 B, TX_WINDOW_HIGH=8)"]
+        PCTX["PC TX Reader (256 B slices, TX_WINDOW_HIGH=8)"]
         PCRX["PC Reorder Buffer + 350 ms Gap Timer"]
     end
     subgraph AIR["UDP Port 23 (8 B Header + N-1 FEC)"]
-        PKT["PKT_DATA (seq, ack, curr, prev N-1)"]
-        NACK["PKT_ACK / FLAG_NACK (1.5 ms debounce)"]
+        UP["PC -> ESP: PKT_DATA (seq, prev N-1)"]
+        DOWN["ESP -> PC: PKT_DATA (seq, prev N-1)"]
     end
     subgraph ESP["ESP8266 Firmware"]
         ESPRX["ESP 8-Slot Reorder Buffer"]
         RING["2,048 B UART TX Ring (Backpressure)"]
-        COAL["Baud-Aware UART Coalescer"]
+        ESPTX["UART Coalescer + 16-Slot TX Window"]
     end
-    TX --> PKT --> ESPRX --> RING
-    COAL --> PKT
-    ESPRX --> NACK --> TX
-    PCRX --> NACK
-    PKT --> PCRX
+    PCTX --> UP --> ESPRX --> RING
+    ESPRX -. "PKT_ACK / FLAG_NACK" .-> PCTX
+    ESPTX --> DOWN --> PCRX
+    PCRX -. "PKT_ACK / FLAG_NACK" .-> ESPTX
 ```
 
 - **4-Tier Loss Recovery:**
@@ -231,10 +257,10 @@ flowchart LR
 
 - **Linker-Wrapped IRAM 802.11 MAC Hooks (`platformio.ini` + `esp_firmware/src/main.cpp`):**
   - Wraps Espressif `libpp.a` symbols (`-Wl,--wrap=lmacProcessTxSuccess`, `--wrap=lmacProcessAckTimeout`, `--wrap=lmacProcessTxError`, `--wrap=wDev_ProcessCollision`) in `IRAM_ATTR` to read real hardware 802.11 MAC ACK/timeout counters in real time.
-  - **Multi-Retry MAC-Aware Fast-ARQ:** When hardware MAC confirms an RF drop (`espMacAckTimeouts` or `espMacTxErrors` incremented), ESP accelerates retransmission across retries `0..5` (`4 → 8 → 14 → 22 → 36 → 60 ms`). When `espMacTxSuccess` confirms the peer's Wi-Fi NIC already hardware-ACKed the frame, retry-0 holds off to `16 ms` to avoid duplicate-packet storms.
+  - **Multi-Retry MAC-Aware Fast-ARQ:** When hardware MAC confirms an unrecovered RF drop (`espMacTxErrors` increments, or all `MAC_RETRY` = 15 hardware retries are exhausted with `espMacTxSuccess` unchanged and `espMacAckTimeouts` delta `≥ 15`), ESP accelerates retransmission across retries `0..5` (`4 → 8 → 14 → 22 → 36 → 60 ms`). When `espMacTxSuccess` confirms the peer's Wi-Fi NIC already hardware-ACKed the frame, retry-0 holds off to `16 ms` to avoid duplicate-packet storms.
 - **802.11 Medium Access & PHY Tuning:**
   - Tunes `AC_BE` EDCA (`AIFS=1, cwMin=3, cwMax=63`), forces `6 Mbps` OFDM hardware ACKs, and sets the hardware retry ceiling to `MAC_RETRY = 15` (exact 4-bit ceiling of `rcReachRetryLimit()`).
-  - Supports live RAM-only PHY (`11B`/`11G`/`11N`), fixed data rate, and TX power switching without resetting Wi-Fi or dropping UDP Port 23.
+  - Supports live RAM-only **Data Rate** and **RF TX Power** switching within the active PHY mode without resetting Wi-Fi or dropping UDP Port 23 *(switching the PHY standard `11B` ↔ `11G` ↔ `11N` resets the MAC and uses EEPROM + reboot)*.
 - **UART Framing, Coalescer & Low-Baud Safety:**
   - Baud-aware single-frame UART coalescer (`140..2400 µs` idle gap) packs contiguous request/response bytes into a single UDP frame without adding artificial delay.
   - Non-blocking TSR drain safely supports `100` to `2,000,000` baud (including slow KWP2000 300/360 baud init sequences) without tripping the ESP8266 watchdog.
