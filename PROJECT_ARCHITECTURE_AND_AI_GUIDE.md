@@ -19,8 +19,8 @@ This project is an ultra-low-latency **Wireless Serial/UART Bridge** engineered 
 3. **4-Tier Loss Recovery & Hardware-Equivalent Flow Control:**
    - **Tier 1 (Piggybacked `N-1` Redundancy):** Every `PKT_DATA` packet automatically carries the previous unacknowledged payload (`seq - 1`, up to `128 B`), healing single Wi-Fi packet drops in **0 ms**.
    - **Tier 2 (`FLAG_NACK` Selective Gap Detection):** Out-of-order packets trigger an immediate `FLAG_NACK` requesting `ack + 1`, recovering gaps in **~2–4 ms**.
-   - **Tier 3 (Graded Fast-ARQ Timer):** Unacknowledged packets retransmit using a symmetric $1.5\times$ schedule starting at **12.0 ms** (`12, 18, 24, 36, 54, 80 ms` cap on both PC and ESP; cumulative `224 ms` $< 250\text{ ms}$ gap-skipper).
-   - **Tier 4 (250 ms Gap-Skip Timeout & Gross-Desync Recovery):** Sequence holes persisting $\ge 250\text{ ms}$ (`DESYNC_GAP_TIMEOUT_MS = 250`) are skipped cleanly, and gross desynchronizations ($d > 40$) fast-forward once destination buffer space permits.
+   - **Tier 3 (Adaptive & Multi-Retry MAC-Aware Fast-ARQ Timer):** PC uses outlier-clamped RFC 6298 Jacobson/Karels **Adaptive Fast-ARQ** (`13–28 ms` dynamic base with `1.0×..3.6×` progression capped at `80 ms`, ignoring isolated `≥60 ms` NIC dwell outliers and clamping single-sample `err` to `±8 ms` while `compute_arq_rto()` preserves the static `12..80 ms` reference schedule). ESP uses **Multi-Retry Hardware-MAC-Aware Fast-ARQ** (`12 ms` default; **`4 → 8 → 14 → 22 → 36 → 60 ms`** fast recovery across retries `0..5` whenever IRAM `espMacTxErrors` or `espMacAckTimeouts` proves hardware MAC dropped the frame; **`16 ms`** retry-0 holdoff when `espMacTxSuccess` proves the peer already 802.11 hardware-ACKed the frame; cumulative `< 350 ms` gap-skipper).
+   - **Tier 4 (350 ms Gap-Skip Timeout & Gross-Desync Recovery):** Sequence holes persisting $\ge 350\text{ ms}$ (`DESYNC_GAP_TIMEOUT_MS = 350`) are skipped cleanly, and gross desynchronizations ($d > 40$) fast-forward once destination buffer space permits.
    - **Bidirectional Backpressure:** ESP refuses packets via `uartTxSpace()` when its 2,048 B TX ring is full without advancing `rxExpectedSeq`; PC `tx_thread` reads in `256 B` (`MAX_UDP_PAYLOAD`) slices and pauses reading `CNG1` whenever `len(_tx_window) >= TX_WINDOW_HIGH (8)`, naturally blocking the tuning app's Win32 `WriteFile` just like an FTDI USB adapter.
 4. **Physical FTDI (`ftser2k.sys`) Behavioral Parity:**
    TX-only application purges (`_purge_app_bound_data`), generational queue invalidation (`_write_gen`), reusable thread-local Win32 `OVERLAPPED` writes (`write_overlapped`) with exact partial-offset resumption, 2.0 s stale RX dropping, `PKT_RST` instant brownout recovery, and in-sequence baud-switch RX purges (`UART_CTL_PURGE_RX`) with 0-byte sequence tombstones.
@@ -50,7 +50,7 @@ This project is an ultra-low-latency **Wireless Serial/UART Bridge** engineered 
 |  |                                                                                              |  |
 |  |  [Version & Configuration]                                                                   |  |
 |  |   - VERSION / bump_version.py : Single SemVer source of truth & CLI version bumper           |  |
-|  |   - config.py                 : Authoritative timeouts (DESYNC_GAP=250ms, STALE=2.0s, etc.)  |  |
+|  |   - config.py                 : Authoritative timeouts (DESYNC_GAP=350ms, STALE=2.0s, etc.)  |  |
 |  |                                                                                              |  |
 |  |  [GUI Layer (Light Slate Theme)]                                                             |  |
 |  |   - main_gui.py               : Main shell, live telemetry, persistent gui_settings.json     |  |
@@ -80,7 +80,8 @@ This project is an ultra-low-latency **Wireless Serial/UART Bridge** engineered 
 |  - WiFi SoftAP Default: "ESP-01S_Bridge", Ch 11, 802.11g @ 12 Mbps Fixed OFDM, 20.5 dBm            |
 |  - Windows Anti-Probe Isolation (SoftAP): Gateway 0.0.0.0 & DNS 127.0.0.1 (blocks NCSI/Google spam)|
 |  - Station (STA) Mode: DHCP or validated Static IP/Gateway (0.0.0.0 DNS) + 20s SoftAP Fallback     |
-|  - ULL-RUDP Engine (UDP Port 23): WMM Voice TOS 0xB8, 16-slot TX Window, 8-slot RX Reorder Cache   |
+|  - ULL-RUDP Engine (UDP Port 23): Tuned AC_BE EDCA (TOS 0x00, AIFS=1, cw=3..63, retry=15, 6M ACKs),|
+|    baud-aware 1-frame UART coalescer, multi-retry MAC-aware ARQ (4..60ms / 16ms), 16 TX / 8 RX slots|
 |  - Session Gating & PKT_RST: Rate-limited PKT_RST (20ms) triggers instant PC SYN re-handshake      |
 |  - Purge Tombstones: purgeUartRxPath() zeroes unacked TX slot payloads without creating seq holes  |
 |  - TSR Drain Delay: Idle-aware exact frame bits (10b 8N1 .. 12b 8E2) + 50us (0us if idle; sync     |
@@ -166,12 +167,12 @@ Every UDP datagram on Port 23 begins with an **8-byte little-endian header** (`U
 
 - **`PKT_SYN` / `PKT_SYN_ACK` Payload:** `UART_CFG_STRUCT` (`<IBBB`, 7 bytes: `baud, bits, parity_ascii, stops`).
 - **`PKT_UART_SET` Payload:** `UART_CFG_V2_STRUCT` (`<IBBBB`, 8 bytes: `baud, bits, parity_ascii, stops, ctl`), where `ctl & 0x01` (`UART_CTL_PURGE_RX`) atomically purges the ESP hardware UART RX FIFO and converts active ESP TX slots into 0-byte tombstones at the exact moment the baud rate changes.
-- **`PKT_PONG` Telemetry Payload:** Standard 4-byte `PKT_PING` (`<I`, timestamp token) returns an 8-byte `PKT_PONG` (`PONG_TELEM_STRUCT = '<IHH'`: `token_u32, vcc_now_mv_u16, vcc_min_mv_u16`), reporting `(0, 0)` for VCC when `VCC_MON` is disabled; non-4-byte pings echo up to 16 bytes verbatim.
+- **`PKT_PONG` Telemetry Payload:** Standard 4-byte `PKT_PING` (`<I`, timestamp token) returns a 16-byte `PKT_PONG` (`PONG_RF_TELEM_STRUCT = '<IHHbbHHH'`: `token_u32, vcc_now_mv_u16, vcc_min_mv_u16, esp_rssi_dbm_i8, esp_noise_dbm_i8, mac_ackto_u16, mac_coll_u16, mac_txok_u16`; backward-compatible with legacy 8-byte `PONG_TELEM_STRUCT`), reporting `(0, 0)` for VCC when `VCC_MON` is disabled; non-4-byte pings echo up to 16 bytes verbatim.
 - **`PKT_ACK` + `FLAG_DUP_ACK` Forensic `Δt_esp` Payload:** When ESP responds to a duplicate `PKT_DATA` (`diff < 0`), it attaches a 2-byte little-endian `uint16_t` (`DUP_ACK_TELEM_STRUCT = '<H'`) reporting elapsed time in `0.1 ms` units since that `seq` was first recorded in `rxSeqTimeRing[32]`, enabling the PC forensic logger to distinguish outbound PC TX stalls (`< 3.5 ms`) from return ESP→PC delays (`≥ 7.0 ms`). Normal ACKs and `PKT_UART_ACK` remain 8 bytes (0-byte payload).
 
 ### 4.2 TCP Port 24 Administrative Commands
 ASCII newline-terminated commands (`CTRL_LINE_BUF_SIZE = 256` bytes; lines $> 255\text{ B}$ return `ERR LINE_TOO_LONG`):
-- `QUERY` / `STATUS` — Returns `+STATUS:VER="...",MAC="...",MODE=...,PHY=...,POWER=...,RATE=...,BAUD=...,STA_IP="...",VCC=...,VCC_BOOT=...,VCC_MIN=...,VCC_RIPPLE=...,VCC_MON=...,LOOP_MAX=...,ESP_ARQ=...,PLL_OFF=...,FREQ_FILT=...,FREQ_RAW=...`.
+- `QUERY` / `STATUS` — Returns `+STATUS:VER="...",MAC="...",MODE=...,PHY=...,POWER=...,RATE=...,BAUD=...,STA_IP="...",VCC=...,VCC_BOOT=...,VCC_MIN=...,VCC_RIPPLE=...,VCC_MON=...,LOOP_MAX=...,ESP_ARQ=...,PLL_OFF=...,FREQ_FILT=...,FREQ_RAW=...,NOISE=...,MAC_OK=...,MAC_ACKTO=...,MAC_COLL=...,MAC_ERR=...`.
 - `VER` / `VERSION` — Returns `OK VER <FIRMWARE_VERSION>`.
 - `SCAN_WIFI` — Starts a **non-blocking asynchronous** 2.4 GHz scan (`WiFi.scanNetworks(true, true)`) polled in `handleControlClient()` so `handleUdpData()` continues servicing real-time serial packets uninterrupted; streams `+NETWORKS:COUNT=n`, `+NET:...`, `OK SCAN`.
 - `FLUSH` — Purges ESP `uartTxRing`, drains UART0 RX FIFO, converts active `txWindow` slots to 0-byte tombstones, and clears `rxReorderBuf`.
@@ -204,7 +205,7 @@ Violating any invariant below will re-introduce historical regressions and break
 1. **Never Purge `CNG1` RX Automatically (`HIST-02`):** Bytes just written by the tuning app to `COMx` sit in `CNG1` RX. Automatic purges (`on_app_connected`, `on_app_disconnected`, `_handle_baud_event`, `_purge_app_bound_data`) MUST ONLY call `purge_serial_tx()` (`PURGE_TXABORT | PURGE_TXCLEAR`). `purge_comm_all()` is strictly reserved for explicit user clicks on **Flush Buffers** under `self._serial_lock`.
 2. **Never Gate Serial I/O on `DSR == True` (`HIST-03`):** 3-wire ECU apps disable DTR. Keep `_app_open` tri-state (`None` = deliver, `True` = open, `False` = observed DSR drop, auto-reconnecting on any TX byte or baud/line event).
 3. **256-Byte Sliced TX Reads & Matched Window Depth (`BUG-63-12`, `BUG-65-01`, `BUG-65-03`):** `tx_thread` must read at most `MAX_UDP_PAYLOAD (256)` bytes per loop iteration and pause while `len(_tx_window) >= TX_WINDOW_HIGH (8)`, matching ESP `RX_REORDER_SLOTS (8)`.
-4. **Backpressure vs. Packet-Loss Separation (`BUG-63-02`, `BUG-63-03`, `BUG-63-14`):** Never store out-of-order packets, emit `FLAG_NACK`, or run the 250 ms gap-skipper while the local destination buffer is full (`_serial_tx_queue.full()` on PC; `uartTxSpace() < len` or `uartTxCount > 0` on ESP).
+4. **Backpressure vs. Packet-Loss Separation (`BUG-63-02`, `BUG-63-03`, `BUG-63-14`):** Never store out-of-order packets, emit `FLAG_NACK`, or run the 350 ms gap-skipper while the local destination buffer is full (`_serial_tx_queue.full()` on PC; `uartTxSpace() < len` or `uartTxCount > 0` on ESP).
 5. **In-Band Escape Chronological Ordering (`BUG-63-16`):** `InBandParser.parse_and_forward()` must flush accumulated `net_payload` bytes BEFORE executing `_handle_event()` for any `NON_DATA_EVENTS`.
 
 ### 5.4 ESP8266 Real-Time Timing, RF Calibration & Testing Invariants

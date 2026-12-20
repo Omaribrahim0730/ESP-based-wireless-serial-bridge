@@ -82,6 +82,7 @@ public:
     IPAddress configured_dns1;
     int pending_scan_ticks = 0;
     int mock_scan_count = 1;
+    int last_softap_beacon_ms = 0;
 
     WiFiMode_t getMode() const { return mode_; }
     wl_status_t status() const { return status_; }
@@ -89,7 +90,10 @@ public:
     void persistent(bool) {}
     void mode(WiFiMode_t m) { mode_ = m; }
     void softAPConfig(IPAddress, IPAddress, IPAddress) {}
-    bool softAP(const char*, const char*, int = 1, int = 0, int = 4, int = 100) { return true; }
+    bool softAP(const char*, const char*, int = 1, int = 0, int = 4, int beacon_ms = 100) {
+        last_softap_beacon_ms = beacon_ms;
+        return true;
+    }
     DhcpServerMock& softAPDhcpServer() { return dhcp_; }
     void config(IPAddress ip, IPAddress gw, IPAddress sn,
                 IPAddress dns1 = IPAddress(0, 0, 0, 0),

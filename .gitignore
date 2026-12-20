@@ -1,0 +1,30 @@
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# PyInstaller build outputs & generated specs (publish .exe via GitHub Releases)
+build/
+dist/
+*.spec
+
+# PlatformIO ESP8266 build artifacts
+esp_firmware/.pio/
+
+# Compiled native C++ test DLL (auto-rebuilt by tests/native_esp_harness.py)
+tests/mock_sdk/*.dll
+tests/mock_sdk/*.so
+tests/mock_sdk/*.o
+
+# Local logs, backups, editor settings & scratch files
+logs/
+*.log
+*.bak
+*.tmp
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

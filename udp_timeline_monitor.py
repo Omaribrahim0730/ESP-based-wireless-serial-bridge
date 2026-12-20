@@ -18,7 +18,7 @@ microsecond timeline of all serial + UDP events and an automated root-cause verd
 
 Usage:
   1. Full End-to-End Mode (COMx <-> com0com <-> BridgeEngine <-> UDP <-> ESP):
-     (Close 'Wireless serial bridge v6.exe' first so this tool can instrument BridgeEngine directly)
+     (Close 'Wireless serial bridge v7.exe' first so this tool can instrument BridgeEngine directly)
      python udp_timeline_monitor.py [COM_PORT] [BAUD] [COUNT] [SIZE] [--duration SEC] [--spike-ms 20]
 
   2. Direct UDP Mode (Bypasses com0com/pySerial; tests BridgeEngine UDP <-> ESP directly):
@@ -322,9 +322,9 @@ def run_monitor():
             test_cng = serial.Serial(bridge_engine.COM_PORT, timeout=0.1)
             test_cng.close()
         except Exception:
-            print("\n [!] Notice: \\\\.\\CNG1 is currently held open by another process (e.g. 'Wireless serial bridge v6.exe').")
+            print("\n [!] Notice: \\\\.\\CNG1 is currently held open by another process (e.g. 'Wireless serial bridge v7.exe').")
             print("     • To trace the FULL 6-stage pipeline (COMx -> com0com -> BridgeEngine -> UDP -> ESP),")
-            print("       close 'Wireless serial bridge v6.exe' and run this command again.")
+            print("       close 'Wireless serial bridge v7.exe' and run this command again.")
             print("     • Switching automatically to --direct-udp mode to trace UDP <-> ESP directly right now!\n")
             direct_udp = True
 

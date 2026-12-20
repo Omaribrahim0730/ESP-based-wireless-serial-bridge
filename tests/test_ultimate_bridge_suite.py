@@ -49,11 +49,13 @@ from core.protocol import (
     FLAG_NONE,
     FLAG_NACK,
     ULL_HEADER_STRUCT,
+    UART_CFG_STRUCT,
     UART_CFG_V2_STRUCT,
     UART_CTL_PURGE_RX,
     PING_PAYLOAD_STRUCT,
     PONG_TELEM_STRUCT,
     TX_WINDOW_HIGH,
+    ARQ_RTO_MAX_S,
     compute_arq_rto,
 )
 from native_esp_harness import NativeEspFirmware
@@ -446,10 +448,10 @@ class TestUltimateBridgeSuite(unittest.TestCase):
         self.link.feed_pc_rx_datagram(pkt1)
         self.link.feed_pc_rx_datagram(pkt2)
 
-        # Simulate 300ms passing while app is still paused (> 250ms desync_gap_timeout_s)
+        # Simulate 400ms passing while app is still paused (> 350ms desync_gap_timeout_s)
         # Run the gap-skipping check from heartbeat_thread
         if self.engine._rx_reorder_gap_start > 0.0:
-            self.engine._rx_reorder_gap_start -= 0.300
+            self.engine._rx_reorder_gap_start -= 0.400
         stop_hb = threading.Event()
         t_hb = threading.Thread(
             target=self.engine.heartbeat_thread,
@@ -519,8 +521,8 @@ class TestUltimateBridgeSuite(unittest.TestCase):
         self.fw.step()
         self.fw.pop_all_udp_tx()
 
-        # Advance 260ms so the 250ms gap skipper fires while uartTxCount is STILL > 0
-        self.fw.advance_time_ms(260.0)
+        # Advance 360ms so the 350ms gap skipper fires while uartTxCount is STILL > 0
+        self.fw.advance_time_ms(360.0)
         self.fw.step()
         self.assertEqual(
             self.fw.rx_expected_seq,
@@ -1115,8 +1117,8 @@ class TestUltimateBridgeSuite(unittest.TestCase):
         self.fw.step()
         self.fw.pop_all_udp_tx()
 
-        # Advance 260ms (>= 250ms REORDER_GAP_TIMEOUT_MS)
-        self.fw.advance_time_ms(260.0)
+        # Advance 360ms (>= 350ms REORDER_GAP_TIMEOUT_MS)
+        self.fw.advance_time_ms(360.0)
         self.fw.step()
         self.assertEqual(self.fw.rx_expected_seq, 3)
         self.assertEqual(self.fw.pop_uart_wire_tx(), b"PKT2_")
@@ -1131,8 +1133,8 @@ class TestUltimateBridgeSuite(unittest.TestCase):
         self.link.feed_pc_rx_datagram(pack_ull(PKT_DATA, seq=4, ack=0, payload=b"PC_PKT4_"))
         self.link.pc_to_esp_wire.clear()
 
-        # Age gap past 250ms
-        self.engine._rx_reorder_gap_start -= 0.260
+        # Age gap past 350ms
+        self.engine._rx_reorder_gap_start -= 0.360
         stop_hb = threading.Event()
         t_hb = threading.Thread(target=self.engine.heartbeat_thread, args=(self.link.mock_sock, stop_hb), daemon=True)
         t_hb.start()
@@ -2376,7 +2378,7 @@ class TestUltimateBridgeSuite(unittest.TestCase):
         self.fw.step()
         pongs = [unpack_ull(raw) for _, _, raw in self.fw.pop_all_udp_tx() if unpack_ull(raw)[1] == PKT_PONG]
         self.assertEqual(len(pongs), 1)
-        tok, v_now, v_min = PONG_TELEM_STRUCT.unpack(pongs[0][7])
+        tok, v_now, v_min = PONG_TELEM_STRUCT.unpack_from(pongs[0][7])
         self.assertEqual(tok, 0x11223344)
         self.assertEqual(v_now, 3450)
         self.assertEqual(v_min, 3305)
@@ -2396,7 +2398,7 @@ class TestUltimateBridgeSuite(unittest.TestCase):
         self.fw.step()
         pongs_off = [unpack_ull(raw) for _, _, raw in self.fw.pop_all_udp_tx() if unpack_ull(raw)[1] == PKT_PONG]
         self.assertEqual(len(pongs_off), 1)
-        tok2, v_now2, v_min2 = PONG_TELEM_STRUCT.unpack(pongs_off[0][7])
+        tok2, v_now2, v_min2 = PONG_TELEM_STRUCT.unpack_from(pongs_off[0][7])
         self.assertEqual(tok2, 0x55667788)
         self.assertEqual((v_now2, v_min2), (0, 0))
 
@@ -3684,6 +3686,434 @@ class TestUltimateBridgeSuite(unittest.TestCase):
                 os.rmdir(tmp_dir)
             except Exception:
                 pass
+
+    def test_b30_esp_two_way_rf_rssi_noisefloor_and_hw_mac_telemetry(self):
+        """Verify ESP8266 SoftAP peer RSSI (ic_get_rssi), hardware RF noise floor (ram_get_noisefloor),
+        hardware MAC counters in +STATUS and 16-byte PKT_PONG, 16-bit wraparound delta decoding in
+        BridgeEngine, and two-way asymmetric RF alerting in TelemetryGraphWindow."""
+        import logging
+        import tkinter as tk
+        from unittest.mock import MagicMock
+        from core.protocol import (
+            ULL_MAGIC, PKT_SYN, PKT_PING, PKT_PONG, FLAG_NONE,
+            ULL_HEADER_STRUCT, UART_CFG_STRUCT, PING_PAYLOAD_STRUCT, PONG_RF_TELEM_STRUCT,
+        )
+        from core.esp_control import format_esp_status_report
+        from gui.theme import ACCENT_RED
+        from main_gui import TuningBridgeApp
+
+        # 1. Native compiled C++ ESP firmware reports SoftAP peer RSSI, Noise Floor, and HW MAC counters
+        self.fw.set_rf_telemetry(ap_rssi=-74, nf_qdb=-368, mac_ok=500, mac_ackto=7, mac_coll=3, mac_err=1)
+
+        # Send +STATUS over TCP Port 24
+        st_reply = self.fw.send_ctrl_command("STATUS")
+        self.assertIn("RSSI=-74", st_reply)
+        self.assertIn("NOISE=-92", st_reply)
+        self.assertIn("MAC_OK=500", st_reply)
+        self.assertIn("MAC_ACKTO=7", st_reply)
+        self.assertIn("MAC_COLL=3", st_reply)
+        self.assertIn("MAC_ERR=1", st_reply)
+
+        # Verify formatted diagnostic report shows SoftAP RX RSSI, Noise Floor + SNR, and HW MAC TX
+        report, cfg = format_esp_status_report(st_reply)
+        self.assertIn("-74 dBm (SoftAP RX)", report)
+        self.assertIn("Noise Floor: -92 dBm (SNR: +18 dB)", report)
+        self.assertIn("HW MAC TX: OK=500, AckTO=7, Coll=3, Err=1", report)
+
+        # 2. Native C++ ESP firmware emits 16-byte PKT_PONG with RF + HW MAC counters
+        self.link.establish_syn_session(baud=9600)
+        self.fw.pop_all_udp_tx()
+
+        self.fw.set_rf_telemetry(ap_rssi=-68, nf_qdb=-376, mac_ok=65534, mac_ackto=65535, mac_coll=10, mac_err=0)
+        self.fw.push_udp_rx(
+            pack_ull(PKT_PING, seq=0, ack=0, payload=PING_PAYLOAD_STRUCT.pack(0x12345678)),
+            ip=self.link.pc_ip,
+            port=self.link.pc_port,
+        )
+        self.fw.step()
+        pongs = [raw for _, _, raw in self.fw.pop_all_udp_tx() if len(raw) >= 8 and raw[1] == PKT_PONG]
+        self.assertEqual(len(pongs), 1)
+        body1 = pongs[0][8:]
+        self.assertEqual(len(body1), PONG_RF_TELEM_STRUCT.size)
+        tok, v_now, v_min, e_rssi, e_nf, ackto16, coll16, txok16 = PONG_RF_TELEM_STRUCT.unpack(body1)
+        self.assertEqual(tok, 0x12345678)
+        self.assertEqual(e_rssi, -68)
+        self.assertEqual(e_nf, -94)
+        self.assertEqual(ackto16, 65535)
+        self.assertEqual(coll16, 10)
+        self.assertEqual(txok16, 65534)
+
+        # 3. Verify BridgeEngine 16-bit wraparound delta tracking across two 16-byte PONGs
+        eng = BridgeEngine(serial_port="COM99", use_com0com=False, esp_host="127.0.0.1")
+        fake_sock = MagicMock()
+        eng.sock = fake_sock
+        pong_dg1 = pongs[0]
+        self.fw.set_rf_telemetry(ap_rssi=-82, nf_qdb=-360, mac_ok=5, mac_ackto=4, mac_coll=12, mac_err=0)
+        self.fw.push_udp_rx(
+            pack_ull(PKT_PING, seq=0, ack=0, payload=PING_PAYLOAD_STRUCT.pack(0x12345679)),
+            ip=self.link.pc_ip,
+            port=self.link.pc_port,
+        )
+        self.fw.step()
+        pongs2 = [raw for _, _, raw in self.fw.pop_all_udp_tx() if len(raw) >= 8 and raw[1] == PKT_PONG]
+        pong_dg2 = pongs2[0]
+
+        eng._ping_send_times[0x12345678] = time.perf_counter() - 0.004
+        eng._ping_send_times[0x12345679] = time.perf_counter() - 0.006
+        stop_ev = threading.Event()
+        pkts_iter = iter([
+            (pong_dg1, ("127.0.0.1", 23)),
+            (pong_dg2, ("127.0.0.1", 23)),
+        ])
+
+        def _fake_recv(_sz):
+            try:
+                return next(pkts_iter)
+            except StopIteration:
+                stop_ev.set()
+                raise socket.timeout()
+
+        fake_sock.recvfrom.side_effect = _fake_recv
+        eng.rx_thread(session_sock=fake_sock, session_stop=stop_ev)
+
+        telem = eng.get_telemetry()
+        self.assertEqual(telem["esp_rssi_dbm"], -82)
+        self.assertEqual(telem["esp_noise_dbm"], -90)
+        self.assertEqual(telem["esp_mac_tx_ok"], 7)   # (5 - 65534) & 0xFFFF = 7
+        self.assertEqual(telem["esp_mac_ack_to"], 5)  # (4 - 65535) & 0xFFFF = 5
+        self.assertEqual(telem["esp_mac_coll"], 2)    # (12 - 10) & 0xFFFF = 2
+
+        # Verify zero sentinel in PONG clears stale RSSI/Noise to None, and STA RSSI=0 formats as N/A
+        rep_sta_disc, _ = format_esp_status_report("+STATUS:VER=\"6.9.4\",MODE=STA,RSSI=0")
+        self.assertIn("RSSI: N/A)", rep_sta_disc)
+        pong_zero = ULL_HEADER_STRUCT.pack(ULL_MAGIC, PKT_PONG, 0, 0, 0, FLAG_NONE) + PONG_RF_TELEM_STRUCT.pack(
+            0x1234567A, 0, 0, 0, 0, 4, 12, 5
+        )
+        eng._ping_send_times[0x1234567A] = time.perf_counter() - 0.003
+        stop_ev2 = threading.Event()
+        pkts_iter2 = iter([(pong_zero, ("127.0.0.1", 23))])
+
+        def _fake_recv2(_sz):
+            try:
+                return next(pkts_iter2)
+            except StopIteration:
+                stop_ev2.set()
+                raise socket.timeout()
+
+        eng._session_down.clear()
+        fake_sock.recvfrom.side_effect = _fake_recv2
+        eng.rx_thread(session_sock=fake_sock, session_stop=stop_ev2)
+        telem_cleared = eng.get_telemetry()
+        self.assertIsNone(telem_cleared["esp_rssi_dbm"])
+        self.assertIsNone(telem_cleared["esp_noise_dbm"])
+
+        # 4. TelemetryGraphWindow highlights asymmetric link (PC -55 dBm vs ESP -82 dBm -> RED!)
+        logger = logging.getLogger("tuning_bridge")
+        orig_handlers = list(logger.handlers)
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            app = TuningBridgeApp(root, settings_file="")
+            mock_eng = MagicMock()
+            mock_eng.is_connected.return_value = True
+            now_m = time.monotonic()
+            mock_telem = {
+                "last_rtt_ms": 4.5,
+                "avg_rtt_ms": 5.0,
+                "avg_60s_rtt_ms": 5.0,
+                "max_rtt_ms": 12.0,
+                "max_60s_rtt_ms": 12.0,
+                "p99_rtt_ms": 10.0,
+                "samples_60s": 20,
+                "fec_recoveries": 0,
+                "arq_retries": 1,
+                "esp_arq_retries": 0,
+                "dup_acks": 1,
+                "esp_vcc_mv": 0,
+                "esp_vcc_min_mv": 0,
+                "wlan_rssi_dbm": -55,
+                "wlan_tx_mbps": 12.0,
+                "esp_rssi_dbm": -82,
+                "esp_noise_dbm": -90,
+                "esp_mac_tx_ok": 120,
+                "esp_mac_ack_to": 5,
+                "esp_mac_coll": 2,
+            }
+            mock_eng.get_telemetry.return_value = mock_telem
+            mock_eng.get_telemetry_graph_snapshot.return_value = (now_m, [(now_m - 1.0, 4.5, False)], [], mock_telem)
+            app.engine = mock_eng
+            app.open_telemetry_graph()
+            root.update_idletasks()
+            wlan_txt = app.telemetry_graph._lbl_wlan.cget("text")
+            counts_txt = app.telemetry_graph._lbl_counts.cget("text")
+            self.assertIn("PC -55 dBm / ESP -82 dBm", wlan_txt)
+            self.assertIn("NF -90", wlan_txt)
+            self.assertEqual(app.telemetry_graph._lbl_wlan.cget("fg"), ACCENT_RED)
+            self.assertIn("ESP-MAC AckTO: 5", counts_txt)
+
+            app.telemetry_graph.close()
+            app.telemetry_graph.destroy()
+            app = None
+            gc.collect()
+        finally:
+            try:
+                if tk.Tk.winfo_exists(root):
+                    for after_id in root.tk.call("after", "info"):
+                        root.after_cancel(after_id)
+                    root.destroy()
+            except Exception:
+                pass
+            logger.handlers = orig_handlers
+
+    def test_b31_esp_mac_edca_tuning_1frame_coalescing_mac_aware_arq_and_adaptive_rto(self):
+        """Verify live-silicon-proven Phase 6 RF/MAC & latency optimizations:
+        - Default AC_BE UDP TOS (0x00) + tuned EDCA (AIFS=2, cwMin=7, cwMax=63) + 11 MAC retries
+        - PHY-safe 6 Mbps OFDM ACK lock (ON in 11G/11N, OFF in 11B) & 100ms SoftAP beacon
+        - Non-monotonic NONOSDK support_rate enum cap fix (9M/18M never advertise 54M; 11B AUTO valid)
+        - 1-packet-per-frame 9600-baud UART RX coalescing (8N1 & 8E1) + immediate low-baud ACK
+        - MAC-aware ESP Fast-ARQ (4ms fast recovery on HW MAC drop; 16ms holdoff on HW MAC ACK)
+        - PC-side Jacobson/Karels Adaptive Fast-ARQ RTO [16..28 ms] with clean session reset
+        """
+        # 1. Verify ESP C++ firmware fresh factory boot defaults (AC_BE, EDCA, retry limit, ACK6M, 100ms beacon)
+        fw = NativeEspFirmware()
+        self.assertIn("OK FACTORY_RESET", fw.send_ctrl_command("FACTORY_RESET"))
+        fw.reset()
+        self.assertEqual(fw.data_udp_tos, 0x00)
+        self.assertEqual(fw.ac_param, (2, 1, 2, 6))
+        self.assertEqual(fw.mac_retry_limit, 15)
+        self.assertTrue(fw.force_ack6m)
+        self.assertEqual(fw.softap_beacon_ms, 100)
+        self.assertEqual(fw.sup_rate_range, (4, 5))  # RATE_11G6M..RATE_11G12M
+
+        # 2. Verify PHY-safe ACK6M toggle & non-monotonic enum support_rate cap fix
+        self.assertIn("OK PHY=11B", fw.send_ctrl_command("SET_PHY 11B 68 11M"))
+        self.assertFalse(fw.force_ack6m)  # Must disable 6M OFDM ACK in pure 11B
+        self.assertIn("OK PHY=11B,POWER=68,RATE=AUTO", fw.send_ctrl_command("SET_PHY 11B 68 AUTO"))
+        self.assertEqual(fw.sup_rate_range, (0, 3))  # RATE_11B5M(0)..RATE_11B2M(3), min <= max
+
+        self.assertIn("OK PHY=11G,POWER=68,RATE=9M", fw.send_ctrl_command("SET_PHY 11G 68 9M"))
+        self.assertTrue(fw.force_ack6m)
+        self.assertEqual(fw.sup_rate_range, (4, 5))  # Capped at 12M (index 5), never leaks 54M (index 8)
+
+        self.assertIn("OK PHY=11G,POWER=68,RATE=18M", fw.send_ctrl_command("SET_PHY 11G 68 18M"))
+        self.assertEqual(fw.sup_rate_range, (4, 6))  # Capped at 24M (index 6), never leaks 54M
+
+        self.assertIn("OK PHY=11G,POWER=68,RATE=AUTO", fw.send_ctrl_command("SET_PHY 11G 68 AUTO"))
+        self.assertEqual(fw.sup_rate_range, (0, 11))
+
+        # 3. Verify 9600-baud immediate ACK (0us wait when RX empty) + 1-packet-per-frame coalescing
+        fw.reset()
+        syn_9600 = pack_ull(PKT_SYN, seq=0, ack=0, payload=UART_CFG_STRUCT.pack(9600, 8, ord("N"), 1))
+        fw.push_udp_rx(syn_9600, ip="192.168.4.2", port=55000)
+        fw.step()
+        self.assertEqual(len(fw.pop_all_udp_tx()), 1)  # PKT_SYN_ACK
+
+        # PC sends DATA at 9600 baud with empty UART RX -> ESP must ACK immediately (0us delay)
+        fw.push_udp_rx(pack_ull(PKT_DATA, seq=1, ack=0, payload=b"\x81\x10\x01\x92"), ip="192.168.4.2", port=55000)
+        fw.step()
+        ack_pkts = fw.pop_all_udp_tx()
+        self.assertEqual(len(ack_pkts), 1)
+        _, ptype, _, ack_seq, _, _, _, _ = unpack_ull(ack_pkts[0][2])
+        self.assertEqual(ptype, PKT_ACK)
+        self.assertEqual(ack_seq, 1)
+
+        # Trickle a 12-byte ECU frame at 9600 8N1 (1 byte every 1042us) -> MUST coalesce into 1 UDP packet
+        ecu_frame = bytes(range(0x10, 0x1C))
+        for i, b in enumerate(ecu_frame):
+            fw.push_uart_rx(bytes([b]))
+            if i < len(ecu_frame) - 1:
+                fw.advance_time_us(1042)
+                fw.step()
+                self.assertEqual(len(fw.pop_all_udp_tx()), 0, f"Premature mid-frame split after byte {i+1}/12")
+        fw.advance_time_us(1260)  # > 1221us tightened 9600 8N1 idleGapUs (1.125*char + 50us)
+        fw.step()
+        rx_pkts = fw.pop_all_udp_tx()
+        self.assertEqual(len(rx_pkts), 1)
+        _, ptype_d, _, _, _, _, _, payload_d = unpack_ull(rx_pkts[0][2])
+        self.assertEqual(ptype_d, PKT_DATA)
+        self.assertEqual(payload_d, ecu_frame)
+
+        # Verify 11-bit framing (9600 8E1: 1145us/byte) also coalesces 12 bytes without mid-frame split
+        fw.reset()
+        syn_8e1 = pack_ull(PKT_SYN, seq=0, ack=0, payload=UART_CFG_STRUCT.pack(9600, 8, ord("E"), 1))
+        fw.push_udp_rx(syn_8e1, ip="192.168.4.2", port=55000)
+        fw.step()
+        fw.pop_all_udp_tx()
+        for i, b in enumerate(ecu_frame):
+            fw.push_uart_rx(bytes([b]))
+            if i < len(ecu_frame) - 1:
+                fw.advance_time_us(1146)
+                fw.step()
+                self.assertEqual(len(fw.pop_all_udp_tx()), 0, f"Premature 8E1 split after byte {i+1}/12")
+        fw.advance_time_us(1380)  # > 1338us tightened 9600 8E1 idleGapUs
+        fw.step()
+        rx_8e1 = fw.pop_all_udp_tx()
+        self.assertEqual(len(rx_8e1), 1)
+        self.assertEqual(unpack_ull(rx_8e1[0][2])[7], ecu_frame)
+
+        # Verify 115200 8N1 (87us/byte) coalesces without mid-frame split and flushes tightly at ~146us (<200us)
+        fw.reset()
+        syn_115k_c = pack_ull(PKT_SYN, seq=0, ack=0, payload=UART_CFG_STRUCT.pack(115200, 8, ord("N"), 1))
+        fw.push_udp_rx(syn_115k_c, ip="192.168.4.2", port=55000)
+        fw.step()
+        fw.pop_all_udp_tx()
+        for i, b in enumerate(ecu_frame):
+            fw.push_uart_rx(bytes([b]))
+            if i < len(ecu_frame) - 1:
+                fw.advance_time_us(87)
+                fw.step()
+                self.assertEqual(len(fw.pop_all_udp_tx()), 0, f"Premature 115200 split after byte {i+1}/12")
+        fw.advance_time_us(160)  # > 146us tightened 115200 idleGapUs (vs legacy 250us floor)
+        fw.step()
+        rx_115k = fw.pop_all_udp_tx()
+        self.assertEqual(len(rx_115k), 1)
+        self.assertEqual(unpack_ull(rx_115k[0][2])[7], ecu_frame)
+
+        # 4. Verify MAC-aware ESP Fast-ARQ (4ms fast recovery on HW MAC drop/error; 16ms holdoff on HW MAC ACK)
+        fw.reset()
+        syn_115k = pack_ull(PKT_SYN, seq=0, ack=0, payload=UART_CFG_STRUCT.pack(115200, 8, ord("N"), 1))
+        fw.push_udp_rx(syn_115k, ip="192.168.4.2", port=55000)
+        fw.step()
+        fw.pop_all_udp_tx()
+
+        # Case A: HW MAC retry exhaustion (ackTO += 15 with 0 TX ok) triggers multi-retry MAC-aware recovery
+        # (retry 1 @ 4ms, retry 2 @ +8ms instead of blind 18ms, retry 3 @ +14ms instead of blind 24ms)
+        fw.set_rf_telemetry(-50, -372, mac_ok=10, mac_ackto=100, mac_err=0)
+        fw.push_uart_rx(b"MAC_EXHAUST_FAST")
+        fw.advance_time_ms(3.0)
+        fw.step()
+        self.assertEqual(len(fw.pop_all_udp_tx()), 1)
+        fw.set_rf_telemetry(-50, -372, mac_ok=10, mac_ackto=115, mac_err=0)  # All 15 HW retries timed out
+        fw.advance_time_ms(4.2)
+        fw.step()
+        fast_retry = fw.pop_all_udp_tx()
+        self.assertEqual(len(fast_retry), 1)
+        self.assertEqual((unpack_ull(fast_retry[0][2])[5] >> 4) & 0x07, 1)
+
+        # Retry #2 also hits HW MAC drop -> fires at 8ms (not blind 18ms!)
+        fw.set_rf_telemetry(-50, -372, mac_ok=10, mac_ackto=130, mac_err=0)
+        fw.advance_time_ms(8.2)
+        fw.step()
+        fast_retry2 = fw.pop_all_udp_tx()
+        self.assertEqual(len(fast_retry2), 1)
+        self.assertEqual((unpack_ull(fast_retry2[0][2])[5] >> 4) & 0x07, 2)
+
+        # Retry #3 also hits HW MAC drop -> fires at 14ms (not blind 24ms!)
+        fw.set_rf_telemetry(-50, -372, mac_ok=10, mac_ackto=145, mac_err=0)
+        fw.advance_time_ms(14.2)
+        fw.step()
+        fast_retry3 = fw.pop_all_udp_tx()
+        self.assertEqual(len(fast_retry3), 1)
+        self.assertEqual((unpack_ull(fast_retry3[0][2])[5] >> 4) & 0x07, 3)
+
+        # Case B: HW 802.11 MAC ACK confirmed -> holds off past 12ms and retries at 16ms
+        fw.reset()
+        fw.push_udp_rx(syn_115k, ip="192.168.4.2", port=55000)
+        fw.step()
+        fw.pop_all_udp_tx()
+        fw.set_rf_telemetry(-50, -372, mac_ok=20, mac_err=0)
+        fw.push_uart_rx(b"MAC_OK_HOLDOFF")
+        fw.advance_time_ms(3.0)
+        fw.step()
+        self.assertEqual(len(fw.pop_all_udp_tx()), 1)
+        fw.set_rf_telemetry(-50, -372, mac_ok=21, mac_err=0)  # Peer HW-ACKed frame!
+        fw.advance_time_ms(13.0)  # > 12ms default, < 16ms MAC-confirmed holdoff
+        fw.step()
+        self.assertEqual(len(fw.pop_all_udp_tx()), 0)
+        fw.advance_time_ms(3.5)  # 16.5ms total -> retry #1
+        fw.step()
+        held_retry = fw.pop_all_udp_tx()
+        self.assertEqual(len(held_retry), 1)
+        self.assertEqual((unpack_ull(held_retry[0][2])[5] >> 4) & 0x07, 1)
+
+        # 5. Verify PC-side Outlier-Clamped Jacobson/Karels Adaptive Fast-ARQ RTO [13..28 ms] in BridgeEngine
+        eng = BridgeEngine(serial_port="MOCK", use_com0com=False, enable_wlan_diag=False)
+        self.assertTrue(eng.adaptive_arq_enabled)
+        self.assertAlmostEqual(eng._compute_live_arq_rto(0), 0.013, places=5)
+        for _ in range(10):
+            eng._update_rtt_sample(3.0, had_retry=False)
+        self.assertAlmostEqual(eng._compute_live_arq_rto(0), 0.013, places=5)
+        # Isolated >=60ms dwell outlier must be ignored completely; single 45ms tail must NOT slam RTO to 28ms
+        eng._update_rtt_sample(110.0, had_retry=False)
+        self.assertAlmostEqual(eng._compute_live_arq_rto(0), 0.013, places=5)
+        eng._update_rtt_sample(45.0, had_retry=False)
+        self.assertLess(eng._compute_live_arq_rto(0), 0.018)
+        for sample in (5.0, 22.0, 6.0, 24.0, 8.0, 26.0, 7.0, 25.0):
+            eng._update_rtt_sample(sample, had_retry=False)
+        adapted = eng._compute_live_arq_rto(0)
+        self.assertGreater(adapted, 0.018)
+        self.assertLessEqual(adapted, 0.028)
+        self.assertAlmostEqual(eng._compute_live_arq_rto(6), ARQ_RTO_MAX_S, places=5)
+        eng._reset_ull_state()
+        self.assertAlmostEqual(eng._compute_live_arq_rto(0), 0.013, places=5)
+
+        eng_static = BridgeEngine(serial_port="MOCK", use_com0com=False, enable_wlan_diag=False, adaptive_arq_enabled=False)
+        self.assertAlmostEqual(eng_static._compute_live_arq_rto(0), compute_arq_rto(0), places=5)
+
+    def test_b32_bug_69_05_pc_fec_jump_prunes_stale_reorder_entry_never_rewinds_expected_seq(self):
+        """BUG-69-05 (CRITICAL): Reproduces the exact live-drive failure where packet N+2 (e.g. 19205)
+        is stored in PC `_rx_reorder_buf` while waiting for N (19203), then N arrives (expected -> N+1),
+        and then a retransmission of N+2 arrives carrying Tier-1 FEC (`prev_data=N+1, cur_data=N+2`).
+        Advancing `_rx_expected_seq` by +2 MUST prune N+2 from `_rx_reorder_buf` so it never remains
+        as a zombie that rewinds `_rx_expected_seq` backwards 350ms later, injects duplicate serial
+        bytes, and causes a second 350ms gap stall.
+        """
+        self.link.establish_syn_session(baud=115200)
+        self.engine._app_open = True
+        self.engine._rx_expected_seq = 19203
+        self.engine._rx_reorder_gap_seq = 19203
+
+        # 1. Out-of-order seq=19205 arrives while PC expects 19203 -> cached in _rx_reorder_buf[19205]
+        self.link.feed_pc_rx_datagram(pack_ull(PKT_DATA, seq=19205, ack=0, payload=b"[19205]"))
+        self.assertIn(19205, self.engine._rx_reorder_buf)
+        self.assertGreater(self.engine._rx_reorder_gap_start, 0.0)
+
+        # 2. seq=19203 arrives -> expected advances 19203 -> 19204 (19204 still missing, 19205 still buffered)
+        self.link.feed_pc_rx_datagram(pack_ull(PKT_DATA, seq=19203, ack=0, payload=b"[19203]"))
+        self.assertEqual(self.engine._rx_expected_seq, 19204)
+        self.assertIn(19205, self.engine._rx_reorder_buf)
+        self.assertEqual(self.engine._rx_reorder_gap_seq, 19204)
+
+        # 3. Retransmit of seq=19205 arrives carrying Tier-1 FEC (prev_data=[19204], cur_data=[19205])
+        self.link.pc_to_esp_wire.clear()
+        self.link.feed_pc_rx_datagram(
+            pack_ull(PKT_DATA, seq=19205, ack=0, prev_data=b"[19204]", payload=b"[19205]")
+        )
+        self.assertEqual(self.engine._rx_expected_seq, 19206)
+        self.assertEqual(
+            self.engine._rx_reorder_buf,
+            {},
+            "BUG-69-05 regression: stale seq=19205 remained trapped as zombie in _rx_reorder_buf after FEC +2 jump!",
+        )
+        self.assertEqual(self.engine._rx_reorder_gap_start, 0.0)
+        # Verify the ACK emitted after FEC drain did NOT carry a spurious FLAG_NACK
+        acks = [unpack_ull(raw) for raw in self.link.pc_to_esp_wire]
+        self.assertTrue(acks and not (acks[-1][5] & FLAG_NACK))
+
+        # 4. Packets 19206..19210 arrive normally
+        for s in range(19206, 19211):
+            self.link.feed_pc_rx_datagram(pack_ull(PKT_DATA, seq=s, ack=0, payload=f"[{s}]".encode()))
+        self.assertEqual(self.engine._rx_expected_seq, 19211)
+
+        # 5. Even if a zombie key (< _rx_expected_seq) is forcibly injected into _rx_reorder_buf
+        #    and >350ms elapses, heartbeat_thread MUST prune it and NEVER rewind _rx_expected_seq!
+        self.engine._rx_reorder_buf[19205] = b"[DUP_ZOMBIE]"
+        self.engine._rx_reorder_gap_start = time.perf_counter() - 0.400
+        stop_hb = threading.Event()
+        t_hb = threading.Thread(target=self.engine.heartbeat_thread, args=(self.link.mock_sock, stop_hb), daemon=True)
+        t_hb.start()
+        time.sleep(0.020)
+        stop_hb.set()
+        t_hb.join(timeout=0.2)
+
+        self.assertEqual(self.engine._rx_expected_seq, 19211)
+        self.assertEqual(self.engine._rx_reorder_buf, {})
+        self.assertEqual(self.engine._rx_reorder_gap_start, 0.0)
+        self.assertEqual(self.engine.health_seq_skips, 0)
+
+        # Verify delivered byte stream has exact ordered sequence 19203..19210 with ZERO duplicate [19205]
+        expected_stream = b"".join(f"[{s}]".encode() for s in range(19203, 19211))
+        self.assertEqual(self._drain_pc_serial_queue_bytes(), expected_stream)
 
 
 if __name__ == "__main__":

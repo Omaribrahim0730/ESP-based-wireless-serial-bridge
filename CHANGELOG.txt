@@ -5,6 +5,137 @@ Format: Newest changes at the top. EVERY code, firmware, script, or config
 change MUST be logged here briefly — even when VERSION is not bumped.
 ================================================================================
 
+[v7.0.0] - 2026-12-20
+- Major Release & Public GitHub Packaging (`VERSION`, `build.bat`, `verify_release.py`, `README.md`,
+  `LICENSE`, `THIRD_PARTY_NOTICES.md`, `requirements.txt`, `.gitignore`):
+  - Promoted the silicon-verified ULL-RUDP stack (N-1 FEC, IRAM MAC-hooked ESP8266 multi-retry
+    MAC-aware Fast-ARQ, `AC_BE` EDCA + `6M` OFDM ACKs + `MAC_RETRY=15`, outlier-clamped RFC 6298
+    adaptive PC ARQ, `BUG-69-05` reorder-buffer fix, dual `com0com` v3/v2, offline PC Mobile Hotspot,
+    and multi-vendor Low-Latency Wi-Fi Mode with `CTS-to-self`) to **`v7.0.0`**.
+  - Updated `build.bat` packaging target to `dist\Wireless serial bridge v7.exe`, removed legacy
+    `logo-old.ico` and stale `.spec` file, added GNU GPL-3.0 `LICENSE`, `THIRD_PARTY_NOTICES.md`
+    (`com0com` GPLv2 attribution), `requirements.txt`, `.gitignore`, and `README.md`.
+
+[v6.9.7] - 2026-12-17
+- Critical PC Reorder Buffer Bug Fix (`BUG-69-05` in `bridge_engine.py`, `BUG_HISTORY.md`,
+  `tests/test_ultimate_bridge_suite.py`):
+  - **Fixed Zombie Reorder Entry & Backwards Sequence Rewind (`_drain_rx_reorder_buf`, `rx_thread`,
+    `heartbeat_thread`):** When an out-of-order packet `seq` was already stored in `_rx_reorder_buf`
+    and later recovered via Tier-1 FEC (`diff == 1 and prev_len > 0`, advancing `_rx_expected_seq`
+    by `+2`), `seq` remained trapped as a zombie (`seq_diff(k, _rx_expected_seq) < 0`). 350 ms later,
+    `heartbeat_thread` selected the stale key via `min()`, rewound `_rx_expected_seq` backwards
+    (e.g. `19211 -> 19205`, `-6 pkts`), injected duplicate bytes into the ECU serial stream, and
+    stalled incoming traffic for another 350 ms.
+  - Pruned all keys `< _rx_expected_seq` in `_drain_rx_reorder_buf()` and `heartbeat_thread` (matching
+    ESP's `drainRxReorderBuffer()`), explicitly popped `seq` on Tier-1 FEC, guarded `skipped_count > 0`
+    so `_rx_expected_seq` can never move backwards, and added `_rx_reorder_gap_seq` tracking so
+    advancing to a new sequence hole grants a full 350 ms recovery window.
+  - Added regression test `test_b32_bug_69_05_pc_fec_jump_prunes_stale_reorder_entry_never_rewinds_expected_seq`.
+
+[v6.9.6] - 2026-12-14
+- P99 & Under-Hood Fade Optimization Pack (`wifi_tuning_mode.ps1`, `esp_firmware/src/main.cpp`,
+  `bridge_engine.py`, `config.py`, `tests/test_ultimate_bridge_suite.py`,
+  `tests/mock_sdk/esp_native_wrapper.cpp`):
+  - **Intel Mixed-Mode Protection -> CTS-to-self (`wifi_tuning_mode.ps1`):** Added `CtsToItself`
+    (`CTS-to-self Enabled`, matched by display enum via `Set-GenericAdvProp` for cross-vendor safety,
+    with full backup & restore on `-Disable`) to Low-Latency Wi-Fi Mode.
+    4-leg interleaved ABBA on Intel AC 8260 proved `-11%` P99 (`12.48 -> 11.12 ms`), `-13%` P99.5,
+    `-50%` >=20 ms spikes, `-24%` ESP `MAC_ACKTO`, and `ESP-ARQ` 6 -> 0.
+  - **Docs Updated (`USER_AND_TUNING_GUIDE.md`, `PROJECT_ARCHITECTURE_AND_AI_GUIDE.md`):** Synced
+    `v6.9.6` architecture specs, 2-minute SoftAP vs. Hotspot benchmarks, and the Ch 6 Hotspot lock tip.
+  - **ESP8266 4-Bit Hardware MAC Retry Ceiling (`activeMacRetryLimit = 15`) & Multi-Retry MAC-Aware
+    Fast-ARQ (`esp_firmware/src/main.cpp`):** Raised default `lmacSetRetryLimit()` from `11` to `15`
+    (the exact 4-bit ceiling verified in `libpp.a` `rcReachRetryLimit()`) and extended MAC-aware
+    recovery from retry 0 only to retries `0..5` (`4 -> 8 -> 14 -> 22 -> 36 -> 60 ms` on confirmed
+    hardware MAC drops/errors vs blind `12 -> 18 -> 24 -> 36 -> 54 -> 80 ms`), while keeping `16 ms`
+    retry-0 holdoff when hardware 802.11 ACK confirmed peer receipt.
+  - **Outlier-Clamped Adaptive PC Fast-ARQ (`bridge_engine.py`):** Ignored isolated `>=60 ms` NIC/RF
+    dwell outliers and clamped single-sample `err` to `+-8 ms` in the RFC 6298 Jacobson/Karels EWMA
+    so one 100 ms Intel dwell never poisons the next 15 packets to `RTO = 28 ms`, while sustained
+    channel congestion still adapts smoothly to `20..28 ms`.
+  - **350 ms Reorder Gap Timeout (`config.py`, `esp_firmware/src/main.cpp`):** Raised symmetric
+    `DESYNC_GAP_TIMEOUT_MS` / `REORDER_GAP_TIMEOUT_MS` from `250 ms` to `350 ms` to convert
+    250-350 ms under-hood driving RF fades into clean recoveries instead of permanent `SeqSkips`.
+
+[v6.9.5] - 2026-12-14
+- Interleaved ABBA Silicon-Verified EDCA, Coalescer & PC Fast-ARQ Optimizations (`esp_firmware/src/main.cpp`,
+  `config.py`, `bridge_engine.py`, `tests/test_ultimate_bridge_suite.py`, `USER_AND_TUNING_GUIDE.md`,
+  `PROJECT_ARCHITECTURE_AND_AI_GUIDE.md`):
+  - **Faster ESP8266 AC_BE EDCA Contention Window (`AIFS=1, cwMin=2(3), cwMax=6(63)`):** Tightened
+    default `lmacSetAcParam(2, 1, 2, 6, 0)` from `(2, 2, 3, 6, 0)`. Interleaved 50 s ABBA live-silicon
+    benchmarks proved huge wins on both clean Ch 6 and heavily congested Ch 11: on Ch 11 @ 9600 baud,
+    `P95` dropped `-36%` (`53.4 -> 33.9 ms`), `P99` dropped `-36%` (`92.5 -> 59.6 ms`), `>=40 ms` spikes
+    dropped `-61%` (`160 -> 62`), and `ESP-ARQ` / `ackTO` were cut in half; on Ch 6 @ 115200 baud,
+    `P99` dropped `-23%` (`17.8 -> 13.7 ms`) and `ESP-ARQ` dropped `-68%`.
+  - **1 ms PC Fast-ARQ Heartbeat & 13..28 ms Adaptive RTO Floor (`config.py`, `bridge_engine.py`):**
+    Lowered `HEARTBEAT_STEP_S` from `2 ms` to `1 ms` (matching the active 1 ms Win32 timer) and
+    tuned Jacobson/Karels adaptive PC ARQ to `clamp(srtt + 4.5 * rttvar, 13 ms, 28 ms)`, cutting
+    clean-channel single-drop recovery by ~4 ms while automatically backing off to 16..28 ms under
+    2.4 GHz congestion.
+  - **Silicon-Verified Tighter Inter-Character Flush (`idleGapUs`):** Lowered coalescer end-of-frame
+    idle gap from `1.25 * char + 120 us` (clamped `250..2600 us`) to `1.125 * char + 50 us`
+    (clamped `140..2400 us`, i.e., `~146 us` at 115200 8N1, `~1221 us` at 9600 8N1, `~1338 us` at
+    9600 8E1), preserving `>=15%` inter-byte jitter margin with zero mid-frame splits while shaving
+    `0.10-0.22 ms` off every returning ECU frame (bench-verified on Ch 6: `2.66-2.74 ms` median at
+    115200 baud, `15.18-15.37 ms` median at 9600 baud).
+  - **Intel AC 8260 + Windows 11 Live-Silicon Tuning Guide (`USER_AND_TUNING_GUIDE.md` §6):**
+    Documented full channel (`1/6/11/13` — warning against Ch 13 Intel LAR drops), PHY/rate
+    (`11G 12M P68` SoftAP winner), `CtsToItself=0` (RTS/CTS winner), and PC Mobile Hotspot + ESP STA
+    (`11N MCS1` / `MCS2` on Ch 6 eliminating 100+ ms client-mode off-channel scan spikes) results.
+- Live-Silicon RF/MAC Latency Jitter & Contention Optimization (`esp_firmware/src/main.cpp`,
+  `bridge_engine.py`, `wifi_tuning_mode.ps1`, `tests/`, `PROJECT_ARCHITECTURE_AND_AI_GUIDE.md`):
+  - **Tuned ESP8266 802.11e EDCA + 6 Mbps BPSK Hardware ACKs:** SDK disassembly of `lmacInit`
+    proved ESP8266 `AC_VO` (`IP_TOS=0xB8`) caps backoff at `cwMax=7` (63 us), causing severe
+    collision bursts on busy 2.4 GHz channels. Switched ESP UDP sockets to `IP_TOS=0x00`
+    (`AC_BE`) with tuned EDCA (`lmacSetAcParam(2, 2, 3, 6, 0)` -> `AIFS=2, cwMin=7, cwMax=63`),
+    `lmacSetRetryLimit(11)` (spans ~4 ms neighbor TXOP bursts cleanly without 100 ms stalls),
+    and PHY-safe `wDevForceAck6M(true)` (6 Mbps BPSK hardware ACKs in `11G`/`11N`, disabled
+    in `11B`), while retaining `PC IP_TOS=0xB8` on Windows for optimal asymmetric priority.
+  - **Non-Monotonic `wifi_set_user_sup_rate` Enum Cap Fix:** Disassembly of `libnet80211.a`
+    rate tables proved NONOSDK `enum support_rate` indices are non-monotonic (`11B`: `0..3` =
+    `5M,11M,1M,2M`; `11G`: `4..11` = `6M,12M,24M,48M,54M,9M,18M,36M`). Fixed `11B AUTO`
+    bounds (`min=0, max=3` instead of rejected `2..1`) and capped `9M`/`18M`/`36M` upper
+    bounds so fixed-rate SoftAPs never accidentally advertise 48M/54M to the laptop.
+  - **1-Packet-Per-Frame Baud-Aware UART Coalescing & Low-Baud Immediate ACK:** Computed
+    exact active character width (`1 + data + parity + stop` bits) for `idleGapUs`
+    (`1.25 * char + 120 us`, clamped `250..2600 us`) and `maxWaitUs` (`16 * char`, clamped
+    `2.4..18 ms`), packing entire 12-16 B 9600/10400-baud ECU replies into 1 single UDP
+    frame (-58% Wi-Fi airtime packets) and emitting standalone `PKT_ACK` immediately (`0 us`
+    wait) at `<= 19200` baud when UART RX is empty.
+  - **Hardware-MAC-Aware ESP Fast-ARQ & Adaptive PC Fast-ARQ:** Coupled ESP Tier-3 ARQ to
+    IRAM hardware MAC counters (`4 ms` instant recovery when `espMacTxErrors` or
+    `espMacAckTimeouts >= activeMacRetryLimit` proves HW MAC dropped the frame; `16 ms`
+    holdoff when `espMacTxSuccess` proves peer already 802.11 hardware-ACKed). Added RFC 6298
+    Jacobson/Karels Adaptive PC ARQ (`16..28 ms` dynamic base, reset cleanly on session sync)
+    in `BridgeEngine`, cutting false-positive PC-ARQ duplicate bursts by ~85%.
+  - **Windows `lfsvc` Trigger-Start Lock (`wifi_tuning_mode.ps1`):** Live bench checks caught
+    Windows Trigger-Start resurrecting `lfsvc` (`StartType=Manual`) minutes after `Stop-Service`.
+    `bg_services` now snapshots original `StartType` of `lfsvc`/`wcncsvc`/`ZeroConfigService`,
+    temporarily sets `Disabled` while Low-Latency Wi-Fi Mode is active, and restores exact
+    `StartType` and running state on `-Disable`.
+  - Added `test_b31_esp_mac_edca_tuning_1frame_coalescing_mac_aware_arq_and_adaptive_rto`
+    (49 functional tests total).
+- ESP8266 Two-Way RF Visibility & Hardware 802.11 MAC Counters (`esp_firmware/src/main.cpp`,
+  `esp_firmware/platformio.ini`, `core/protocol.py`, `core/esp_control.py`, `bridge_engine.py`,
+  `gui/telemetry_graph.py`, `tests/`):
+  - **SoftAP Client RX RSSI:** Added zero-heap-churn SoftAP peer RSSI reading via Espressif
+    `ic_get_rssi(1, cachedPeerMac)` (cached MAC refreshed on `PKT_SYN` / every 2 s via
+    `wifi_softap_get_station_info()`), unlocking both sides of the link in SoftAP mode.
+  - **Live Hardware RF Noise Floor:** Added `ram_get_noisefloor()` quarter-dBm hardware
+    baseband reader (`NOISE` in dBm) to measure under-hood ignition/alternator RF noise floor
+    and SNR directly.
+  - **Hardware 802.11 MAC TX Counters:** Added zero-stack `IRAM_ATTR` GCC linker wrappers
+    (`-Wl,--wrap=lmacProcessTxSuccess`, `lmacProcessAckTimeout`, `lmacProcessTxError`,
+    `wDev_ProcessCollision`) counting live ESP hardware MAC TX successes, ACK timeouts,
+    real hardware collisions (only when collision bitmask is non-zero), and TX errors
+    directly inside `wDev_ProcessFiq` / `lmacProcessCollisions`.
+  - **Zero-Overhead Telemetry Transport:** Extended `PKT_PONG` cleanly from 8 B to 16 B
+    (`PONG_RF_TELEM_STRUCT <IHHbbHHH`, backward-compatible) and appended `NOISE`, `MAC_OK`,
+    `MAC_ACKTO`, `MAC_COLL`, `MAC_ERR` to `+STATUS`. Surfaced two-way `PC / ESP dBm`, `NF`,
+    and `ESP-MAC AckTO` in `+STATUS` reports, forensic logs, and `TelemetryGraphWindow`
+    (color-coded by worst-side RSSI to flag asymmetric signal starvation).
+  - Added `test_b30_esp_two_way_rf_rssi_noisefloor_and_hw_mac_telemetry` (48 tests total).
+
 [v6.9.4] - 2026-12-13
 - Clean Brief Logging, Color-Coded Data Traffic & Lightweight O(1) GUI/Graph
   (`bridge_engine.py`, `core/com0com_parser.py`, `log_helpers.py`, `main_gui.py`,

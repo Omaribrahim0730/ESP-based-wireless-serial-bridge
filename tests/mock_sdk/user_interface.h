@@ -100,6 +100,15 @@ extern uint32_t mock_phy_tpw_vdd33_calls;
 extern uint8_t mock_fixed_rate_mask;
 extern uint8_t mock_fixed_rate_val;
 extern uint32_t mock_set_phy_mode_calls;
+extern uint8_t mock_sup_rate_min;
+extern uint8_t mock_sup_rate_max;
+extern bool mock_force_ack6m;
+extern uint8_t mock_mac_retry_limit;
+extern uint8_t mock_ac_id;
+extern uint8_t mock_ac_aifs;
+extern uint8_t mock_ac_cwmin;
+extern uint8_t mock_ac_cwmax;
+extern uint16_t mock_ac_txop;
 
 inline phy_mode_t wifi_get_phy_mode() { return mock_phy_mode; }
 inline void wifi_set_phy_mode(phy_mode_t m) { mock_phy_mode = m; mock_set_phy_mode_calls++; }
@@ -112,8 +121,47 @@ inline void wifi_fpm_close() {}
 inline void wifi_set_sleep_type(sleep_type_t s) { mock_sleep_type = s; }
 inline sleep_type_t wifi_get_sleep_type() { return mock_sleep_type; }
 inline uint8_t wifi_get_opmode() { return 2; }
+struct ipv4_addr {
+    uint32_t addr;
+};
+
+struct station_info {
+    struct { struct station_info *stqe_next; } next;
+    uint8_t bssid[6];
+    struct ipv4_addr ip;
+};
+
+extern station_info *mock_softap_station_list;
+extern int8_t mock_softap_peer_rssi;
+extern int16_t mock_noisefloor_qdb;
+
+inline struct station_info *wifi_softap_get_station_info(void) { return mock_softap_station_list; }
+inline void wifi_softap_free_station_info(void) {}
+
+extern "C" {
+inline int8_t ic_get_rssi(uint8_t if_idx, const uint8_t *mac) {
+    (void)if_idx;
+    return (mac != nullptr) ? mock_softap_peer_rssi : (int8_t)31;
+}
+inline int16_t ram_get_noisefloor(void) { return mock_noisefloor_qdb; }
+inline void wDevForceAck6M(bool en) { mock_force_ack6m = en; }
+inline void lmacSetRetryLimit(uint8_t lim) { mock_mac_retry_limit = lim; }
+inline void lmacSetAcParam(uint8_t ac, uint8_t aifs, uint8_t cmin, uint8_t cmax, uint16_t txop) {
+    mock_ac_id = ac;
+    mock_ac_aifs = aifs;
+    mock_ac_cwmin = cmin;
+    mock_ac_cwmax = cmax;
+    mock_ac_txop = txop;
+}
+}
+
 inline int wifi_set_user_fixed_rate(uint8_t mask, uint8_t rate) { mock_fixed_rate_mask = mask; mock_fixed_rate_val = rate; return 0; }
-inline int wifi_set_user_sup_rate(uint8_t, uint8_t) { return 0; }
+inline int wifi_set_user_sup_rate(uint8_t min_r, uint8_t max_r) {
+    if (max_r < min_r) return -1;
+    mock_sup_rate_min = min_r;
+    mock_sup_rate_max = max_r;
+    return 0;
+}
 inline bool wifi_set_user_rate_limit(uint8_t, uint8_t, uint8_t, uint8_t) { return true; }
 inline bool wifi_set_user_limit_rate_mask(uint8_t) { return true; }
 

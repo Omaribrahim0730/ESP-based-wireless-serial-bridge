@@ -232,6 +232,7 @@ $trackedRegNames = @(
     'MIMOPowerSaveMode', 'SMPS',
     'RoamAggressiveness', 'RoamingAggressiveness', 'RoamTendency',
     'ChannelWidth24', 'BW2040',
+    'CtsToItself',
     'WirelessMode', 'IEEE11nMode', 'RoamingPreferredBandType', 'PreferredBand',
     'SkipOverDtimEnable', 'LprxEnable', '*MiracastSupported', 'PanEnabled',
     'bLeisurePs', 'bFwCtrlPwrOff', 'IpsLevel', 'LpsLevel',
@@ -494,8 +495,11 @@ if ($Mode -eq 'Apply') {
             Registry                 = $regSnapshot
             Bindings                 = $bindingsSnapshot
             LfsvcRunning             = if ($existingBackup -and $existingBackup.Active) { [bool]$existingBackup.LfsvcRunning } elseif ($lfSvcObj) { $lfSvcObj.Status -eq 'Running' } else { $false }
+            LfsvcStartType           = if ($existingBackup -and $existingBackup.Active -and $existingBackup.LfsvcStartType) { [string]$existingBackup.LfsvcStartType } elseif ($lfSvcObj) { [string]$lfSvcObj.StartType } else { 'Manual' }
             WcncsvcRunning           = if ($existingBackup -and $existingBackup.Active) { [bool]$existingBackup.WcncsvcRunning } elseif ($wcnSvcObj) { $wcnSvcObj.Status -eq 'Running' } else { $false }
+            WcncsvcStartType         = if ($existingBackup -and $existingBackup.Active -and $existingBackup.WcncsvcStartType) { [string]$existingBackup.WcncsvcStartType } elseif ($wcnSvcObj) { [string]$wcnSvcObj.StartType } else { 'Manual' }
             ZeroConfigRunning        = if ($existingBackup -and $existingBackup.Active -and $null -ne $existingBackup.ZeroConfigRunning) { [bool]$existingBackup.ZeroConfigRunning } elseif ($zeroCfgObj) { $zeroCfgObj.Status -eq 'Running' } else { $false }
+            ZeroConfigStartType      = if ($existingBackup -and $existingBackup.Active -and $existingBackup.ZeroConfigStartType) { [string]$existingBackup.ZeroConfigStartType } elseif ($zeroCfgObj) { [string]$zeroCfgObj.StartType } else { 'Automatic' }
             NcsiEnableActiveProbing  = if ($existingBackup -and $existingBackup.Active -and $null -ne $existingBackup.NcsiEnableActiveProbing) { $existingBackup.NcsiEnableActiveProbing } elseif ($ncsiProps -and $null -ne $ncsiProps.EnableActiveProbing) { $ncsiProps.EnableActiveProbing } else { 1 }
             NetworkThrottlingIndex   = if ($existingBackup -and $existingBackup.Active -and $null -ne $existingBackup.NetworkThrottlingIndex) { $existingBackup.NetworkThrottlingIndex } elseif ($mmcssProps -and $null -ne $mmcssProps.NetworkThrottlingIndex) { $mmcssProps.NetworkThrottlingIndex } else { 10 }
             SystemResponsiveness     = if ($existingBackup -and $existingBackup.Active -and $null -ne $existingBackup.SystemResponsiveness) { $existingBackup.SystemResponsiveness } elseif ($mmcssProps -and $null -ne $mmcssProps.SystemResponsiveness) { $mmcssProps.SystemResponsiveness } else { 20 }
@@ -538,20 +542,25 @@ if ($Mode -eq 'Apply') {
         if (-not $lfObj -and -not $wcObj -and -not $zcObj) {
             Set-OptResult 'bg_services' 'Not supported'
         } else {
-            $needStop = ($lfObj -and $lfObj.Status -eq 'Running') -or ($wcObj -and $wcObj.Status -eq 'Running') -or ($zcObj -and $zcObj.Status -eq 'Running')
+            $needStop = ($lfObj -and ($lfObj.Status -eq 'Running' -or $lfObj.StartType -ne 'Disabled')) -or
+                        ($wcObj -and ($wcObj.Status -eq 'Running' -or $wcObj.StartType -ne 'Disabled')) -or
+                        ($zcObj -and ($zcObj.Status -eq 'Running' -or $zcObj.StartType -ne 'Disabled'))
             if ($needStop) {
-                if ($lfObj -and $lfObj.Status -eq 'Running') {
-                    Step "Stop Windows Geolocation Service 'lfsvc' (stops periodic BSSID location scans)" {
+                if ($lfObj -and ($lfObj.Status -eq 'Running' -or $lfObj.StartType -ne 'Disabled')) {
+                    Step "Stop & temporarily disable Windows Geolocation Service 'lfsvc' (prevents Trigger-Start BSSID scans)" {
+                        Set-Service -Name 'lfsvc' -StartupType Disabled -ErrorAction SilentlyContinue
                         Stop-Service -Name 'lfsvc' -Force -ErrorAction SilentlyContinue
                     }
                 }
-                if ($wcObj -and $wcObj.Status -eq 'Running') {
-                    Step "Stop Windows Connect Now 'wcncsvc' (stops WCN/WPS discovery scans)" {
+                if ($wcObj -and ($wcObj.Status -eq 'Running' -or $wcObj.StartType -ne 'Disabled')) {
+                    Step "Stop & temporarily disable Windows Connect Now 'wcncsvc' (stops WCN/WPS discovery scans)" {
+                        Set-Service -Name 'wcncsvc' -StartupType Disabled -ErrorAction SilentlyContinue
                         Stop-Service -Name 'wcncsvc' -Force -ErrorAction SilentlyContinue
                     }
                 }
-                if ($zcObj -and $zcObj.Status -eq 'Running') {
-                    Step "Stop Intel PROSet 'ZeroConfigService' (stops private driver scans that bypass autoconfig=no)" {
+                if ($zcObj -and ($zcObj.Status -eq 'Running' -or $zcObj.StartType -ne 'Disabled')) {
+                    Step "Stop & temporarily disable Intel PROSet 'ZeroConfigService' (stops private driver scans)" {
+                        Set-Service -Name 'ZeroConfigService' -StartupType Disabled -ErrorAction SilentlyContinue
                         Stop-Service -Name 'ZeroConfigService' -Force -ErrorAction SilentlyContinue
                     }
                 }
@@ -730,10 +739,12 @@ if ($Mode -eq 'Apply') {
         Set-OptResult 'lock_24ghz_band' 'Skipped (OFF)'
     }
 
-    # 7. Apply low-level vendor driver uCode anti-sleep/anti-scan registry flags
+    # 7. Apply low-level vendor driver uCode anti-sleep/anti-scan registry flags & CTS-to-self protection
     if (Test-OptEnabled 'vendor_driver_reg') {
         if ($regPath -and $regProps) {
             $stList = New-Object System.Collections.Generic.List[string]
+            $ctsSt = Set-GenericAdvProp '^CtsToItself$' 'Mixed Mode Protection' @('CTS-to-self') @('1')
+            if ($ctsSt) { $stList.Add($ctsSt) }
             Step "Apply low-level NDIS & vendor uCode anti-sleep/anti-scan registry parameters" {
                 $vendorLowLatencyKeys = @{
                     'SkipOverDtimEnable'  = 0
@@ -991,6 +1002,7 @@ else {
                 Set-ItemProperty -Path $regPath -Name 'MIMOPowerSaveMode' -Value '0' -ErrorAction SilentlyContinue
                 Set-ItemProperty -Path $regPath -Name 'RoamAggressiveness' -Value '2' -ErrorAction SilentlyContinue
                 Set-ItemProperty -Path $regPath -Name 'ChannelWidth24' -Value '1' -ErrorAction SilentlyContinue
+                Set-ItemProperty -Path $regPath -Name 'CtsToItself' -Value '0' -ErrorAction SilentlyContinue
                 Set-ItemProperty -Path $regPath -Name 'WirelessMode' -Value '34' -ErrorAction SilentlyContinue
                 Set-ItemProperty -Path $regPath -Name 'IEEE11nMode' -Value '2' -ErrorAction SilentlyContinue
                 Set-ItemProperty -Path $regPath -Name 'RoamingPreferredBandType' -Value '0' -ErrorAction SilentlyContinue
@@ -1021,15 +1033,25 @@ else {
     }
 
     Step "Restore Windows Geolocation ('lfsvc'), Connect Now ('wcncsvc') & Intel PROSet ('ZeroConfigService')" {
-        if (-not $backup -or $backup.LfsvcRunning) {
-            Start-Service -Name 'lfsvc' -ErrorAction SilentlyContinue
+        $lfRev = Get-Service -Name 'lfsvc' -ErrorAction SilentlyContinue
+        if ($lfRev) {
+            $lfStart = if ($backup -and $backup.LfsvcStartType -and $backup.LfsvcStartType -ne 'Disabled') { [string]$backup.LfsvcStartType } elseif ($lfRev.StartType -eq 'Disabled') { 'Manual' } else { $null }
+            if ($lfStart) { Set-Service -Name 'lfsvc' -StartupType $lfStart -ErrorAction SilentlyContinue }
+            if (-not $backup -or $backup.LfsvcRunning) { Start-Service -Name 'lfsvc' -ErrorAction SilentlyContinue }
         }
-        if ($backup -and $backup.WcncsvcRunning) {
-            Start-Service -Name 'wcncsvc' -ErrorAction SilentlyContinue
+        $wcnRev = Get-Service -Name 'wcncsvc' -ErrorAction SilentlyContinue
+        if ($wcnRev) {
+            $wcnStart = if ($backup -and $backup.WcncsvcStartType -and $backup.WcncsvcStartType -ne 'Disabled') { [string]$backup.WcncsvcStartType } elseif ($wcnRev.StartType -eq 'Disabled') { 'Manual' } else { $null }
+            if ($wcnStart) { Set-Service -Name 'wcncsvc' -StartupType $wcnStart -ErrorAction SilentlyContinue }
+            if ($backup -and $backup.WcncsvcRunning) { Start-Service -Name 'wcncsvc' -ErrorAction SilentlyContinue }
         }
         $zcRev = Get-Service -Name 'ZeroConfigService' -ErrorAction SilentlyContinue
-        if (($backup -and $backup.ZeroConfigRunning) -or (-not $backup -and $zcRev -and $zcRev.StartType -eq 'Automatic')) {
-            Start-Service -Name 'ZeroConfigService' -ErrorAction SilentlyContinue
+        if ($zcRev) {
+            $zcStart = if ($backup -and $backup.ZeroConfigStartType -and $backup.ZeroConfigStartType -ne 'Disabled') { [string]$backup.ZeroConfigStartType } elseif ($zcRev.StartType -eq 'Disabled') { 'Automatic' } else { $null }
+            if ($zcStart) { Set-Service -Name 'ZeroConfigService' -StartupType $zcStart -ErrorAction SilentlyContinue }
+            if (($backup -and $backup.ZeroConfigRunning) -or (-not $backup -and $zcStart -eq 'Automatic')) {
+                Start-Service -Name 'ZeroConfigService' -ErrorAction SilentlyContinue
+            }
         }
     }
 

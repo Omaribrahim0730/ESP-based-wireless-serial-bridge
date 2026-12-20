@@ -41,10 +41,12 @@ from core.protocol import (
     UART_CTL_PURGE_RX,
     PING_PAYLOAD_STRUCT,
     PONG_TELEM_STRUCT,
+    PONG_RF_TELEM_STRUCT,
     DUP_ACK_TELEM_STRUCT,
     MAX_UDP_PAYLOAD,
     MAX_REDUNDANT_LEN,
     TX_WINDOW_HIGH,
+    ARQ_RTO_MAX_S,
     NACK_MIN_INTERVAL_S,
     KEEPALIVE_IDLE_S,
     LINK_DEAD_TIMEOUT,
@@ -186,6 +188,7 @@ class BridgeEngine:
         self._rx_reorder_buf = {}
         self._desync_gap_timeout_s = DESYNC_GAP_TIMEOUT_S_DEFAULT
         self._rx_reorder_gap_start = 0.0
+        self._rx_reorder_gap_seq = 1
         self._last_sent_data_seq = None
         self._last_sent_data_payload = b""
 
@@ -206,6 +209,10 @@ class BridgeEngine:
         self.last_rtt_ms = 0.0
         self.avg_rtt_ms = 0.0
         self.max_rtt_ms = 0.0
+        self.adaptive_arq_enabled = bool(kwargs.get('adaptive_arq_enabled', True))
+        self._srtt_s = 0.004
+        self._rttvar_s = 0.002
+        self._adaptive_base_rto_s = 0.013
         self.arq_retries = 0
         self.esp_arq_retries = 0
         self.dup_acks = 0
@@ -214,6 +221,12 @@ class BridgeEngine:
         self.rx_packets_total = 0
         self.esp_vcc_mv = 0
         self.esp_vcc_min_mv = 0
+        self.esp_rssi_dbm = None
+        self.esp_noise_dbm = None
+        self.esp_mac_tx_ok = 0
+        self.esp_mac_ack_to = 0
+        self.esp_mac_coll = 0
+        self._esp_mac_last_raw = None
         self._vcc_sag_warned = False
         self.last_dup_esp_delta_ms = None
         self._last_forensic_log_t = 0.0
@@ -295,6 +308,15 @@ class BridgeEngine:
             self.health_os_stalls = 0
             self.health_session_drops = 0
             self.health_io_errors = 0
+            self.esp_rssi_dbm = None
+            self.esp_noise_dbm = None
+            self.esp_mac_tx_ok = 0
+            self.esp_mac_ack_to = 0
+            self.esp_mac_coll = 0
+            self._esp_mac_last_raw = None
+            self._srtt_s = 0.004
+            self._rttvar_s = 0.002
+            self._adaptive_base_rto_s = 0.013
             self._drain_serial_queue_locked()
             t = threading.Thread(target=self.run_bridge, name="BridgeMain", daemon=True)
             self._main_thread_ref = t
@@ -427,6 +449,7 @@ class BridgeEngine:
             if hasattr(self, '_rx_reorder_buf'):
                 self._rx_reorder_buf.clear()
             self._rx_reorder_gap_start = 0.0
+            self._rx_reorder_gap_seq = self._rx_expected_seq
         self._purge_serial_tx()
 
     def on_app_connected(self):
@@ -483,16 +506,24 @@ class BridgeEngine:
                 self._graph_events.popleft()
 
     def _format_wlan_delta_str(self, wd: dict) -> str:
+        esp_parts = []
+        if self.esp_rssi_dbm is not None:
+            esp_parts.append(f"ESP={self.esp_rssi_dbm}dBm")
+        if self.esp_noise_dbm is not None:
+            esp_parts.append(f"NF={self.esp_noise_dbm}dBm")
+        if self._esp_mac_last_raw is not None:
+            esp_parts.append(f"espAckTO={self.esp_mac_ack_to}")
+        esp_suffix = (" | " + " ".join(esp_parts)) if esp_parts else ""
         if not wd:
-            return "WLAN: N/A"
+            return f"WLAN: N/A{esp_suffix}"
         rssi = f"{wd['rssi_dbm']} dBm" if wd.get('rssi_dbm') is not None else f"{wd.get('signal_pct', 0)}%"
         txr = wd.get('tx_rate_mbps', 0.0)
         rxr = wd.get('rx_rate_mbps', 0.0)
         if wd.get('stats_supported') is False:
-            return f"RSSI={rssi}, {txr:.0f}/{rxr:.0f}M"
+            return f"RSSI={rssi}, {txr:.0f}/{rxr:.0f}M{esp_suffix}"
         return (
             f"RSSI={rssi}, {txr:.0f}/{rxr:.0f}M, "
-            f"ret={wd.get('d_retry', 0)}, ackF={wd.get('d_ack_fail', 0)}, fcs={wd.get('d_fcs_err', 0)}"
+            f"ret={wd.get('d_retry', 0)}, ackF={wd.get('d_ack_fail', 0)}, fcs={wd.get('d_fcs_err', 0)}{esp_suffix}"
         )
 
     def _log_forensic_dup(self, delta_esp_ms: float):
@@ -595,6 +626,7 @@ class BridgeEngine:
         with self._udp_lock:
             self._rx_reorder_buf.clear()
             self._rx_reorder_gap_start = 0.0
+            self._rx_reorder_gap_seq = self._rx_expected_seq
             for entry in self._tx_window.values():
                 if entry.get('pkt_type') == PKT_DATA:
                     entry['payload'] = b""
@@ -686,6 +718,11 @@ class BridgeEngine:
             'rx_packets': self.rx_packets_total,
             'esp_vcc_mv': self.esp_vcc_mv,
             'esp_vcc_min_mv': self.esp_vcc_min_mv,
+            'esp_rssi_dbm': self.esp_rssi_dbm,
+            'esp_noise_dbm': self.esp_noise_dbm,
+            'esp_mac_tx_ok': self.esp_mac_tx_ok,
+            'esp_mac_ack_to': self.esp_mac_ack_to,
+            'esp_mac_coll': self.esp_mac_coll,
             'last_dup_esp_delta_ms': self.last_dup_esp_delta_ms,
             'wlan_rssi_dbm': wlan_rssi,
             'wlan_tx_mbps': wlan_tx_mbps,
@@ -824,6 +861,18 @@ class BridgeEngine:
             status = self.get_status()
             if status and (status.startswith('+STATUS') or status.startswith('+QUERY')):
                 report, cfg = format_esp_status_report(status, app_version=BRIDGE_VERSION, default_ip=self.esp_host)
+                try:
+                    e_rssi = int(cfg.get('RSSI') or '0')
+                except (ValueError, TypeError):
+                    e_rssi = 0
+                try:
+                    e_nf = int(cfg.get('NOISE') or '0')
+                except (ValueError, TypeError):
+                    e_nf = 0
+                if -120 <= e_rssi <= -5:
+                    self.esp_rssi_dbm = e_rssi
+                if -115 <= e_nf <= -40:
+                    self.esp_noise_dbm = e_nf
                 if self.verbose_logging:
                     self.logger.info(report, extra={"category": log_helpers.SYS})
                 else:
@@ -838,8 +887,13 @@ class BridgeEngine:
                     except (ValueError, TypeError):
                         vcc_mv = 0
                     vcc_str = f" | VCC {vcc_mv / 1000.0:.2f}V" if vcc_mv > 0 else ""
+                    rf_str = ""
+                    if -120 <= e_rssi <= -5:
+                        rf_str += f" | ESP RX {e_rssi}dBm"
+                    if -115 <= e_nf <= -40:
+                        rf_str += f" NF {e_nf}dBm"
                     self.logger.info(
-                        f"ESP Ready: v{ver} | {mode} Ch{ch} | {phy} {rate} Pwr {pwr}{vcc_str}",
+                        f"ESP Ready: v{ver} | {mode} Ch{ch} | {phy} {rate} Pwr {pwr}{vcc_str}{rf_str}",
                         extra={"category": log_helpers.SYS},
                     )
                 if self.on_esp_status:
@@ -931,12 +985,16 @@ class BridgeEngine:
             self._tx_window.clear()
             self._rx_reorder_buf.clear()
             self._rx_reorder_gap_start = 0.0
+            self._rx_reorder_gap_seq = 1
             self._last_sent_data_seq = None
             self._last_sent_data_payload = b""
             self._ping_send_times.clear()
             self._rx_discard_until_seq = None
             self._uart_pending = None
             self._last_ack_progress = 0.0
+            self._srtt_s = 0.004
+            self._rttvar_s = 0.002
+            self._adaptive_base_rto_s = 0.013
 
     @staticmethod
     def _pack_uart_cfg(settings: dict) -> bytes:
@@ -1030,6 +1088,7 @@ class BridgeEngine:
         now = time.time()
         now_perf = time.perf_counter()
         self._session_connected_mono = time.monotonic()
+        self._esp_mac_last_raw = None
         self._last_alive_time = now
         self._last_traffic_time = now
         with self._udp_lock:
@@ -1136,6 +1195,17 @@ class BridgeEngine:
             self.avg_rtt_ms = rtt_ms
         else:
             self.avg_rtt_ms = (0.85 * self.avg_rtt_ms) + (0.15 * rtt_ms)
+        if not had_retry and rtt_ms < 60.0:
+            # RFC 6298 Jacobson/Karels EWMA for adaptive PC ARQ floor [13..28 ms]:
+            # Ignore isolated >=60ms RF/NIC dwell outliers and clamp single-sample err
+            # to +-8ms so one post-dwell tail never slams the next 15 packets to 28ms,
+            # while sustained congestion (Ch 11) still adapts smoothly to 20..28ms.
+            sample_s = rtt_ms / 1000.0
+            raw_err = sample_s - self._srtt_s
+            err = max(-0.008, min(0.008, raw_err))
+            self._srtt_s = max(0.001, self._srtt_s + 0.125 * err)
+            self._rttvar_s = max(0.001, self._rttvar_s + 0.25 * (abs(err) - self._rttvar_s))
+            self._adaptive_base_rto_s = max(0.013, min(0.028, self._srtt_s + 4.5 * self._rttvar_s))
         if rtt_ms > self.max_rtt_ms:
             self.max_rtt_ms = rtt_ms
         if self.on_telemetry and (now_m - self._last_telem_cb_t) >= 0.25:
@@ -1144,6 +1214,18 @@ class BridgeEngine:
                 self.on_telemetry(self.get_telemetry())
             except Exception:
                 pass
+
+    def _compute_live_arq_rto(self, retries: int) -> float:
+        """Return live ARQ timeout: adaptive [13..28 ms] base or static 12 ms."""
+        if not self.adaptive_arq_enabled:
+            return compute_arq_rto(retries)
+        mults = (1.0, 1.4, 1.9, 2.6, 3.6)
+        base = self._adaptive_base_rto_s
+        if retries <= 0:
+            return min(base, ARQ_RTO_MAX_S)
+        if retries < len(mults):
+            return min(round(base * mults[retries], 6), ARQ_RTO_MAX_S)
+        return ARQ_RTO_MAX_S
 
     def _process_incoming_ack(self, peer_ack: int, flags: int):
         """Remove acknowledged packets from the TX sliding window and handle FLAG_NACK."""
@@ -1606,13 +1688,20 @@ class BridgeEngine:
             return False
 
     def _drain_rx_reorder_buf(self, out_buf: bytearray):
-        """Drain any contiguous out-of-order packets from _rx_reorder_buf into out_buf."""
+        """Prune stale already-delivered entries (< _rx_expected_seq) and drain contiguous packets."""
+        stale_keys = [k for k in self._rx_reorder_buf if seq_diff(k, self._rx_expected_seq) < 0]
+        for k in stale_keys:
+            del self._rx_reorder_buf[k]
         while self._rx_expected_seq in self._rx_reorder_buf:
             payload = self._rx_reorder_buf.pop(self._rx_expected_seq)
             out_buf.extend(payload)
             self._rx_expected_seq = (self._rx_expected_seq + 1) & 0xFFFF
         if not self._rx_reorder_buf:
             self._rx_reorder_gap_start = 0.0
+            self._rx_reorder_gap_seq = self._rx_expected_seq
+        elif self._rx_reorder_gap_seq != self._rx_expected_seq:
+            self._rx_reorder_gap_start = time.perf_counter()
+            self._rx_reorder_gap_seq = self._rx_expected_seq
 
     def rx_thread(self, session_sock=None, session_stop=None):
         """Receive ULL-RUDP datagrams from ESP Port 23, process ACKs/PONGs, and deliver ordered UART bytes."""
@@ -1688,7 +1777,30 @@ class BridgeEngine:
                     cur_len = body_len - prev_len
                     if cur_len >= PING_PAYLOAD_STRUCT.size:
                         if cur_len >= PONG_TELEM_STRUCT.size:
-                            token, vcc_now, vcc_min = PONG_TELEM_STRUCT.unpack_from(datagram, hdr_size + prev_len)
+                            if cur_len >= PONG_RF_TELEM_STRUCT.size:
+                                (
+                                    token, vcc_now, vcc_min,
+                                    esp_rssi, esp_noise,
+                                    mac_ackto16, mac_coll16, mac_txok16,
+                                ) = PONG_RF_TELEM_STRUCT.unpack_from(datagram, hdr_size + prev_len)
+                                if -120 <= esp_rssi <= -5:
+                                    self.esp_rssi_dbm = int(esp_rssi)
+                                elif esp_rssi == 0:
+                                    self.esp_rssi_dbm = None
+                                if -115 <= esp_noise <= -40:
+                                    self.esp_noise_dbm = int(esp_noise)
+                                elif esp_noise == 0:
+                                    self.esp_noise_dbm = None
+                                if self._esp_mac_last_raw is None:
+                                    self._esp_mac_last_raw = (mac_ackto16, mac_coll16, mac_txok16)
+                                else:
+                                    prev_at, prev_co, prev_ok = self._esp_mac_last_raw
+                                    self.esp_mac_ack_to += (mac_ackto16 - prev_at) & 0xFFFF
+                                    self.esp_mac_coll += (mac_coll16 - prev_co) & 0xFFFF
+                                    self.esp_mac_tx_ok += (mac_txok16 - prev_ok) & 0xFFFF
+                                    self._esp_mac_last_raw = (mac_ackto16, mac_coll16, mac_txok16)
+                            else:
+                                token, vcc_now, vcc_min = PONG_TELEM_STRUCT.unpack_from(datagram, hdr_size + prev_len)
                             if vcc_now == 0:
                                 self.esp_vcc_mv = 0
                                 self.esp_vcc_min_mv = 0
@@ -1761,6 +1873,7 @@ class BridgeEngine:
                             self._record_graph_event(max(self.last_rtt_ms, 4.0), "FEC")
                             to_deliver = bytearray(prev_data)
                             to_deliver.extend(cur_data)
+                            self._rx_reorder_buf.pop(seq, None)
                             self._rx_expected_seq = (self._rx_expected_seq + 2) & 0xFFFF
                             self._drain_rx_reorder_buf(to_deliver)
                             ack_flags = FLAG_NACK if self._rx_reorder_buf else FLAG_NONE
@@ -1775,6 +1888,7 @@ class BridgeEngine:
                             self._rx_reorder_buf.clear()
                             self._rx_reorder_gap_start = 0.0
                             self._rx_expected_seq = new_expected
+                            self._rx_reorder_gap_seq = new_expected
                             self._send_raw_ull_packet(PKT_ACK, flags=FLAG_NONE)
                             if cur_data:
                                 self._deliver_rx_bytes(cur_data)
@@ -1783,8 +1897,9 @@ class BridgeEngine:
                             if esp_retries > 0 and seq not in self._rx_reorder_buf:
                                 self.esp_arq_retries += esp_retries
                             self._rx_reorder_buf[seq] = cur_data
-                            if self._rx_reorder_gap_start == 0.0:
+                            if self._rx_reorder_gap_start == 0.0 or self._rx_reorder_gap_seq != self._rx_expected_seq:
                                 self._rx_reorder_gap_start = time.perf_counter()
+                                self._rx_reorder_gap_seq = self._rx_expected_seq
                             self._send_raw_ull_packet(PKT_ACK, flags=FLAG_NACK)
 
                     self._record_timeline(
@@ -1898,7 +2013,7 @@ class BridgeEngine:
 
                         for seq, entry in list(self._tx_window.items()):
                             r = entry['retries']
-                            rto = compute_arq_rto(r)
+                            rto = self._compute_live_arq_rto(r)
                             if (now_perf - entry['sent_time']) >= rto:
                                 entry['retries'] += 1
                                 entry['sent_time'] = now_perf
@@ -1950,6 +2065,13 @@ class BridgeEngine:
                 # Reorder buffer aging and sequence hole skipping (atomic delivery under _udp_lock)
                 gap_skip_log = None
                 with self._udp_lock:
+                    if self._rx_reorder_buf:
+                        stale_keys = [k for k in self._rx_reorder_buf if seq_diff(k, self._rx_expected_seq) < 0]
+                        for k in stale_keys:
+                            del self._rx_reorder_buf[k]
+                        if not self._rx_reorder_buf:
+                            self._rx_reorder_gap_start = 0.0
+                            self._rx_reorder_gap_seq = self._rx_expected_seq
                     if (self._rx_reorder_buf
                             and self._rx_reorder_gap_start > 0.0
                             and not (self._serial_tx_queue.full() and self._app_open is not False)):
@@ -1961,25 +2083,28 @@ class BridgeEngine:
                                 key=lambda s: seq_diff(s, self._rx_expected_seq)
                             )
                             skipped_count = seq_diff(lowest_seq, old_expected)
-                            self._rx_expected_seq = lowest_seq
-                            drain_buf = bytearray()
-                            self._drain_rx_reorder_buf(drain_buf)
-                            if self._rx_reorder_buf:
-                                self._rx_reorder_gap_start = now_perf
-                                skip_flags = FLAG_NACK
-                            else:
-                                self._rx_reorder_gap_start = 0.0
-                                skip_flags = FLAG_NONE
-                            try:
-                                self._send_raw_ull_packet(PKT_ACK, flags=skip_flags)
-                            except OSError:
-                                if not self.shutdown_event.is_set():
-                                    self._session_down.set()
-                                stop_ev.set()
-                                break
-                            if drain_buf:
-                                self._deliver_rx_bytes(bytes(drain_buf))
-                            gap_skip_log = (old_expected, lowest_seq, skipped_count, gap_age)
+                            if skipped_count > 0:
+                                self._rx_expected_seq = lowest_seq
+                                drain_buf = bytearray()
+                                self._drain_rx_reorder_buf(drain_buf)
+                                if self._rx_reorder_buf:
+                                    self._rx_reorder_gap_start = now_perf
+                                    self._rx_reorder_gap_seq = self._rx_expected_seq
+                                    skip_flags = FLAG_NACK
+                                else:
+                                    self._rx_reorder_gap_start = 0.0
+                                    self._rx_reorder_gap_seq = self._rx_expected_seq
+                                    skip_flags = FLAG_NONE
+                                try:
+                                    self._send_raw_ull_packet(PKT_ACK, flags=skip_flags)
+                                except OSError:
+                                    if not self.shutdown_event.is_set():
+                                        self._session_down.set()
+                                    stop_ev.set()
+                                    break
+                                if drain_buf:
+                                    self._deliver_rx_bytes(bytes(drain_buf))
+                                gap_skip_log = (old_expected, lowest_seq, skipped_count, gap_age)
 
                 if gap_skip_log is not None:
                     self.health_seq_skips += 1

@@ -1,4 +1,4 @@
-"""Automated Pre-Ship Verification Gate for Wireless Serial Bridge v6 (ULL-RUDP).
+"""Automated Pre-Ship Verification Gate for Wireless Serial Bridge (ULL-RUDP).
 
 Run before building/shipping any release:
     python verify_release.py
@@ -208,13 +208,13 @@ def gate_unit_tests() -> tuple:
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Pre-ship automated verification gate for Wireless Serial Bridge v6")
+    ap = argparse.ArgumentParser(description="Pre-ship automated verification gate for Wireless Serial Bridge")
     ap.add_argument("--skip-pio", action="store_true", help="Skip PlatformIO ESP8266 firmware compilation")
     ap.add_argument("--sync-fw", action="store_true", help="Sync compiled firmware.bin to project root after build")
     args = ap.parse_args()
 
     print("=" * 68)
-    print(" Wireless Serial Bridge v6 — Automated Pre-Ship Verification Gate")
+    print(" Wireless Serial Bridge — Automated Pre-Ship Verification Gate")
     print("=" * 68)
 
     gates = [

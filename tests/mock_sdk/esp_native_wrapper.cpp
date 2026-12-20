@@ -12,7 +12,8 @@ EEPROMClass EEPROM;
 ESP8266WiFiClass WiFi;
 EspClass ESP;
 UpdaterClass Update;
-struct udp_pcb* udp_pcbs = nullptr;
+static struct udp_pcb mock_data_pcb = {DATA_PORT, 0xFF, nullptr};
+struct udp_pcb* udp_pcbs = &mock_data_pcb;
 phy_mode_t mock_phy_mode = PHY_MODE_11N;
 sleep_type_t mock_sleep_type = NONE_SLEEP_T;
 uint8_t mock_phy_powerup_option = 0;
@@ -24,6 +25,19 @@ uint32_t mock_phy_tpw_vdd33_calls = 0;
 uint8_t mock_fixed_rate_mask = 0;
 uint8_t mock_fixed_rate_val = 0;
 uint32_t mock_set_phy_mode_calls = 0;
+uint8_t mock_sup_rate_min = 0;
+uint8_t mock_sup_rate_max = 0;
+bool mock_force_ack6m = false;
+uint8_t mock_mac_retry_limit = 0;
+uint8_t mock_ac_id = 0;
+uint8_t mock_ac_aifs = 0;
+uint8_t mock_ac_cwmin = 0;
+uint8_t mock_ac_cwmax = 0;
+uint16_t mock_ac_txop = 0;
+static station_info mock_default_sta = {{nullptr}, {0xBE, 0x9D, 0x5A, 0x49, 0x7A, 0x10}, {0x0204A8C0u}};
+station_info *mock_softap_station_list = &mock_default_sta;
+int8_t mock_softap_peer_rssi = -54;
+int16_t mock_noisefloor_qdb = -376; // -94.0 dBm
 extern "C" {
 volatile int16_t phy_freq_offset = 0;
 volatile int16_t TestStaFreqCalValFilter = 0;
@@ -41,6 +55,15 @@ static void simulate_boot_rf_pre_init() {
     mock_fixed_rate_mask = 0;
     mock_fixed_rate_val = 0;
     mock_set_phy_mode_calls = 0;
+    mock_sup_rate_min = 0;
+    mock_sup_rate_max = 0;
+    mock_force_ack6m = false;
+    mock_mac_retry_limit = 0;
+    mock_ac_id = 0;
+    mock_ac_aifs = 0;
+    mock_ac_cwmin = 0;
+    mock_ac_cwmax = 0;
+    mock_ac_txop = 0;
     int rf_m = __get_rf_mode();
     if (rf_m >= 0) {
         system_phy_set_rfoption((uint8_t)rf_m);
@@ -77,6 +100,19 @@ __declspec(dllexport) void fw_init() {
     WiFi.configured_gw = IPAddress(0, 0, 0, 0);
     WiFi.configured_sn = IPAddress(0, 0, 0, 0);
     WiFi.configured_dns1 = IPAddress(0, 0, 0, 0);
+    WiFi.last_softap_beacon_ms = 0;
+    mock_data_pcb.local_port = DATA_PORT;
+    mock_data_pcb.tos = 0xFF;
+    mock_data_pcb.next = nullptr;
+    udp_pcbs = &mock_data_pcb;
+    activeUdpTos = 0x00;
+    activeForceAck6M = true;
+    activeMacRetryLimit = 15;
+    activeAcAifs = 1;
+    activeAcCwMin = 2;
+    activeAcCwMax = 6;
+    activeCoalesceMode = 1;
+    activeBeaconIntMs = 100;
     ESP.mock_vcc_mv = 3384;
     vccMonitorEnabled = false;
     vccBootMv = 0;
@@ -89,6 +125,14 @@ __declspec(dllexport) void fw_init() {
     TestStaFreqCalValFilter = 0;
     avg_freqoffset_sta_freqcal = 0;
     AvgFreqOffsetInOneChk = 0;
+    mock_softap_station_list = &mock_default_sta;
+    mock_softap_peer_rssi = -54;
+    mock_noisefloor_qdb = -376;
+    espMacTxSuccess = 0;
+    espMacAckTimeouts = 0;
+    espMacTxErrors = 0;
+    espMacCollisions = 0;
+    invalidatePeerMacCache();
     udpSessionActive = false;
     udpRemotePort = 0;
     serialInitialized = false;
@@ -331,6 +375,26 @@ __declspec(dllexport) void fw_set_pll_freq_diag(int16_t pll_off, int16_t filt, i
     avg_freqoffset_sta_freqcal = sta_raw;
     AvgFreqOffsetInOneChk = ap_raw;
 }
+
+__declspec(dllexport) void fw_set_rf_telemetry(int8_t ap_rssi, int16_t nf_qdb, uint32_t mac_ok, uint32_t mac_ackto, uint32_t mac_coll, uint32_t mac_err) {
+    mock_softap_peer_rssi = ap_rssi;
+    mock_noisefloor_qdb = nf_qdb;
+    espMacTxSuccess = mac_ok;
+    espMacAckTimeouts = mac_ackto;
+    espMacCollisions = mac_coll;
+    espMacTxErrors = mac_err;
+}
+
+__declspec(dllexport) uint8_t fw_get_data_udp_tos() { return mock_data_pcb.tos; }
+__declspec(dllexport) uint8_t fw_get_sup_rate_min() { return mock_sup_rate_min; }
+__declspec(dllexport) uint8_t fw_get_sup_rate_max() { return mock_sup_rate_max; }
+__declspec(dllexport) int fw_get_force_ack6m() { return mock_force_ack6m ? 1 : 0; }
+__declspec(dllexport) uint8_t fw_get_mac_retry_limit() { return mock_mac_retry_limit; }
+__declspec(dllexport) uint32_t fw_get_ac_param_packed() {
+    return ((uint32_t)mock_ac_id << 24) | ((uint32_t)mock_ac_aifs << 16) |
+           ((uint32_t)mock_ac_cwmin << 8) | (uint32_t)mock_ac_cwmax;
+}
+__declspec(dllexport) int fw_get_softap_beacon_ms() { return WiFi.last_softap_beacon_ms; }
 
 __declspec(dllexport) void fw_loop() {
     loop();

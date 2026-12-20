@@ -1,0 +1,5 @@
+# Runtime dependency
+pyserial>=3.5
+
+# Optional: packaging standalone Windows .exe (build.bat)
+pyinstaller>=6.0

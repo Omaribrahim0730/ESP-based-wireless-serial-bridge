@@ -80,9 +80,10 @@ UART_CFG_STRUCT = struct.Struct('<IBBB')      # baud(u32), bits(u8), parity_asci
 UART_CFG_V2_STRUCT = struct.Struct('<IBBBB')  # baud(u32), bits(u8), parity_ascii(u8), stops(u8), ctl(u8) (8 bytes)
 UART_CTL_PURGE_RX = 0x01                      # Bit 0 of ctl: purge ESP UART RX FIFO and in-flight buffers
 
-PING_PAYLOAD_STRUCT = struct.Struct('<I')     # timestamp_us_low32 (4 bytes)
-PONG_TELEM_STRUCT = struct.Struct('<IHH')     # token(u32), vcc_now_mv(u16), vcc_min_mv(u16) (8 bytes)
-DUP_ACK_TELEM_STRUCT = struct.Struct('<H')    # esp_dup_delta_0p1ms(u16): 0.1 ms units between original & dup RX on ESP
+PING_PAYLOAD_STRUCT = struct.Struct('<I')         # timestamp_us_low32 (4 bytes)
+PONG_TELEM_STRUCT = struct.Struct('<IHH')         # token(u32), vcc_now_mv(u16), vcc_min_mv(u16) (8 bytes)
+PONG_RF_TELEM_STRUCT = struct.Struct('<IHHbbHHH') # + esp_rssi_dbm(i8), esp_noise_dbm(i8), mac_ackto(u16), mac_coll(u16), mac_txok(u16) (16 bytes)
+DUP_ACK_TELEM_STRUCT = struct.Struct('<H')        # esp_dup_delta_0p1ms(u16): 0.1 ms units between original & dup RX on ESP
 
 # ESP-supported UART parameter limits
 ESP_BAUD_MIN = 100
@@ -147,6 +148,9 @@ __all__ = [
     "UART_CFG_V2_STRUCT",
     "UART_CTL_PURGE_RX",
     "PING_PAYLOAD_STRUCT",
+    "PONG_TELEM_STRUCT",
+    "PONG_RF_TELEM_STRUCT",
+    "DUP_ACK_TELEM_STRUCT",
     "MAX_UDP_PAYLOAD",
     "MAX_REDUNDANT_LEN",
     "TX_WINDOW_MAX",

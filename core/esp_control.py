@@ -71,8 +71,20 @@ def format_esp_status_report(raw_line: str, app_version: str = BRIDGE_VERSION, d
     pll_off = cfg.get('PLL_OFF')
     freq_filt = cfg.get('FREQ_FILT')
     freq_raw = cfg.get('FREQ_RAW')
+    noise_dbm = cfg.get('NOISE')
+    mac_ok = cfg.get('MAC_OK')
+    mac_ackto = cfg.get('MAC_ACKTO')
+    mac_coll = cfg.get('MAC_COLL')
+    mac_err = cfg.get('MAC_ERR')
 
-    rssi_str = f"{rssi} dBm" if active_mode == "STA" else "N/A (SoftAP)"
+    try:
+        rssi_int = int(rssi)
+    except (ValueError, TypeError):
+        rssi_int = 0
+    if -120 <= rssi_int <= -5:
+        rssi_str = f"{rssi_int} dBm" if active_mode == "STA" else f"{rssi_int} dBm (SoftAP RX)"
+    else:
+        rssi_str = "N/A (SoftAP)" if active_mode != "STA" else "N/A"
     power_line = ""
     if vcc_now or vcc_boot:
         try:
@@ -88,6 +100,24 @@ def format_esp_status_report(raw_line: str, app_version: str = BRIDGE_VERSION, d
                 power_line = f"\n  • Power & Loop    : 3.3V Rail: {v_now:.2f}V (Min: {v_min:.2f}V, Ripple: {v_rip} mV){l_max}{e_arq}"
         except ValueError:
             pass
+
+    rf_diag_line = ""
+    rf_parts = []
+    try:
+        nf_int = int(noise_dbm) if noise_dbm is not None else 0
+    except (ValueError, TypeError):
+        nf_int = 0
+    if -115 <= nf_int <= -40:
+        if -120 <= rssi_int <= -5:
+            rf_parts.append(f"Noise Floor: {nf_int} dBm (SNR: {rssi_int - nf_int:+d} dB)")
+        else:
+            rf_parts.append(f"Noise Floor: {nf_int} dBm")
+    if mac_ok is not None or mac_ackto is not None:
+        rf_parts.append(
+            f"HW MAC TX: OK={mac_ok or 0}, AckTO={mac_ackto or 0}, Coll={mac_coll or 0}, Err={mac_err or 0}"
+        )
+    if rf_parts:
+        rf_diag_line = "\n  • ESP RF & HW MAC : " + " | ".join(rf_parts)
 
     pll_line = ""
     if pll_off is not None and freq_filt is not None:
@@ -117,7 +147,7 @@ def format_esp_status_report(raw_line: str, app_version: str = BRIDGE_VERSION, d
         f"  • Operating Mode  : {active_mode} (IP: {active_ip}, RF Channel: {rf_ch}, RSSI: {rssi_str})\n"
         f"  • System Health   : Uptime: {uptime} | Free Heap: {heap} | Last Reset: {reset_reason}{power_line}\n"
         f"  • Serial Tunnel   : {baud} baud, {config} | Transport: {data_conn}\n"
-        f"  • RF Settings     : PHY: {phy} | Data Rate: {rate} | TX Power: {power}{pll_line}\n"
+        f"  • RF Settings     : PHY: {phy} | Data Rate: {rate} | TX Power: {power}{rf_diag_line}{pll_line}\n"
         f"  • SoftAP Config   : SSID: \"{ap_ssid}\" | Pass: \"{ap_pass}\" | Channel: {ap_ch}\n"
         f"  • Station Config  : SSID: \"{sta_ssid}\" | IP Config: {sta_ip}"
     )

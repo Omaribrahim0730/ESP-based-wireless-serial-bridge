@@ -258,6 +258,27 @@ class NativeEspFirmware:
             ]
             lib.fw_set_pll_freq_diag.restype = None
 
+            lib.fw_set_rf_telemetry.argtypes = [
+                ctypes.c_int8, ctypes.c_int16,
+                ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ]
+            lib.fw_set_rf_telemetry.restype = None
+
+            lib.fw_get_data_udp_tos.argtypes = []
+            lib.fw_get_data_udp_tos.restype = ctypes.c_uint8
+            lib.fw_get_sup_rate_min.argtypes = []
+            lib.fw_get_sup_rate_min.restype = ctypes.c_uint8
+            lib.fw_get_sup_rate_max.argtypes = []
+            lib.fw_get_sup_rate_max.restype = ctypes.c_uint8
+            lib.fw_get_force_ack6m.argtypes = []
+            lib.fw_get_force_ack6m.restype = ctypes.c_int
+            lib.fw_get_mac_retry_limit.argtypes = []
+            lib.fw_get_mac_retry_limit.restype = ctypes.c_uint8
+            lib.fw_get_ac_param_packed.argtypes = []
+            lib.fw_get_ac_param_packed.restype = ctypes.c_uint32
+            lib.fw_get_softap_beacon_ms.argtypes = []
+            lib.fw_get_softap_beacon_ms.restype = ctypes.c_int
+
             lib.fw_loop.argtypes = []
             lib.fw_loop.restype = None
 
@@ -469,6 +490,38 @@ class NativeEspFirmware:
 
     def set_pll_freq_diag(self, pll_off: int, filt: int, sta_raw: int = 0, ap_raw: int = 0):
         self.lib.fw_set_pll_freq_diag(int(pll_off), int(filt), int(sta_raw), int(ap_raw))
+
+    def set_rf_telemetry(self, ap_rssi: int, nf_qdb: int, mac_ok: int = 0, mac_ackto: int = 0, mac_coll: int = 0, mac_err: int = 0):
+        self.lib.fw_set_rf_telemetry(
+            int(ap_rssi), int(nf_qdb),
+            int(mac_ok) & 0xFFFFFFFF, int(mac_ackto) & 0xFFFFFFFF,
+            int(mac_coll) & 0xFFFFFFFF, int(mac_err) & 0xFFFFFFFF,
+        )
+
+    @property
+    def data_udp_tos(self) -> int:
+        return int(self.lib.fw_get_data_udp_tos())
+
+    @property
+    def sup_rate_range(self):
+        return (int(self.lib.fw_get_sup_rate_min()), int(self.lib.fw_get_sup_rate_max()))
+
+    @property
+    def force_ack6m(self) -> bool:
+        return bool(self.lib.fw_get_force_ack6m())
+
+    @property
+    def mac_retry_limit(self) -> int:
+        return int(self.lib.fw_get_mac_retry_limit())
+
+    @property
+    def ac_param(self):
+        p = int(self.lib.fw_get_ac_param_packed())
+        return ((p >> 24) & 0xFF, (p >> 16) & 0xFF, (p >> 8) & 0xFF, p & 0xFF)
+
+    @property
+    def softap_beacon_ms(self) -> int:
+        return int(self.lib.fw_get_softap_beacon_ms())
 
     def loop_once(self):
         self.lib.fw_loop()

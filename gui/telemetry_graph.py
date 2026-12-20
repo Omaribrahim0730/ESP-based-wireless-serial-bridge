@@ -303,16 +303,33 @@ class TelemetryGraphWindow:
         dups = int(telem.get("dup_acks", 0))
         dup_dt = telem.get("last_dup_esp_delta_ms")
         dt_part = f" | Last Dup \u0394t_esp: {dup_dt:.1f} ms" if dup_dt is not None else ""
+        mac_ackto = int(telem.get("esp_mac_ack_to", 0) or 0)
+        mac_txok = int(telem.get("esp_mac_tx_ok", 0) or 0)
+        mac_part = f" | ESP-MAC AckTO: {mac_ackto}" if (mac_ackto > 0 or mac_txok > 0) else ""
         self._lbl_counts.config(
-            text=f"Samples (60s): {sample_count} | FEC: {fec} | PC-ARQ: {pc_arq} | ESP-ARQ: {esp_arq} | Dup: {dups}{dt_part}"
+            text=f"Samples (60s): {sample_count} | FEC: {fec} | PC-ARQ: {pc_arq} | ESP-ARQ: {esp_arq} | Dup: {dups}{mac_part}{dt_part}"
         )
 
         rssi = telem.get("wlan_rssi_dbm")
+        esp_rssi = telem.get("esp_rssi_dbm")
+        esp_nf = telem.get("esp_noise_dbm")
         tx_mbps = float(telem.get("wlan_tx_mbps", 0.0) or 0.0)
-        if rssi is not None:
+        nf_str = f" NF {esp_nf}" if esp_nf is not None else ""
+        rate_str = f" {tx_mbps:.0f}M" if tx_mbps > 0 else ""
+        if rssi is not None and esp_rssi is not None:
+            worst = min(rssi, esp_rssi)
+            rssi_col = ACCENT_GREEN if worst >= -67 else (ACCENT_AMBER if worst >= -78 else ACCENT_RED)
+            self._lbl_wlan.config(
+                text=f"Wi-Fi: PC {rssi} dBm / ESP {esp_rssi} dBm{nf_str}{rate_str}",
+                fg=rssi_col,
+            )
+        elif rssi is not None:
             rssi_col = ACCENT_GREEN if rssi >= -67 else (ACCENT_AMBER if rssi >= -78 else ACCENT_RED)
-            rate_str = f"  {tx_mbps:.0f} Mbps" if tx_mbps > 0 else ""
-            self._lbl_wlan.config(text=f"Wi-Fi: {rssi} dBm{rate_str}", fg=rssi_col)
+            rate_full = f"  {tx_mbps:.0f} Mbps" if tx_mbps > 0 else ""
+            self._lbl_wlan.config(text=f"Wi-Fi: {rssi} dBm{nf_str}{rate_full}", fg=rssi_col)
+        elif esp_rssi is not None:
+            rssi_col = ACCENT_GREEN if esp_rssi >= -67 else (ACCENT_AMBER if esp_rssi >= -78 else ACCENT_RED)
+            self._lbl_wlan.config(text=f"Wi-Fi: ESP {esp_rssi} dBm{nf_str}", fg=rssi_col)
         else:
             self._lbl_wlan.config(text="Wi-Fi: N/A", fg=FG_SECONDARY)
 

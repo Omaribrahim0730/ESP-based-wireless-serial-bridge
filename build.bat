@@ -16,7 +16,7 @@ if /I "%~1"=="--bump" (
     if errorlevel 1 exit /b 1
 )
 
-set "APP_VER=6.5.0"
+set "APP_VER=7.0.0"
 if exist "VERSION" (
     set /p APP_VER=<VERSION
 )
@@ -51,7 +51,7 @@ if defined PIO_CMD (
 )
 
 echo [3/4] Packaging Standalone Windows Executable v!APP_VER! via PyInstaller...
-pyinstaller --clean --noupx --onefile --noconsole --uac-admin --icon=logo.ico --add-data "VERSION;." --add-data "com0com;com0com" --add-data "com0com_v3;com0com_v3" --add-data "firmware.bin;." --add-data "wifi_tuning_mode.ps1;." --add-data "pc_hotspot_mode.ps1;." --name "Wireless serial bridge v6" main_gui.py
+pyinstaller --clean --noupx --onefile --noconsole --uac-admin --icon=logo.ico --add-data "VERSION;." --add-data "com0com;com0com" --add-data "com0com_v3;com0com_v3" --add-data "firmware.bin;." --add-data "wifi_tuning_mode.ps1;." --add-data "pc_hotspot_mode.ps1;." --name "Wireless serial bridge v7" main_gui.py
 if errorlevel 1 (
     echo [ERROR] PyInstaller packaging failed!
     exit /b 1
@@ -61,5 +61,5 @@ echo [4/4] Cleaning temporary PyInstaller build cache...
 if exist "build" rmdir /s /q "build"
 
 echo.
-echo Build complete [v!APP_VER!]: dist\Wireless serial bridge v6.exe
+echo Build complete [v!APP_VER!]: dist\Wireless serial bridge v7.exe
 endlocal

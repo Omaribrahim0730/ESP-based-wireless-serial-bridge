@@ -1,4 +1,4 @@
-# Wireless UART Bridge (v6.9.1) — User, Field Tuning & RF Engineering Guide
+# Wireless UART Bridge (v6.9.4) — User, Field Tuning & RF Engineering Guide
 
 This guide explains **every configurable option** in the Wireless UART Bridge PC application and ESP-01S firmware, **when to use each option**, **recommended configurations for real-world field scenarios**, **how to read the live telemetry bar**, and the **verified ESP8266 SDK RF calibration internals** behind our thermal/stability design.
 
@@ -137,7 +137,7 @@ When **Low-Latency Wi-Fi** is enabled, the app snapshots your current Windows Wi
 | :--- | :--- | :--- |
 | **Lock WLAN AutoConfig background roaming scans (`autoconfig=no`)** | Stops Windows from pulling the Wi-Fi radio off-channel every ~60 s to scan for other SSIDs (biggest single cause of 150–300 ms spikes). | Uncheck if you frequently switch SSIDs while Low-Latency mode is active. *(Auto-protected when PC Hotspot is ON.)* |
 | **Disable Microsoft Wi-Fi Direct virtual adapters (P2P scans)** | Stops hidden Wi-Fi Direct / Miracast P2P discovery scans. | Uncheck if you use Miracast/wireless display. *(Auto-protected when PC Hotspot is ON.)* |
-| **Stop Geolocation (`lfsvc`) & Connect Now (`wcncsvc`) scan services** | Prevents Windows Location and WCN services from forcing off-channel Wi-Fi scans. | Uncheck only if another app on the laptop requires Windows Geolocation while tuning. |
+| **Stop Geolocation (`lfsvc`), Connect Now (`wcncsvc`) & Intel PROSet (`ZeroConfigService`) scan services** | Stops and temporarily sets `StartType = Disabled` on Windows Location, WCN, and Intel PROSet private-scan services (preventing Windows Trigger-Start from silently restarting `lfsvc` mid-drive), then restores original `StartType` & running state when turned OFF. | Uncheck only if another app on the laptop requires Windows Geolocation while tuning. |
 
 #### Group 2 — Wi-Fi Adapter Driver Properties
 | Option | What It Does | When to Uncheck |
@@ -176,8 +176,8 @@ UDP Active | RTT:  2.4 ms (1% Worst:  9.8, Avg:  3.1) | FEC: 2 | PC-ARQ: 0 | ESP
 | **`[FORENSIC]` Drive Logger** | Automatically logs direction & Windows `wlanapi.dll` 802.11 MAC/PHY verdicts to the System Log whenever a duplicate ACK (`Δt_esp` echoed by ESP), latency spike (`≥ 40 ms`), UDP drop, or Windows kernel Wi-Fi event (`ScanComplete`, `RoamingStart`, `Disconnected`) occurs:<br>• **`PC_DRIVER_TX_FREEZE`** (`Δt_esp < 3.5 ms`, `dRetry = 0`): Laptop Wi-Fi driver/OS stalled TX queue before transmitting.<br>• **`AIRTIME_CCA_OR_RF_RETRIES`** (`Δt_esp < 3.5 ms`, `dRetry > 0` or `dAckFail > 0`): Laptop adapter fought 2.4 GHz airtime congestion or RF collisions.<br>• **`ESP_TO_PC_RETURN_DELAY`** (`Δt_esp ≥ 7.0 ms`): Original packet arrived on time; return ESP → PC ACK was delayed/lost. | Zero `[FORENSIC]` lines during steady driving |
 | **Quick Actions ▾** | Organized into 3 groups:<br>1. **Live Monitoring & RF:** `Live Latency Graph`, `Live Data Rate ▸` (instant zero-reboot rate switch).<br>2. **Low-Latency Wi-Fi Recovery:** `Reconnect Wi-Fi`, `Unlock Wi-Fi Scan (20s)` (active when Low-Latency Wi-Fi is ON and Hotspot is OFF).<br>3. **ESP & Serial Actions:** `Flush Buffers`, `Reset ESP`, `Query ESP`. | — |
 | **FEC** | Tier-1 **0 ms** recoveries where a dropped packet was healed instantly by the piggybacked `N-1` payload in the next packet. | Small numbers are normal & healthy (means Tier-1 saved you from a retry). |
-| **PC-ARQ** | Packets **PC → ESP** that required a Tier-3 Fast-ARQ retransmission (12 → 80 ms schedule). | Near `0` (occasional single-digit counts over long sessions are fine). |
-| **ESP-ARQ** | Packets **ESP → PC** that required a Tier-3 Fast-ARQ retransmission on the ESP. | Near `0` (should roughly match `PC-ARQ`; massive asymmetry points to ESP TX). |
+| **PC-ARQ** | Packets **PC → ESP** that required a Tier-3 Adaptive Fast-ARQ retransmission (`16–28 ms` Jacobson/Karels dynamic base, capped at `80 ms`). | Near `0` (occasional single-digit counts over long sessions are fine). |
+| **ESP-ARQ** | Packets **ESP → PC** that required a Tier-3 Hardware-MAC-Aware Fast-ARQ retransmission on the ESP (`4 ms` fast recovery if HW MAC drops the frame; `16 ms` holdoff when peer already 802.11 hardware-ACKed). | Near `0` (should roughly match `PC-ARQ`; massive asymmetry points to ESP TX). |
 | **Dup** | Duplicate ACKs / packets that arrived **after** a retry had already been sent (indicates the original packet wasn't lost — it was just delayed past the 12 ms RTO). | Near `0`. |
 | **VCC (`Min`)** | Live ESP8266 `VDD3P3` supply rail voltage and lowest dip recorded since boot (sampled during idle gaps when `VCC Check` is ON). | `3.15–3.45 V` with `Now − Min < 0.15 V` (never `< 3.05 V`). |
 
@@ -267,3 +267,26 @@ To verify on your real ESP-01S whether the 26 MHz crystal drifts in the compensa
 | **`Filtered Drift`** (`FREQ_FILT`) | `TestStaFreqCalValFilter` | Smoothed (IIR-filtered) frequency offset measured from incoming Wi-Fi packets — **unclamped**, so it shows **both `+` and `-` drift** even when the PLL is clamped at `0`. This is the number the SDK compares against `±40 kHz` to decide when to step the PLL. |
 | **`Raw Avg`** (`FREQ_RAW`) | `avg_freqoffset_sta_freqcal` (STA) / `AvgFreqOffsetInOneChk` (SoftAP) | Latest unsmoothed packet-window average straight from the hardware Wi-Fi baseband frequency-offset detector (`phy_get_bb_freqoffset`). |
 | **Status Tag** | Derived from `PLL_OFF` & `FREQ_FILT` | - **`[Within +-40 kHz deadband]`**: Crystal is within ±16 ppm; no PLL step needed.<br>- **`[Compensating]`**: Crystal drifted in the compensated direction and the PLL stepped `-40..-300 kHz` to correct it.<br>- **`[CLAMPED AT 0 - uncompensated +drift!]`**: `Filtered Drift > +40 kHz` while `Applied PLL = 0` — proves the crystal drifted in the direction blocked by the 160 MHz BBPLL limit (mitigate with `17.0/13.0 dBm` + `6M` BPSK or better cooling). |
+
+---
+
+## 6. Live-Silicon Latency Optimization Guide (Intel Dual Band Wireless-AC 8260 + Windows 11)
+
+Benchmarked head-to-head on an ESP-01S (GPIO1↔GPIO3 hardware loopback) paired with an **Intel AC 8260** Windows 11 laptop with **Low-Latency Wi-Fi Mode ON** (including the `lfsvc` Trigger-Start `Disabled` lock):
+
+### 6.1 Recommended Profiles (`v6.9.6`)
+| Goal | Mode | Channel | PHY / Rate | TX Power | Measured Bench Performance (16 B round-trip, `v6.9.6`) |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Lowest Overall Latency (SoftAP, Live Tuning / Config)** | **ESP SoftAP** | **Cleanest of `1 / 6 / 11`** *(Ch 6 won on bench)* | **`11G` + `12M` Fixed** *(or **`6M`** for stronger under-hood driving margin)* | **`68` (`17.0 dBm`)** | **115200 baud (2 min, 7,769 pkts):** `med = 3.44 ms`, `P95 = 5.21 ms`, **`P99 = 7.44 ms`**, `P99.5 = 8.66 ms`, **`ESP-ARQ = 0`**, `PC-ARQ = 27`<br>**9600 baud (60 s, 1,967 pkts):** `med = 19.61 ms` (`+1.7 ms` over 17.9 ms UART wire), `P99 = 23.42 ms`, **`ESP-ARQ = 0`** *(and `6M`: `P99 = 23.71 ms` with `−27%` `MAC_ACKTO`)* |
+| **Strict 50 ms ECU Flashing & Zero 100 ms Intel Stalls** | **PC Mobile Hotspot** *(Intel 8260 = AP, ESP = STA)* | **Ch 6** *(connect to Ch 6 SoftAP first, then start Hotspot before rebooting ESP to STA)* | **`11N` + `MCS0` Fixed** *(best under-hood RF margin)* or **`MCS1`** | **`68` (`17.0 dBm`)** | **115200 baud (2 min, 7,773 pkts, even on congested Ch 11):** `L=0`, `med = 3.84 ms`, `P99 = 15.65 ms`, **`max = 36.45 ms`**, **`0` packets ≥ 40 ms**, **`0` packets ≥ 80 ms**, **`ESP-ARQ = 0`**, **zero 51.6 s Intel client dwells** |
+
+### 6.2 Key Bench Findings & Pitfalls to Avoid
+- **Intel AC 8260 51.6-Second Client-Mode Dwell (Why Hotspot Wins for Strict 50 ms ECU Flashing):** In SoftAP mode (Intel = client), Intel's closed-source `.ucode` firmware runs an internal ~51.6 s (`500` beacons) off-channel dwell (`~99–128 ms`), sending `PM=1` to the ESP SoftAP even with Windows background scanning disabled. **PC Mobile Hotspot (AP mode)** eliminates this dwell 100% (`max = 36.45 ms`, `0` spikes ≥ 40 ms across 7,773 packets in 2 minutes).
+- **Forcing Windows Mobile Hotspot onto Channel 6:** Windows' Hotspot API only selects the band (`2.4 GHz`), defaulting to Ch 11 when Wi-Fi is disconnected. Because Intel AC 8260 has a single radio tuner, starting **PC Mobile Hotspot** *while still connected to your Ch 6 SoftAP* physically forces Hotspot onto **Ch 6**, where it stays after the ESP reboots into STA mode.
+- **Avoid Channel 13 on Intel AC 8260:** Intel Location Aware Regulatory (LAR) treats Ch 12–13 as passive/restricted on Windows, causing severe TX stalls and dropped frames (`33–38` drops, `max = 245 ms`). Stick to the cleanest non-overlapping channel in **`1 / 6 / 11`** (use **Settings → Scan Networks** to check channel utilization).
+- **Avoid `AUTO` Rate in Both SoftAP and STA (`11N`):** Fixed **`11G 12M`** (or **`6M`** for +3 dB under-hood margin) in SoftAP and fixed **`11N MCS0` / `MCS1`** in Hotspot STA eliminate rate-control hunting and cut hardware ACK timeouts dramatically.
+- **Keep TX Power at `68` (`17.0 dBm`):** Lowering ESP TX power to `20–48` (`5–12 dBm`) increased 9600-baud `≥40 ms` spikes up to 6× without reducing median latency.
+- **Intel `Mixed Mode Protection = CTS-to-self Enabled` (`CtsToItself = 1`, auto-applied by `wifi_tuning_mode.ps1`):** Proven in a 4-leg interleaved ABBA (`5,841` vs `5,840` pkts) to cut P99 by `−11%`, P99.5 by `−13%`, `≥20 ms` spikes by `−50%`, `MAC_ACKTO` by `−24%`, and `ESP-ARQ` to `0`.
+- **ESP `MAC_RETRY = 15` + Multi-Retry MAC-Aware ARQ (`4 → 8 → 14 → 22 → 36 → 60 ms`) + Outlier-Clamped PC ARQ (`v6.9.6`):** Uses the exact 4-bit ceiling of `rcReachRetryLimit()` (`15`), recovers multi-packet RF drops nearly 2× faster, prevents single `≥60 ms` dwells from poisoning PC ARQ to `28 ms`, and uses a `350 ms` reorder gap timeout to ride through 250–350 ms under-hood fades without `SeqSkips`.
+- **Tighter UART RX Coalescer (`idleGapUs = 1.125 × char + 50 µs`, clamped `140..2400 µs`):** Shaves `0.10–0.22 ms` off every returning ECU reply (`~146 µs` at 115200 8N1, `~1221 µs` at 9600 8N1) with zero mid-frame packet splitting.
+
