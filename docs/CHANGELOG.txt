@@ -1,11 +1,24 @@
 ================================================================================
-WIRELESS SERIAL BRIDGE (ULL-RUDP) — v6.x CHANGELOG
+WIRELESS SERIAL BRIDGE — CHANGELOG
 ================================================================================
 Format: Newest changes at the top. EVERY code, firmware, script, or config
 change MUST be logged here briefly — even when VERSION is not bumped.
 ================================================================================
 
 [v7.0.0] - 2026-12-20
+- Audit Cleanup & Settings UI Polish (`README.md`, `docs/USER_AND_TUNING_GUIDE.md`,
+  `docs/PROJECT_ARCHITECTURE_AND_AI_GUIDE.md`, `tools/latency_test.py`,
+  `tools/udp_timeline_monitor.py`, `bridge/gui/settings_window.py`, `bridge/main_gui.py`,
+  `docs/images/gui_settings_wifi.png`):
+  - Fixed broken relative link `esp_firmware/src/main.cpp` -> `../esp_firmware/src/main.cpp` and
+    stale v6.9.x version references in `docs/USER_AND_TUNING_GUIDE.md`.
+  - Replaced fragile `[Releases](../../releases)` in `README.md` with the full canonical GitHub Releases URL.
+  - Updated `docs/PROJECT_ARCHITECTURE_AND_AI_GUIDE.md` repo layout, `tools/bump_version.py` commands,
+    `drivers/com0com_v*` paths, `dist\Wireless serial bridge v7.exe`, and `tools/` CLI usage docstrings.
+  - Widened `PHY Mode`, `Data Rate`, and `RF TX Power` comboboxes (`width=50`, `fill=tk.X, expand=True`)
+    in `bridge/gui/settings_window.py` so `[Recommended]` labels never clip, aligned default
+    `esp_tx_power_var` in `bridge/main_gui.py` to `'20.5 dBm (Max SNR - 82) [Recommended]'`,
+    and refreshed `docs/images/gui_settings_wifi.png`.
 - Beginner-Friendly README, GUI Screenshots & Window Icon (`README.md`, `docs/images/*.png`,
   `bridge/main_gui.py`, `build.bat`, `docs/USER_AND_TUNING_GUIDE.md`):
   - Wired `bridge/assets/logo.ico` into the Tkinter main & child window title bars (`get_icon_path()`

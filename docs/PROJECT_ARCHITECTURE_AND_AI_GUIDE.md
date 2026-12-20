@@ -97,55 +97,72 @@ This project is an ultra-low-latency **Wireless Serial/UART Bridge** engineered 
 ## 3. Repository Layout & Version Automation
 
 ```
-exe file - v6 UDP/
-├── VERSION                             # Single SemVer source of truth (e.g. 6.9.0)
-├── CHANGELOG.txt                       # Mandatory chronological log of every v6.x change
-├── USER_AND_TUNING_GUIDE.md            # Option-by-option user guide, field presets, telemetry & RF SDK internals
-├── bump_version.py                     # CLI version manager (--patch, --minor, --major, --set, --show)
-├── build.bat                           # Builds ESP firmware, syncs firmware.bin, packages EXE, cleans build/
-├── config.py                           # Loads VERSION and centralizes all protocol, serial & Low-Latency Wi-Fi option keys
-├── bridge_engine.py                    # Multi-threaded ULL-RUDP & serial coordinator
-├── main_gui.py                         # Main GUI shell, bundled Quick Actions menu, telemetry bar & gui_settings.json
-├── port_manager.py                     # com0com virtual port pair manager & safe cleanup
-├── log_helpers.py                      # Category log formatter and hex snippet helper
-├── latency_test.py                     # Automated serial loopback RTT & endurance benchmark
-├── udp_timeline_monitor.py             # 6-stage microsecond packet flight-recorder & spike classifier
-├── wifi_tuning_mode.ps1                # Multi-vendor Windows Low-Latency Wi-Fi lockdown (-DisabledOptions) & powercfg restore
-├── pc_hotspot_mode.ps1                 # Offline 2.4 GHz Windows Mobile Hotspot (WinRT Tethering + auto-*MSLOOP + radio wake)
-├── firmware.bin                        # Compiled ESP-01S firmware binary (synced from PlatformIO)
-├── core/
-│   ├── protocol.py                     # ULL-RUDP structs, opcodes, TX_WINDOW_HIGH=8, seq_diff, RTO backoff
-│   ├── win32_utils.py                  # 1ms multimedia timer, thread-local write_overlapped(), PurgeComm
-│   ├── com0com_parser.py               # RFC 2217 escape parser and dynamic whitelist/force framing policy
-│   ├── esp_control.py                  # TCP Port 24 client, PowerShell CIDR broadcast discovery, OTA client
-│   └── wlan_diag.py                    # Windows wlanapi.dll 802.11 MAC/PHY stats, ACM/MSM kernel events & forensic classifier
-├── gui/
-│   ├── theme.py                        # Light slate theme palette, fonts, DPI helpers, and button factory
-│   ├── settings_window.py              # 5-tab Settings dialog (Connection, Serial Framing, ESP Wi-Fi & RF, Diagnostics & Firmware, Low-Latency Wi-Fi)
-│   └── telemetry_graph.py              # Pure-Tkinter pop-out 60s Live Latency & Forensic Event Graph (0% CPU when closed)
+ESP-based-wireless-serial-bridge/
+├── VERSION                                  # Single SemVer source of truth (e.g. 7.0.0)
+├── build.bat                                # Builds ESP firmware, syncs esp_firmware/firmware.bin, packages EXE, cleans build/
+├── requirements.txt                         # Python runtime & build dependencies
+├── LICENSE                                  # GNU GPL-3.0 license
+├── THIRD_PARTY_NOTICES.md                   # Third-party attributions (com0com GPLv2, pySerial, Arduino)
+├── README.md                                # User-facing overview, plain-English guide & benchmarks
+├── bridge/                                  # Windows Python bridge application
+│   ├── main_gui.py                          # Main GUI shell, Quick Actions menu, telemetry bar & gui_settings.json
+│   ├── bridge_engine.py                     # Multi-threaded RUDP & serial coordinator
+│   ├── config.py                            # Loads VERSION and centralizes all protocol, serial & Low-Latency Wi-Fi option keys
+│   ├── port_manager.py                      # Dual com0com v3/v2 virtual port pair manager & safe cleanup
+│   ├── log_helpers.py                       # Category log formatter and hex snippet helper
+│   ├── assets/
+│   │   └── logo.ico                         # Window & executable icon
+│   ├── core/
+│   │   ├── protocol.py                      # RUDP structs, opcodes, TX_WINDOW_HIGH=8, seq_diff, RTO backoff
+│   │   ├── win32_utils.py                   # 1ms multimedia timer, thread-local write_overlapped(), PurgeComm
+│   │   ├── com0com_parser.py                # RFC 2217 escape parser and dynamic whitelist/force framing policy
+│   │   ├── esp_control.py                   # TCP Port 24 client, PowerShell CIDR broadcast discovery, OTA client
+│   │   └── wlan_diag.py                     # Windows wlanapi.dll 802.11 MAC/PHY stats, ACM/MSM kernel events & forensic classifier
+│   └── gui/
+│       ├── theme.py                         # Light slate theme palette, fonts, DPI helpers, and button factory
+│       ├── settings_window.py               # 5-tab Settings dialog (Connection, Serial Framing, ESP Wi-Fi & RF, Diagnostics & Firmware, Low-Latency Wi-Fi)
+│       └── telemetry_graph.py               # Pure-Tkinter pop-out 60s Live Latency & Forensic Event Graph (0% CPU when closed)
+├── drivers/                                 # Signed Windows com0com virtual COM drivers (GPLv2)
+│   ├── com0com_v3.0.0.0/                    # Windows Ports (COM & LPT) class driver + setupc.exe
+│   └── com0com_v2.2.2.0/                    # Legacy CNCPORTS class driver + setupc.exe
+├── scripts/                                 # Windows Wi-Fi optimization & hotspot PowerShell scripts
+│   ├── wifi_tuning_mode.ps1                 # Multi-vendor Windows Low-Latency Wi-Fi lockdown (-DisabledOptions) & powercfg restore
+│   └── pc_hotspot_mode.ps1                  # Offline 2.4 GHz Windows Mobile Hotspot (WinRT Tethering + auto-*MSLOOP + radio wake)
 ├── esp_firmware/
-│   ├── platformio.ini                  # ESP-01S 160 MHz config + pre:inject_version.py hook
-│   ├── inject_version.py               # Injects -DFIRMWARE_VERSION from ../VERSION at compile time
-│   └── src/main.cpp                    # Production ESP8266 C++ firmware
+│   ├── platformio.ini                       # ESP-01S 160 MHz config + pre:inject_version.py hook
+│   ├── inject_version.py                    # Injects -DFIRMWARE_VERSION from ../VERSION at compile time
+│   ├── firmware.bin                         # Compiled ESP8266 firmware binary (synced from PlatformIO)
+│   └── src/main.cpp                         # Production ESP8266 C++ firmware
+├── tools/                                   # Pre-ship verification, version bumping & diagnostic CLI tools
+│   ├── verify_release.py                    # 4-gate automated pre-ship verifier
+│   ├── bump_version.py                      # CLI version manager (--patch, --minor, --major, --set, --show)
+│   ├── latency_test.py                      # Automated serial loopback RTT & endurance benchmark
+│   └── udp_timeline_monitor.py              # 6-stage microsecond packet flight-recorder & spike classifier
+├── docs/                                    # Guides, architecture, history & README screenshots
+│   ├── images/                              # GUI screenshots embedded in README.md
+│   ├── USER_AND_TUNING_GUIDE.md             # Option-by-option user guide, field presets, telemetry & RF SDK internals
+│   ├── PROJECT_ARCHITECTURE_AND_AI_GUIDE.md # This architecture & contributor invariants guide
+│   ├── BUG_HISTORY.md                       # Post-mortem registry of solved edge cases
+│   └── CHANGELOG.txt                        # Mandatory chronological log of every change
 └── tests/
-    ├── native_esp_harness.py           # Compiles main.cpp into a native 64-bit DLL via MinGW g++
-    ├── mock_sdk/                       # Mock ESP8266/Arduino/LwIP C++ headers for deterministic host testing
-    └── test_ultimate_bridge_suite.py   # End-to-end functional & chaos verification suite
+    ├── native_esp_harness.py                # Compiles main.cpp into a native 64-bit DLL via MinGW g++
+    ├── mock_sdk/                            # Mock ESP8266/Arduino/LwIP C++ headers for deterministic host testing
+    └── test_ultimate_bridge_suite.py        # End-to-end functional & chaos verification suite
 ```
 
-### Version Management Workflow (`VERSION` + `bump_version.py` + `build.bat`)
+### Version Management Workflow (`VERSION` + `tools/bump_version.py` + `build.bat`)
 Version strings are **never** hardcoded in Python, batch scripts, or PlatformIO configs:
-- **Check current version:** `python bump_version.py --show`
+- **Check current version:** `python tools/bump_version.py --show`
 - **Increment version explicitly:**
-  - `python bump_version.py --patch` *(or simply `python bump_version.py`: `6.5.0 -> 6.5.1`)*
-  - `python bump_version.py --minor` *(`6.5.1 -> 6.6.0`)*
-  - `python bump_version.py --major` *(`6.6.0 -> 7.0.0`)*
-  - `python bump_version.py --set 6.5.0`
+  - `python tools/bump_version.py --patch` *(or simply `python tools/bump_version.py`: `7.0.0 -> 7.0.1`)*
+  - `python tools/bump_version.py --minor` *(`7.0.1 -> 7.1.0`)*
+  - `python tools/bump_version.py --major` *(`7.1.0 -> 8.0.0`)*
+  - `python tools/bump_version.py --set 7.0.0`
 - **Build firmware + standalone Windows `.exe`:**
-  - `.\build.bat` — compiles without changing `VERSION`, syncs `firmware.bin`, builds `dist\Wireless serial bridge v6.exe` (bundling `VERSION`, `firmware.bin`, `com0com/` v2.2.2.0, `com0com_v3/` v3.0.0.0, `wifi_tuning_mode.ps1`, and `pc_hotspot_mode.ps1`), and removes the temporary `build\` directory.
+  - `.\build.bat` — compiles without changing `VERSION`, syncs `esp_firmware\firmware.bin`, builds `dist\Wireless serial bridge v7.exe` (bundling `VERSION`, `bridge\assets\logo.ico`, `esp_firmware\firmware.bin`, `drivers\com0com_v2.2.2.0\`, `drivers\com0com_v3.0.0.0\`, `scripts\wifi_tuning_mode.ps1`, and `scripts\pc_hotspot_mode.ps1`), and removes the temporary `build\` directory and `.spec` file.
   - `.\build.bat --bump` *(or `--bump-minor` / `--bump-major`)* — increments `VERSION` first, then builds everything cleanly.
-- **Dual `com0com` Virtual COM Driver (`port_manager.py`):**
-  - Bundles **v3.0.0.0** (`com0com_v3/`, Microsoft WHQL-signed `com0com.sys` + CyberCircuits `com0com.cat`, puts app-facing `COM#` port into Windows `Ports (COM & LPT)` class for legacy ECU apps) and **v2.2.2.0** (`com0com/`, Pete Batard signed legacy fallback), switchable in **Settings → Connection** (`port_manager.switch_driver()`). `parse_cng_pair_from_list()` supports both `RealPortName=COMx` (v3) and `PortName=COMx` (v2).
+- **Dual `com0com` Virtual COM Driver (`bridge/port_manager.py`):**
+  - Bundles **v3.0.0.0** (`drivers/com0com_v3.0.0.0/`, Microsoft WHQL-signed `com0com.sys` + CyberCircuits `com0com.cat`, puts app-facing `COM#` port into Windows `Ports (COM & LPT)` class for legacy apps) and **v2.2.2.0** (`drivers/com0com_v2.2.2.0/`, Pete Batard signed legacy fallback), switchable in **Settings → Connection** (`port_manager.switch_driver()`). `parse_cng_pair_from_list()` supports both `RealPortName=COMx` (v3) and `PortName=COMx` (v2).
 
 ---
 

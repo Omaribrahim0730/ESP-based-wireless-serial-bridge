@@ -25,7 +25,7 @@ Your PC Software (COM3) ⇄ Wireless Serial Bridge (Windows) ⇄ Wi-Fi ⇄ ESP82
 - A Windows 10/11 PC.
 
 ### Option A — Pre-Built Windows App (Recommended)
-1. Download **`Wireless serial bridge v7.exe`** and **`firmware.bin`** from the **[Releases](../../releases)** page.
+1. Download **`Wireless serial bridge v7.exe`** and **`firmware.bin`** from the **[Releases](https://github.com/Omaribrahim0730/ESP-based-wireless-serial-bridge/releases)** page.
 2. Flash `firmware.bin` to your ESP8266 (`1 MB+` flash, `dout`, address `0x00000`) using esptool or PlatformIO, then wire ESP to your target serial device (**`TX → RX`**, **`RX → TX`**, **`GND → GND`**).
 3. Run **`Wireless serial bridge v7.exe`** as Administrator:
    - Connect your laptop Wi-Fi to **`ESP-01S_Bridge`** (default password `12345678`), or click **PC Hotspot** for strict flashing sessions.

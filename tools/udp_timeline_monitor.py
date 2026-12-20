@@ -19,10 +19,10 @@ microsecond timeline of all serial + UDP events and an automated root-cause verd
 Usage:
   1. Full End-to-End Mode (COMx <-> com0com <-> BridgeEngine <-> UDP <-> ESP):
      (Close 'Wireless serial bridge v7.exe' first so this tool can instrument BridgeEngine directly)
-     python udp_timeline_monitor.py [COM_PORT] [BAUD] [COUNT] [SIZE] [--duration SEC] [--spike-ms 20]
+     python tools/udp_timeline_monitor.py [COM_PORT] [BAUD] [COUNT] [SIZE] [--duration SEC] [--spike-ms 20]
 
   2. Direct UDP Mode (Bypasses com0com/pySerial; tests BridgeEngine UDP <-> ESP directly):
-     python udp_timeline_monitor.py --direct-udp --count 200 --spike-ms 20
+     python tools/udp_timeline_monitor.py --direct-udp --count 200 --spike-ms 20
 """
 
 import sys

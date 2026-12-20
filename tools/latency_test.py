@@ -7,12 +7,12 @@ Targets:
   • Worst-Case (Max) RTT: < 50.0 ms (even over 10+ minutes of continuous connection)
 
 Usage:
-    python latency_test.py [COM_PORT] [BAUD_RATE] [NUM_PACKETS] [PAYLOAD_SIZE] [--duration SECONDS]
+    python tools/latency_test.py [COM_PORT] [BAUD_RATE] [NUM_PACKETS] [PAYLOAD_SIZE] [--duration SECONDS]
 
 Examples:
-    python latency_test.py
-    python latency_test.py COM3 9600 100 1
-    python latency_test.py COM3 57600 0 8 --duration 600
+    python tools/latency_test.py
+    python tools/latency_test.py COM3 9600 100 1
+    python tools/latency_test.py COM3 57600 0 8 --duration 600
 """
 
 import os

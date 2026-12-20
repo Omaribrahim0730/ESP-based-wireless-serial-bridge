@@ -711,11 +711,11 @@ class SettingsWindow:
             p_row1,
             values=self.PHY_OPTIONS_AP,
             textvariable=app.esp_phy_mode_var,
-            width=42,
+            width=50,
             state='readonly',
             font=FONT_UI,
         )
-        self.phy_combo.pack(side='left', padx=4)
+        self.phy_combo.pack(side='left', fill=tk.X, expand=True, padx=4)
         self.phy_combo.bind('<<ComboboxSelected>>', self.on_phy_mode_change)
 
         p_row_rate = tk.Frame(phy_frame, bg=BG_CARD, pady=2)
@@ -725,11 +725,11 @@ class SettingsWindow:
             p_row_rate,
             values=[lbl for lbl, _ in self.DATA_RATE_OPTIONS['11G']],
             textvariable=app.esp_data_rate_var,
-            width=42,
+            width=50,
             state='readonly',
             font=FONT_UI,
         )
-        self.data_rate_combo.pack(side='left', padx=4)
+        self.data_rate_combo.pack(side='left', fill=tk.X, expand=True, padx=4)
 
         p_row2 = tk.Frame(phy_frame, bg=BG_CARD, pady=2)
         p_row2.pack(fill=tk.X)
@@ -739,8 +739,8 @@ class SettingsWindow:
             '17.0 dBm (High - 68)',
             '13.0 dBm (Medium - 52)',
             '10.0 dBm (Low - 40)'
-        ], textvariable=app.esp_tx_power_var, width=42, state='readonly', font=FONT_UI)
-        pwr_combo.pack(side='left', padx=4)
+        ], textvariable=app.esp_tx_power_var, width=50, state='readonly', font=FONT_UI)
+        pwr_combo.pack(side='left', fill=tk.X, expand=True, padx=4)
 
         self.phy_mode_hint_lbl = tk.Label(
             phy_frame,
