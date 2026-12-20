@@ -112,6 +112,23 @@ def _locate_script_file(filename: str):
     return None
 
 
+def get_icon_path():
+    """Locate logo.ico in the PyInstaller bundle or bridge/assets/ folder."""
+    if getattr(sys, 'frozen', False):
+        meipass = getattr(sys, '_MEIPASS', '')
+        for p in (
+            os.path.join(meipass, "assets", "logo.ico") if meipass else "",
+            os.path.join(meipass, "logo.ico") if meipass else "",
+        ):
+            if p and os.path.isfile(p):
+                return p
+    bridge_dir = os.path.dirname(os.path.abspath(__file__))
+    local_p = os.path.join(bridge_dir, "assets", "logo.ico")
+    if os.path.isfile(local_p):
+        return local_p
+    return None
+
+
 def get_wifi_tuning_script_path():
     """Locate wifi_tuning_mode.ps1 in the local directory or PyInstaller bundle."""
     return _locate_script_file("wifi_tuning_mode.ps1")
@@ -408,6 +425,12 @@ class TuningBridgeApp:
 
         self.dpi_scale = get_dpi_scale(self.root)
         self.root.title(f"Wireless UART Bridge v{APP_VERSION} (ULL-RUDP) by omar ibrahim")
+        _ico = get_icon_path()
+        if _ico:
+            try:
+                self.root.iconbitmap(default=_ico)
+            except Exception:
+                pass
         sw = self.root.winfo_screenwidth()
         sh = self.root.winfo_screenheight()
         init_w = min(scale_px(840, self.dpi_scale), int(sw * 0.92))

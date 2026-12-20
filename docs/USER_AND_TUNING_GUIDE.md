@@ -1,4 +1,4 @@
-# Wireless UART Bridge (v6.9.4) — User, Field Tuning & RF Engineering Guide
+# Wireless UART Bridge (v7.0.0) — User, Field Tuning & RF Engineering Guide
 
 This guide explains **every configurable option** in the Wireless UART Bridge PC application and ESP-01S firmware, **when to use each option**, **recommended configurations for real-world field scenarios**, **how to read the live telemetry bar**, and the **verified ESP8266 SDK RF calibration internals** behind our thermal/stability design.
 

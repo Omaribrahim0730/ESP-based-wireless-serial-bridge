@@ -6,6 +6,16 @@ change MUST be logged here briefly — even when VERSION is not bumped.
 ================================================================================
 
 [v7.0.0] - 2026-12-20
+- Beginner-Friendly README, GUI Screenshots & Window Icon (`README.md`, `docs/images/*.png`,
+  `bridge/main_gui.py`, `build.bat`, `docs/USER_AND_TUNING_GUIDE.md`):
+  - Wired `bridge/assets/logo.ico` into the Tkinter main & child window title bars (`get_icon_path()`
+    + `root.iconbitmap(default=...)`) and bundled `bridge\assets\logo.ico;assets` in `build.bat`.
+  - Captured 4 high-DPI GUI screenshots into `docs/images/` (`gui_main.png`, `gui_latency_graph.png`,
+    `gui_settings_wifi.png`, `gui_settings_ota.png`) and embedded them in `README.md`.
+  - Rewrote `README.md` from a beginner-first perspective: moved Quick Start near the top, added
+    plain-English explanations of TCP vs. UDP, Wi-Fi modes (`11B`/`11G`/`11N`) & fixed speeds (`6M`/`12M`),
+    channels (`1, 6, 11`), SoftAP vs. PC Hotspot, virtual COM (`com0com`), and Low-Latency Wi-Fi Mode;
+    fixed narrow benchmark table wrapping and tucked deep protocol internals into a collapsible `<details>` block.
 - Repository Folder Restructuring (`bridge/`, `drivers/`, `scripts/`, `tools/`, `docs/`, `esp_firmware/`,
   `build.bat`, `tests/test_ultimate_bridge_suite.py`, `README.md`, `THIRD_PARTY_NOTICES.md`):
   - Grouped both signed `com0com` driver packages with explicit versioned names under `drivers/`

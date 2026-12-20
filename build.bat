@@ -51,7 +51,7 @@ if defined PIO_CMD (
 )
 
 echo [3/4] Packaging Standalone Windows Executable v!APP_VER! via PyInstaller...
-pyinstaller --clean --noupx --onefile --noconsole --uac-admin --paths bridge --icon=bridge\assets\logo.ico --add-data "VERSION;." --add-data "drivers\com0com_v2.2.2.0;drivers\com0com_v2.2.2.0" --add-data "drivers\com0com_v3.0.0.0;drivers\com0com_v3.0.0.0" --add-data "esp_firmware\firmware.bin;." --add-data "scripts\wifi_tuning_mode.ps1;scripts" --add-data "scripts\pc_hotspot_mode.ps1;scripts" --name "Wireless serial bridge v7" bridge\main_gui.py
+pyinstaller --clean --noupx --onefile --noconsole --uac-admin --paths bridge --icon=bridge\assets\logo.ico --add-data "VERSION;." --add-data "bridge\assets\logo.ico;assets" --add-data "drivers\com0com_v2.2.2.0;drivers\com0com_v2.2.2.0" --add-data "drivers\com0com_v3.0.0.0;drivers\com0com_v3.0.0.0" --add-data "esp_firmware\firmware.bin;." --add-data "scripts\wifi_tuning_mode.ps1;scripts" --add-data "scripts\pc_hotspot_mode.ps1;scripts" --name "Wireless serial bridge v7" bridge\main_gui.py
 if errorlevel 1 (
     echo [ERROR] PyInstaller packaging failed!
     exit /b 1
