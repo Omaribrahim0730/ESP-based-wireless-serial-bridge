@@ -16,7 +16,7 @@ flowchart LR
 
 <p align="center">
   <a href="#quick-start">Quick Start</a> &nbsp;·&nbsp;
-  <a href="#how-it-works-plain-english-guide">Plain-English Guide</a> &nbsp;·&nbsp;
+  <a href="#how-it-works">How It Works</a> &nbsp;·&nbsp;
   <a href="#configuration-reference-all-5-settings-tabs--quick-actions">Settings Reference</a> &nbsp;·&nbsp;
   <a href="#measured-live-silicon-performance-v700">Benchmarks</a> &nbsp;·&nbsp;
   <a href="#quick-troubleshooting">Troubleshooting</a> &nbsp;·&nbsp;
@@ -73,7 +73,7 @@ python bridge/main_gui.py
 
 ---
 
-## How It Works (Plain-English Guide)
+## How It Works
 
 You do **not** need a networking or RF background to use this bridge — the defaults are ready out of the box. This short guide explains the concepts behind the settings so you know what to adjust if you ever encounter interference or strict timeouts.
 
