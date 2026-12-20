@@ -149,8 +149,8 @@
 
 ### BUG-63-01 [HIGH — Logical]: `purgeUartRxPath()` & `flush_buffers()` Delete Unacked Sequence Numbers From `txWindow`, Creating a 30 ms Stall on the Next Session
 - **Locations:**
-  - [`esp_firmware/src/main.cpp`](file:///w:/gas%20tuning%20project/bridge%20software%20devolopment/exe%20file%20-%20v6%20UDP/esp_firmware/src/main.cpp#L752-L754) (`purgeUartRxPath()`)
-  - [`bridge_engine.py`](file:///w:/gas%20tuning%20project/bridge%20software%20devolopment/exe%20file%20-%20v6%20UDP/bridge_engine.py#L376-L379) (`flush_buffers()`)
+  - [`esp_firmware/src/main.cpp`](../esp_firmware/src/main.cpp#L752-L754) (`purgeUartRxPath()`)
+  - [`bridge_engine.py`](../bridge/bridge_engine.py#L376-L379) (`flush_buffers()`)
 - **Symptom:**
   In Scenario 1 (app opens COM, probes at 9600 baud, closes, reopens at 57600 baud, sends handshake with 100 ms timeout), if an ESP->PC packet (`seq = 5`) from the 9600-baud session was lost in flight right before `PKT_UART_SET(PURGE_RX)` arrived at the ESP:
   1. `purgeUartRxPath()` sets `txWindow[slot_for_5].active = false`, deleting `seq = 5` from the ESP's retransmission window, **while `txNextSeq` stays at `6`**.
@@ -166,8 +166,8 @@
 
 ### BUG-63-02 [HIGH — Logical]: Local Queue-Full Backpressure Triggers 30 ms Hole-Skipper and Drops Real Data
 - **Locations:**
-  - [`bridge_engine.py`](file:///w:/gas%20tuning%20project/bridge%20software%20devolopment/exe%20file%20-%20v6%20UDP/bridge_engine.py#L1312-L1361) (`rx_thread`) & [`bridge_engine.py`](file:///w:/gas%20tuning%20project/bridge%20software%20devolopment/exe%20file%20-%20v6%20UDP/bridge_engine.py#L1477-L1509) (`heartbeat_thread`)
-  - [`esp_firmware/src/main.cpp`](file:///w:/gas%20tuning%20project/bridge%20software%20devolopment/exe%20file%20-%20v6%20UDP/esp_firmware/src/main.cpp#L1101-L1225) (`handleUdpData`)
+  - [`bridge_engine.py`](../bridge/bridge_engine.py#L1312-L1361) (`rx_thread`) & [`bridge_engine.py`](../bridge/bridge_engine.py#L1477-L1509) (`heartbeat_thread`)
+  - [`esp_firmware/src/main.cpp`](../esp_firmware/src/main.cpp#L1101-L1225) (`handleUdpData`)
 - **Symptom:**
   1. On the PC, when `_serial_tx_queue.full()` is true, `rx_thread` refuses `diff == 0` (`seq = 10`) without advancing `_rx_expected_seq`.
   2. Immediately afterward, `seq = 11` (`diff == 1`, `prev_len == 0` or `diff >= 2`) arrives from the ESP. It falls into the `else` branch (line 1355), stores `seq = 11` in `_rx_reorder_buf[11]`, sends `FLAG_NACK`, and **starts `_rx_reorder_gap_start = now_perf`**!
@@ -180,7 +180,7 @@
 ---
 
 ### BUG-63-03 [HIGH — Logical]: ESP Gross-Desync (`d > 40`) and 30 ms Gap-Skip Send False Cumulative ACK When `applyInOrderPacket()` Returns `false`
-- **Location:** [`esp_firmware/src/main.cpp`](file:///w:/gas%20tuning%20project/bridge%20software%20devolopment/exe%20file%20-%20v6%20UDP/esp_firmware/src/main.cpp#L1155-L1167) and [`main.cpp`](file:///w:/gas%20tuning%20project/bridge%20software%20devolopment/exe%20file%20-%20v6%20UDP/esp_firmware/src/main.cpp#L1201-L1210)
+- **Location:** [`esp_firmware/src/main.cpp`](../esp_firmware/src/main.cpp#L1155-L1167) and [`main.cpp`](../esp_firmware/src/main.cpp#L1201-L1210)
 - **Symptom:**
   In `handleUdpData()`, when `d > 40`:
   ```cpp
@@ -198,7 +198,7 @@
 ---
 
 ### BUG-63-04 [HIGH — Logical]: `_rx_discard_until_seq` Prematurely Cleared or Outdated When `PKT_UART_SET` Is Resent by Safety Net
-- **Location:** [`bridge_engine.py`](file:///w:/gas%20tuning%20project/bridge%20software%20devolopment/exe%20file%20-%20v6%20UDP/bridge_engine.py#L844-L858), [`bridge_engine.py`](file:///w:/gas%20tuning%20project/bridge%20software%20devolopment/exe%20file%20-%20v6%20UDP/bridge_engine.py#L1298-L1306), and [`bridge_engine.py`](file:///w:/gas%20tuning%20project/bridge%20software%20devolopment/exe%20file%20-%20v6%20UDP/bridge_engine.py#L1458-L1473)
+- **Location:** [`bridge_engine.py`](../bridge/bridge_engine.py#L844-L858), [`bridge_engine.py`](../bridge/bridge_engine.py#L1298-L1306), and [`bridge_engine.py`](../bridge/bridge_engine.py#L1458-L1473)
 - **Symptom:**
   1. `apply_uart_config()` sends `PKT_UART_SET(purge=True)` at `seq = S1`, setting `_rx_discard_until_seq = S1`.
   2. Suppose `PKT_UART_SET(S1)` is skipped by the ESP's 30 ms gap skipper (so the ESP advances its cumulative `ack >= S1` without ever executing `S1`!).
@@ -210,7 +210,7 @@
 ---
 
 ### BUG-63-05 [HIGH — Logical]: Whitelist Framing Policy Updates in GUI Are Ignored When Already in `'whitelist'` Mode
-- **Location:** [`core/com0com_parser.py`](file:///w:/gas%20tuning%20project/bridge%20software%20devolopment/exe%20file%20-%20v6%20UDP/core/com0com_parser.py#L97-L103) (`InBandParser.update_policy`)
+- **Location:** [`core/com0com_parser.py`](../bridge/core/com0com_parser.py#L97-L103) (`InBandParser.update_policy`)
 - **Symptom:**
   In `InBandParser.update_policy()`:
   ```python
@@ -224,7 +224,7 @@
 ---
 
 ### BUG-63-06 [MEDIUM — GUI/Logic]: Settings Window Edits to Baud/Framing Entries & Dropdowns Never Sync to Live Engine
-- **Location:** [`gui/settings_window.py`](file:///w:/gas%20tuning%20project/bridge%20software%20devolopment/exe%20file%20-%20v6%20UDP/gui/settings_window.py#L85-L92) and [`gui/settings_window.py`](file:///w:/gas%20tuning%20project/bridge%20software%20devolopment/exe%20file%20-%20v6%20UDP/gui/settings_window.py#L218-L273)
+- **Location:** [`gui/settings_window.py`](../bridge/gui/settings_window.py#L85-L92) and [`gui/settings_window.py`](../bridge/gui/settings_window.py#L218-L273)
 - **Symptom:**
   1. `force_baud_entry`, `baud_min_entry`, `baud_max_entry`, `whitelist_default_baud_entry`, and the `parity_menu`, `bytesize_menu`, `stopbits_menu` comboboxes have **no event bindings** to `_sync_live_engine_settings()`, and `SettingsWindow.close()` simply calls `self.win.withdraw()` without syncing settings!
   2. Furthermore, `update_view()` unnecessarily calls `entry.delete(0, tk.END); entry.insert(0, val)` on `Entry` widgets that already use `textvariable=...`, which clobbers in-progress typing whenever a user clicks a checkbox.
@@ -235,7 +235,7 @@
 ---
 
 ### BUG-63-07 [MEDIUM — Concurrency/Protocol]: `flush_com_fifo()` Races on Serial Handle and Aborts Active TCP Port 24 Commands
-- **Location:** [`main_gui.py`](file:///w:/gas%20tuning%20project/bridge%20software%20devolopment/exe%20file%20-%20v6%20UDP/main_gui.py#L1023-L1054) and [`esp_firmware/src/main.cpp`](file:///w:/gas%20tuning%20project/bridge%20software%20devolopment/exe%20file%20-%20v6%20UDP/esp_firmware/src/main.cpp#L1608-L1626)
+- **Location:** [`main_gui.py`](../bridge/main_gui.py#L1023-L1054) and [`esp_firmware/src/main.cpp`](../esp_firmware/src/main.cpp#L1608-L1626)
 - **Symptom:**
   1. `flush_com_fifo()` calls `purge_comm_all`, `reset_input_buffer`, and `reset_output_buffer` without `engine._serial_lock`, then calls `engine.flush_buffers()` (which already calls `purge_comm_all`), and then opens a raw `send_esp_control_command(target_host, "FLUSH")` bypassing `engine.send_control_command()` (`_ctrl_lock`). Because the ESP8266 TCP server only supports one client at a time (`main.cpp:1689`), opening a second TCP connection kills any active `QUERY` or `SCAN_WIFI` command!
   2. On the ESP, the `FLUSH` command calls `purgeUartRxPath()`, which wiped `txWindow[i].active = false` without zero-byte tombstones, creating a sequence gap on the PC.
@@ -246,21 +246,21 @@
 ---
 
 ### BUG-63-08 [LOW — Config]: `wifi_tuning_mode.ps1` Standalone Default Path Points to `WirelessSerialBridgeV5` Instead of `V6`
-- **Location:** [`wifi_tuning_mode.ps1`](file:///w:/gas%20tuning%20project/bridge%20software%20devolopment/exe%20file%20-%20v6%20UDP/wifi_tuning_mode.ps1#L48)
+- **Location:** [`wifi_tuning_mode.ps1`](../scripts/wifi_tuning_mode.ps1#L48)
 - **Symptom:** Running `.\wifi_tuning_mode.ps1 -Status` or `-Disable` from a terminal without `-BackupFile` looks in `%LOCALAPPDATA%\WirelessSerialBridgeV5` while `main_gui.py` stores the backup in `%LOCALAPPDATA%\WirelessSerialBridgeV6`.
 - **Required Fix:** Update the default directory in `wifi_tuning_mode.ps1` to `WirelessSerialBridgeV6`.
 
 ---
 
 ### BUG-63-09 [LOW — Resource Leak]: Unmatched `enable_high_resolution_timer()` (`timeBeginPeriod(1)`) in `heartbeat_thread`
-- **Location:** [`bridge_engine.py`](file:///w:/gas%20tuning%20project/bridge%20software%20devolopment/exe%20file%20-%20v6%20UDP/bridge_engine.py#L1383)
+- **Location:** [`bridge_engine.py`](../bridge/bridge_engine.py#L1383)
 - **Symptom:** `run_bridge()` already calls `enable_high_resolution_timer()` on start and `disable_high_resolution_timer()` in `finally:`. Calling `enable_high_resolution_timer()` again at the start of `heartbeat_thread()` without a matching `disable_high_resolution_timer()` leaks Windows kernel timer period reference counts across every UDP session reconnect.
 - **Required Fix:** Pair `enable_high_resolution_timer()` with `try ... finally: disable_high_resolution_timer()` or manage it exclusively in `run_bridge()`.
 
 ---
 
 ### BUG-63-10 [CRITICAL — Data Loss]: 30 ms Reorder Hole-Skipper Drops Data During 50–120 ms Wi-Fi Blackouts (Violates `< 200 ms` Zero-Drop Requirement)
-- **Location:** [`bridge_engine.py`](file:///w:/gas%20tuning%20project/bridge%20software%20devolopment/exe%20file%20-%20v6%20UDP/bridge_engine.py#L160) (`self.desync_gap_timeout_s = 0.030`) and [`esp_firmware/src/main.cpp`](file:///w:/gas%20tuning%20project/bridge%20software%20devolopment/exe%20file%20-%20v6%20UDP/esp_firmware/src/main.cpp#L1191) (`(nowMs - rxReorderGapStartMs) >= 30`)
+- **Location:** [`bridge_engine.py`](../bridge/bridge_engine.py#L160) (`self.desync_gap_timeout_s = 0.030`) and [`esp_firmware/src/main.cpp`](../esp_firmware/src/main.cpp#L1191) (`(nowMs - rxReorderGapStartMs) >= 30`)
 - **Symptom:**
   Real-world ESP8266 Wi-Fi has a ~15 ms average delay and 1-in-1,000 packet Wi-Fi blackouts lasting 50–120 ms, and the bridge is required not to drop any data if the delay/blackout is `< 200 ms`. Because both PC and ESP skip sequence holes after just **30 ms**, any out-of-order packet arriving before or during a 50–120 ms blackout causes the receiver to skip the missing sequence numbers at 30 ms and permanently drop the data.
 - **Required Fix:**
@@ -269,7 +269,7 @@
 ---
 
 ### BUG-63-11 [CRITICAL — Data Loss / Slot Bloat]: ESP `txWindow` (16 Slots) Bloats and Overwrites Unacknowledged Packets After 38 ms of Wi-Fi Blackout
-- **Location:** [`esp_firmware/src/main.cpp`](file:///w:/gas%20tuning%20project/bridge%20software%20devolopment/exe%20file%20-%20v6%20UDP/esp_firmware/src/main.cpp#L868-L882) (`allocateTxSlot`) and [`esp_firmware/src/main.cpp`](file:///w:/gas%20tuning%20project/bridge%20software%20devolopment/exe%20file%20-%20v6%20UDP/esp_firmware/src/main.cpp#L1241-L1274) (`handleUdpData`)
+- **Location:** [`esp_firmware/src/main.cpp`](../esp_firmware/src/main.cpp#L868-L882) (`allocateTxSlot`) and [`esp_firmware/src/main.cpp`](../esp_firmware/src/main.cpp#L1241-L1274) (`handleUdpData`)
 - **Symptom:**
   1. During a 50–120 ms Wi-Fi blackout while the ECU is streaming, `handleUdpData()` continues reading `Serial` every `2.4 ms` and allocating a new `TxSlot` even when all `16` slots in `txWindow` are already active (unacknowledged).
   2. After `16 * 2.4 ms = 38.4 ms` of blackout, all 16 `txWindow` slots are full. On packet 17 (`t = 40.8 ms`), `allocateTxSlot()` **evicts and overwrites `seq = 1`** (and then `seq = 2..14`).
@@ -282,7 +282,7 @@
 ---
 
 ### BUG-63-12 [HIGH — Stuck / Data Loss]: ESP `RX_REORDER_SLOTS = 4` Drops Out-of-Order Packets Within `TX_WINDOW_HIGH = 8`
-- **Location:** [`esp_firmware/src/main.cpp`](file:///w:/gas%20tuning%20project/bridge%20software%20devolopment/exe%20file%20-%20v6%20UDP/esp_firmware/src/main.cpp#L71) and [`esp_firmware/src/main.cpp`](file:///w:/gas%20tuning%20project/bridge%20software%20devolopment/exe%20file%20-%20v6%20UDP/esp_firmware/src/main.cpp#L973-L1000) (`storeInReorderBuffer`)
+- **Location:** [`esp_firmware/src/main.cpp`](../esp_firmware/src/main.cpp#L71) and [`esp_firmware/src/main.cpp`](../esp_firmware/src/main.cpp#L973-L1000) (`storeInReorderBuffer`)
 - **Symptom:**
   The PC sends up to `TX_WINDOW_HIGH = 8` packets in flight, and `main.cpp:1148` accepts out-of-order packets with `d <= 8`. However, `RX_REORDER_SLOTS` is only `4`, and `storeInReorderBuffer()` simply drops any arriving packet when all 4 slots are active. If `seq = 1` is lost and `seq = 5, 6, 7, 8` arrive before `seq = 2, 3, 4`, slots 0..3 fill with `5..8` and **`seq = 2, 3, 4` are dropped on the floor**, stalling `rxExpectedSeq` at `2` when `seq = 1` arrives!
 - **Required Fix:**
@@ -293,7 +293,7 @@
 ---
 
 ### BUG-63-13 [HIGH — Congestion / Protocol]: ESP Fast-ARQ Lacks Exponential Backoff and Floods Retransmissions Under 15 ms Delay
-- **Location:** [`esp_firmware/src/main.cpp`](file:///w:/gas%20tuning%20project/bridge%20software%20devolopment/exe%20file%20-%20v6%20UDP/esp_firmware/src/main.cpp#L817) and [`esp_firmware/src/main.cpp`](file:///w:/gas%20tuning%20project/bridge%20software%20devolopment/exe%20file%20-%20v6%20UDP/esp_firmware/src/main.cpp#L1289-L1301)
+- **Location:** [`esp_firmware/src/main.cpp`](../esp_firmware/src/main.cpp#L817) and [`esp_firmware/src/main.cpp`](../esp_firmware/src/main.cpp#L1289-L1301)
 - **Symptom:**
   Unlike the PC (`compute_arq_rto` with exponential backoff `7, 7, 7, 14, 28, 56, 100 ms`), the ESP uses a flat `FAST_ARQ_RTO_US = 7000` (7 ms) for all retries and retransmits all 16 active `txWindow` slots in a single `loop()` pass, while `(slot.retries & 0x07)` wraps `8 -> 0` and `uint8_t retries` wraps `255 -> 0`. Under a normal 15 ms Wi-Fi delay or a 50–120 ms blackout, the ESP floods lwIP with duplicate packets every 7 ms.
 - **Required Fix:**
@@ -302,7 +302,7 @@
 ---
 
 ### BUG-63-14 [CRITICAL — Stuck / Deadlock]: ESP `rxReorderBuf` Stalls When an Out-of-Order Packet (`PKT_UART_SET` or Large `PKT_DATA`) Is Deferred by `uartTxRing` Backpressure
-- **Location:** [`esp_firmware/src/main.cpp`](file:///w:/gas%20tuning%20project/bridge%20software%20devolopment/exe%20file%20-%20v6%20UDP/esp_firmware/src/main.cpp#L1095-L1118) (`handleUdpData`)
+- **Location:** [`esp_firmware/src/main.cpp`](../esp_firmware/src/main.cpp#L1095-L1118) (`handleUdpData`)
 - **Symptom:**
   1. If `seq=1` (`PKT_DATA` > 128 B at 9600 baud) is delayed on Wi-Fi while `seq=2` (`PKT_UART_SET` to 57600 baud) and `seq=3` (`PKT_DATA` at 57600 baud) arrive first and are stored in `rxReorderBuf`, when `seq=1` finally arrives it puts 128 B into hardware FIFO and the remaining bytes into `uartTxRing` (`uartTxCount > 0`), advancing `rxExpectedSeq` to `2`.
   2. `drainRxReorderBuffer()` immediately sees `seq=2` (`PKT_UART_SET`) at `d == 0`, which rightly returns `false` while `uartTxCount > 0`.
@@ -314,7 +314,7 @@
 ---
 
 ### BUG-63-15 [HIGH — Session Recovery]: First `PKT_RST` at Boot (`millis() < 20 ms`) Suppressed by `static unsigned long lastRstMs = 0`
-- **Location:** [`esp_firmware/src/main.cpp`](file:///w:/gas%20tuning%20project/bridge%20software%20devolopment/exe%20file%20-%20v6%20UDP/esp_firmware/src/main.cpp#L778-L785) (`sendRstTo`)
+- **Location:** [`esp_firmware/src/main.cpp`](../esp_firmware/src/main.cpp#L778-L785) (`sendRstTo`)
 - **Symptom:**
   `sendRstTo()`, backpressure `PKT_ACK`, and wide `FLAG_NACK` used function-local `static unsigned long last...Ms = 0` rate-limiters without a sentinel boolean. Within the first `20 ms` after ESP boot (`millis() < 20`), `nowMs - 0 < 20` evaluated to `true` and suppressed the first `PKT_RST`.
 - **Required Fix:**
@@ -323,7 +323,7 @@
 ---
 
 ### BUG-63-16 [MEDIUM — Ordering / Recovery]: `InBandParser` Executes Non-Data Events (`DSR` Drop) Before Flushing Preceding Data, and `DESYNC_GAP_SKIP` Lacks Domino `FLAG_NACK`
-- **Location:** [`core/com0com_parser.py`](file:///w:/gas%20tuning%20project/bridge%20software%20devolopment/exe%20file%20-%20v6%20UDP/core/com0com_parser.py#L185-L195), [`bridge_engine.py`](file:///w:/gas%20tuning%20project/bridge%20software%20devolopment/exe%20file%20-%20v6%20UDP/bridge_engine.py#L1486-L1520), and [`esp_firmware/src/main.cpp`](file:///w:/gas%20tuning%20project/bridge%20software%20devolopment/exe%20file%20-%20v6%20UDP/esp_firmware/src/main.cpp#L1343-L1348)
+- **Location:** [`core/com0com_parser.py`](../bridge/core/com0com_parser.py#L185-L195), [`bridge_engine.py`](../bridge/bridge_engine.py#L1486-L1520), and [`esp_firmware/src/main.cpp`](../esp_firmware/src/main.cpp#L1343-L1348)
 - **Symptom:**
   1. When a serial read chunk contained `b'FINAL_GOODBYE\xff\x03\x00'` (data immediately followed by DSR drop), `InBandParser.parse_and_forward()` called `self._handle_event()` (`on_app_disconnected()`) before flushing `net_payload` (`b'FINAL_GOODBYE'`).
   2. When a sequence hole exceeded the 250 ms `desync_gap_timeout` while multiple non-contiguous holes existed in the reorder buffer (e.g., `seq=1` and `seq=3` missing, `seq=2` and `seq=4` buffered), skipping `seq=1` and draining `seq=2` sent `FLAG_NONE` instead of `FLAG_NACK` for the remaining gap (`seq=3`), and on PC did not check `_serial_tx_queue.full()` before draining.
@@ -358,7 +358,7 @@
 ---
 
 ### BUG-65-06 [HIGH — RF Thermal Drift / Ineffective Calibration Hook]: Pre-Restart `system_phy_set_powerup_option(3)` Wiped on Reboot & Raw `1/1024 V` VCC Scaling Offset
-- **Location:** [`esp_firmware/src/main.cpp`](file:///w:/gas%20tuning%20project/bridge%20software%20devolopment/exe%20file%20-%20v6%20UDP/esp_firmware/src/main.cpp) (`RF_PRE_INIT()`, `sampleVccRail()`, and delayed restart handler)
+- **Location:** [`esp_firmware/src/main.cpp`](../esp_firmware/src/main.cpp) (`RF_PRE_INIT()`, `sampleVccRail()`, and delayed restart handler)
 - **Symptom:**
   1. Calling `system_phy_set_powerup_option(3)` in `loop()` immediately before `ESP.restart()` wrote only to volatile SDK `.bss` RAM (`phy_set_powerup_option`). On reboot, `ESP.restart()` (`system_restart()`) wiped RAM, leaving Arduino core 3.1.2's `phy_init_data[114] = 1` active so the ESP reloaded cached flash `RF_CAL` data from sector `0xFC000` instead of performing a fresh full RF calibration.
   2. High-temperature 26 MHz crystal frequency-offset tracking (`system_phy_freq_trace_enable`) and live `VDD3P3` RF PA gain compensation (`system_phy_set_tpw_via_vdd33`) were not enabled, allowing PA/crystal drift after prolonged heat buildup.

@@ -20,20 +20,24 @@ DRIVER_LABELS = {
 }
 
 _DRIVER_FOLDERS = {
-    DRIVER_V2: "com0com",
-    DRIVER_V3: "com0com_v3",
+    DRIVER_V2: "com0com_v2.2.2.0",
+    DRIVER_V3: "com0com_v3.0.0.0",
 }
 
 
 def _resolve_setupc_for_folder(folder_name: str) -> str:
-    """Locate setupc.exe inside the bundled or local driver folder, falling back to Program Files."""
+    """Locate setupc.exe inside the bundled or local drivers/ folder, falling back to Program Files."""
     if getattr(sys, "_MEIPASS", None):
-        meipass_p = os.path.join(sys._MEIPASS, folder_name, "setupc.exe")
-        if os.path.isfile(meipass_p):
-            return meipass_p
-    local_p = os.path.join(os.path.dirname(os.path.abspath(__file__)), folder_name, "setupc.exe")
-    if os.path.isfile(local_p):
-        return local_p
+        for rel in (os.path.join("drivers", folder_name), folder_name):
+            meipass_p = os.path.join(sys._MEIPASS, rel, "setupc.exe")
+            if os.path.isfile(meipass_p):
+                return meipass_p
+    bridge_dir = os.path.dirname(os.path.abspath(__file__))
+    root_dir = os.path.dirname(bridge_dir)
+    for base in (os.path.join(root_dir, "drivers"), root_dir, bridge_dir):
+        local_p = os.path.join(base, folder_name, "setupc.exe")
+        if os.path.isfile(local_p):
+            return local_p
     return os.path.join(
         os.environ.get("ProgramFiles(x86)", "C:\\Program Files (x86)"),
         "com0com",

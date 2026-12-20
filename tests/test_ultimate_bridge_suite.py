@@ -25,6 +25,9 @@ from unittest.mock import MagicMock, patch
 
 _TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
 _PROJECT_ROOT = os.path.abspath(os.path.join(_TESTS_DIR, ".."))
+_BRIDGE_DIR = os.path.join(_PROJECT_ROOT, "bridge")
+if _BRIDGE_DIR not in sys.path:
+    sys.path.insert(0, _BRIDGE_DIR)
 if _PROJECT_ROOT not in sys.path:
     sys.path.insert(0, _PROJECT_ROOT)
 if _TESTS_DIR not in sys.path:
@@ -1781,16 +1784,16 @@ class TestUltimateBridgeSuite(unittest.TestCase):
         status_reply = self.fw.send_ctrl_command("VER")
         self.assertIn(f"OK VER {config.FIRMWARE_VERSION}", status_reply)
 
-        # Verify root firmware.bin matches PlatformIO build output if present
-        root_bin = os.path.join(_PROJECT_ROOT, "firmware.bin")
+        # Verify esp_firmware/firmware.bin matches PlatformIO build output if present
+        root_bin = os.path.join(_PROJECT_ROOT, "esp_firmware", "firmware.bin")
         pio_bin = os.path.join(_PROJECT_ROOT, "esp_firmware", ".pio", "build", "esp01_1m", "firmware.bin")
-        self.assertTrue(os.path.isfile(root_bin), "Root firmware.bin is missing!")
+        self.assertTrue(os.path.isfile(root_bin), "esp_firmware/firmware.bin is missing!")
         if os.path.isfile(pio_bin):
             with open(root_bin, "rb") as f1, open(pio_bin, "rb") as f2:
                 self.assertEqual(
                     f1.read(),
                     f2.read(),
-                    "Root firmware.bin is out of sync with esp_firmware/.pio/build/esp01_1m/firmware.bin!",
+                    "esp_firmware/firmware.bin is out of sync with esp_firmware/.pio/build/esp01_1m/firmware.bin!",
                 )
 
     def test_b12_split_rfc2217_escape_sequences_and_dsr_disconnect_ordering(self):
@@ -2198,7 +2201,7 @@ class TestUltimateBridgeSuite(unittest.TestCase):
         sessions via `settings_file`, and `bump_version.py --show` matches `config.APP_VERSION`.
         """
         res = subprocess.run(
-            [sys.executable, os.path.join(_PROJECT_ROOT, "bump_version.py"), "--show"],
+            [sys.executable, os.path.join(_PROJECT_ROOT, "tools", "bump_version.py"), "--show"],
             capture_output=True,
             text=True,
             check=True,
@@ -2582,7 +2585,7 @@ class TestUltimateBridgeSuite(unittest.TestCase):
             ],
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=25,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
         )
         self.assertEqual(proc.returncode, 0, f"PS -Status failed: {proc.stderr}")

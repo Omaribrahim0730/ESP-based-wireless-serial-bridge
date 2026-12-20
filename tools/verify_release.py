@@ -1,9 +1,9 @@
 """Automated Pre-Ship Verification Gate for Wireless Serial Bridge (ULL-RUDP).
 
 Run before building/shipping any release:
-    python verify_release.py
-    python verify_release.py --skip-pio      # Skip ESP8266 PlatformIO compile
-    python verify_release.py --sync-fw       # Also copy freshly built firmware.bin to root
+    python tools/verify_release.py
+    python tools/verify_release.py --skip-pio      # Skip ESP8266 PlatformIO compile
+    python tools/verify_release.py --sync-fw       # Also copy freshly built firmware.bin to esp_firmware/
 
 Gates checked:
   1. Python syntax (py_compile) + AST static safety checks (+ ruff if installed)
@@ -23,11 +23,11 @@ import sys
 import time
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parent.parent
 
 
 def _py_files():
-    patterns = ["*.py", "core/*.py", "gui/*.py", "tests/*.py"]
+    patterns = ["bridge/*.py", "bridge/core/*.py", "bridge/gui/*.py", "tools/*.py", "tests/*.py"]
     files = []
     for pat in patterns:
         files.extend(sorted(ROOT.glob(pat)))
@@ -56,7 +56,7 @@ def _check_python_ast(path: Path) -> list:
             and node.attr == "kernel32"
             and isinstance(node.value, ast.Attribute)
             and node.value.attr == "windll"
-            and rel in ("core/win32_utils.py", "bridge_engine.py")
+            and rel in ("bridge/core/win32_utils.py", "bridge/bridge_engine.py")
         ):
             issues.append(f"{rel}:{node.lineno}: Use ctypes.WinDLL('kernel32', use_last_error=True) instead of ctypes.windll.kernel32")
 
@@ -121,7 +121,7 @@ def gate_python_static() -> tuple:
 
 def gate_powershell_static() -> tuple:
     t0 = time.perf_counter()
-    ps_files = sorted(ROOT.glob("*.ps1"))
+    ps_files = sorted((ROOT / "scripts").glob("*.ps1"))
     if not ps_files:
         return True, "OK (no .ps1 files)"
 
@@ -176,17 +176,17 @@ def gate_firmware_and_version(skip_pio: bool, sync_fw: bool) -> tuple:
             return False, f"PlatformIO build failed:\n{tail}"
         built_bin = ROOT / "esp_firmware" / ".pio" / "build" / "esp01_1m" / "firmware.bin"
         if sync_fw and built_bin.is_file():
-            shutil.copy2(built_bin, ROOT / "firmware.bin")
+            shutil.copy2(built_bin, ROOT / "esp_firmware" / "firmware.bin")
 
-    fw_bin = ROOT / "firmware.bin"
+    fw_bin = ROOT / "esp_firmware" / "firmware.bin"
     if not fw_bin.is_file():
-        return False, "Missing root firmware.bin"
+        return False, "Missing esp_firmware/firmware.bin"
     raw = fw_bin.read_bytes()
     if ver.encode("ascii") not in raw:
-        return False, f"firmware.bin does not contain VERSION '{ver}' — re-run with --sync-fw or build.bat"
+        return False, f"esp_firmware/firmware.bin does not contain VERSION '{ver}' — re-run with --sync-fw or build.bat"
 
     dt = time.perf_counter() - t0
-    return True, f"OK (VERSION={ver} verified inside firmware.bin, {len(raw):,} B, {dt:.1f}s)"
+    return True, f"OK (VERSION={ver} verified inside esp_firmware/firmware.bin, {len(raw):,} B, {dt:.1f}s)"
 
 
 def gate_unit_tests() -> tuple:
@@ -210,7 +210,7 @@ def gate_unit_tests() -> tuple:
 def main():
     ap = argparse.ArgumentParser(description="Pre-ship automated verification gate for Wireless Serial Bridge")
     ap.add_argument("--skip-pio", action="store_true", help="Skip PlatformIO ESP8266 firmware compilation")
-    ap.add_argument("--sync-fw", action="store_true", help="Sync compiled firmware.bin to project root after build")
+    ap.add_argument("--sync-fw", action="store_true", help="Sync compiled firmware.bin to esp_firmware/ after build")
     args = ap.parse_args()
 
     print("=" * 68)

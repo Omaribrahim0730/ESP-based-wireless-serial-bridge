@@ -4,12 +4,12 @@ Reads and updates the root `VERSION` file (SemVer `MAJOR.MINOR.PATCH`) and keeps
 the C++ fallback macro in `esp_firmware/src/main.cpp` synchronized.
 
 Usage:
-    python bump_version.py              # Increment patch version (e.g. 6.5.0 -> 6.5.1)
-    python bump_version.py --patch      # Increment patch version
-    python bump_version.py --minor      # Increment minor version (e.g. 6.5.1 -> 6.6.0)
-    python bump_version.py --major      # Increment major version (e.g. 6.6.0 -> 7.0.0)
-    python bump_version.py --set 6.5.0  # Set explicit SemVer version
-    python bump_version.py --show       # Print current version without modifying
+    python tools/bump_version.py              # Increment patch version (e.g. 6.5.0 -> 6.5.1)
+    python tools/bump_version.py --patch      # Increment patch version
+    python tools/bump_version.py --minor      # Increment minor version (e.g. 6.5.1 -> 6.6.0)
+    python tools/bump_version.py --major      # Increment major version (e.g. 6.6.0 -> 7.0.0)
+    python tools/bump_version.py --set 6.5.0  # Set explicit SemVer version
+    python tools/bump_version.py --show       # Print current version without modifying
 """
 
 import argparse
@@ -17,7 +17,7 @@ import os
 import re
 import sys
 
-ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VERSION_FILE = os.path.join(ROOT_DIR, "VERSION")
 MAIN_CPP_FILE = os.path.join(ROOT_DIR, "esp_firmware", "src", "main.cpp")
 SEMVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")

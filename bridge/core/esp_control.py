@@ -17,18 +17,23 @@ _broadcast_cache = {'time': 0.0, 'targets': ['255.255.255.255', '192.168.4.255']
 
 
 def get_embedded_firmware_path():
-    """Locate the bundled firmware.bin within PyInstaller bundle, workspace root, or PlatformIO build."""
+    """Locate the bundled firmware.bin within PyInstaller bundle, esp_firmware/, or PlatformIO build."""
     if getattr(sys, 'frozen', False):
-        p = os.path.join(getattr(sys, '_MEIPASS', os.path.dirname(sys.executable)), "firmware.bin")
-        if os.path.isfile(p):
-            return p
-    root_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-    candidate = os.path.join(root_dir, "firmware.bin")
-    if os.path.isfile(candidate):
-        return candidate
-    candidate_pio = os.path.join(root_dir, "esp_firmware", ".pio", "build", "esp01_1m", "firmware.bin")
-    if os.path.isfile(candidate_pio):
-        return candidate_pio
+        base = getattr(sys, '_MEIPASS', os.path.dirname(sys.executable))
+        for p in (
+            os.path.join(base, "firmware.bin"),
+            os.path.join(base, "esp_firmware", "firmware.bin"),
+        ):
+            if os.path.isfile(p):
+                return p
+    root_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    for candidate in (
+        os.path.join(root_dir, "esp_firmware", "firmware.bin"),
+        os.path.join(root_dir, "firmware.bin"),
+        os.path.join(root_dir, "esp_firmware", ".pio", "build", "esp01_1m", "firmware.bin"),
+    ):
+        if os.path.isfile(candidate):
+            return candidate
     return None
 
 

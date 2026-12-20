@@ -35,6 +35,12 @@ import logging
 import serial
 import serial.tools.list_ports
 
+_TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
+_BRIDGE_DIR = os.path.abspath(os.path.join(_TOOLS_DIR, "..", "bridge"))
+for _p in (_BRIDGE_DIR, _TOOLS_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
 from config import APP_VERSION
 import bridge_engine
 from bridge_engine import (

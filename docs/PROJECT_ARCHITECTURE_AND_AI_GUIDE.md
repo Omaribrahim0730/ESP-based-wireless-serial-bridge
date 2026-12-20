@@ -1,9 +1,9 @@
 # Wireless UART Bridge (FTDI-Grade Hardware Emulation & ULL-RUDP Edition) — System Architecture, Invariants & Developer Guide
 
 > **Authoritative Single Source of Truth:**  
-> Before modifying any code in this repository, read both this guide (especially **Section 5: Hard Architectural Invariants**) and [`BUG_HISTORY.md`](file:///w:/gas%20tuning%20project/bridge%20software%20devolopment/exe%20file%20-%20v6%20UDP/BUG_HISTORY.md).  
-> For user-facing option explanations, recommended field presets, telemetry diagnostics, and ESP8266 SDK RF calibration internals, see [`USER_AND_TUNING_GUIDE.md`](file:///w:/gas%20tuning%20project/bridge%20software%20devolopment/exe%20file%20-%20v6%20UDP/USER_AND_TUNING_GUIDE.md).  
-> All runtime version identifiers (`APP_VERSION`, `BRIDGE_VERSION`, `FIRMWARE_VERSION`) originate exclusively from the root [`VERSION`](file:///w:/gas%20tuning%20project/bridge%20software%20devolopment/exe%20file%20-%20v6%20UDP/VERSION) file.
+> Before modifying any code in this repository, read both this guide (especially **Section 5: Hard Architectural Invariants**) and [`BUG_HISTORY.md`](BUG_HISTORY.md).  
+> For user-facing option explanations, recommended field presets, telemetry diagnostics, and ESP8266 SDK RF calibration internals, see [`USER_AND_TUNING_GUIDE.md`](USER_AND_TUNING_GUIDE.md).  
+> All runtime version identifiers (`APP_VERSION`, `BRIDGE_VERSION`, `FIRMWARE_VERSION`) originate exclusively from the root [`VERSION`](../VERSION) file.
 
 ---
 

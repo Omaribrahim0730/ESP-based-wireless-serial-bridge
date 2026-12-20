@@ -6,7 +6,20 @@ change MUST be logged here briefly — even when VERSION is not bumped.
 ================================================================================
 
 [v7.0.0] - 2026-12-20
-- Major Release & Public GitHub Packaging (`VERSION`, `build.bat`, `verify_release.py`, `README.md`,
+- Repository Folder Restructuring (`bridge/`, `drivers/`, `scripts/`, `tools/`, `docs/`, `esp_firmware/`,
+  `build.bat`, `tests/test_ultimate_bridge_suite.py`, `README.md`, `THIRD_PARTY_NOTICES.md`):
+  - Grouped both signed `com0com` driver packages with explicit versioned names under `drivers/`
+    (`drivers/com0com_v2.2.2.0/` and `drivers/com0com_v3.0.0.0/`).
+  - Moved the Windows Python bridge application (`main_gui.py`, `bridge_engine.py`, `config.py`,
+    `port_manager.py`, `log_helpers.py`, `core/`, `gui/`, `assets/logo.ico`) under `bridge/`.
+  - Moved Windows PowerShell Wi-Fi & Hotspot scripts (`wifi_tuning_mode.ps1`, `pc_hotspot_mode.ps1`)
+    under `scripts/`.
+  - Moved CLI maintenance & diagnostic tools (`verify_release.py`, `bump_version.py`,
+    `latency_test.py`, `udp_timeline_monitor.py`) under `tools/`, documentation under `docs/`,
+    and synced `firmware.bin` under `esp_firmware/firmware.bin`, leaving only 7 essential files at root.
+  - Updated all runtime path resolvers (both source and PyInstaller `_MEIPASS`), `build.bat`
+    (with `--specpath build` to keep root clean), `tools/verify_release.py`, and tests.
+- Major Release & Public GitHub Packaging (`VERSION`, `build.bat`, `tools/verify_release.py`, `README.md`,
   `LICENSE`, `THIRD_PARTY_NOTICES.md`, `requirements.txt`, `.gitignore`):
   - Promoted the silicon-verified ULL-RUDP stack (N-1 FEC, IRAM MAC-hooked ESP8266 multi-retry
     MAC-aware Fast-ARQ, `AC_BE` EDCA + `6M` OFDM ACKs + `MAC_RETRY=15`, outlier-clamped RFC 6298

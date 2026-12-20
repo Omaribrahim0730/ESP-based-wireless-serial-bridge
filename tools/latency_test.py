@@ -15,11 +15,17 @@ Examples:
     python latency_test.py COM3 57600 0 8 --duration 600
 """
 
+import os
+import sys
 import time
 import argparse
 import statistics
 import serial
 import serial.tools.list_ports
+
+_BRIDGE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "bridge"))
+if _BRIDGE_DIR not in sys.path:
+    sys.path.insert(0, _BRIDGE_DIR)
 
 from config import APP_VERSION
 from core.win32_utils import (

@@ -88,17 +88,27 @@ def _run_elevated_powershell(elevated_body: str, timeout_s=None):
 
 
 def _locate_script_file(filename: str):
-    """Locate a bundled helper script in the PyInstaller directory or project root."""
+    """Locate a bundled helper script in the PyInstaller bundle or repo scripts/ folder."""
     if getattr(sys, 'frozen', False):
-        exe_dir_p = os.path.join(os.path.dirname(sys.executable), filename)
-        if os.path.isfile(exe_dir_p):
-            return exe_dir_p
-        meipass_p = os.path.join(getattr(sys, '_MEIPASS', ''), filename)
-        if os.path.isfile(meipass_p):
-            return meipass_p
-    local_p = os.path.join(os.path.dirname(os.path.abspath(__file__)), filename)
-    if os.path.isfile(local_p):
-        return local_p
+        exe_dir = os.path.dirname(sys.executable)
+        meipass = getattr(sys, '_MEIPASS', '')
+        for p in (
+            os.path.join(exe_dir, "scripts", filename),
+            os.path.join(exe_dir, filename),
+            os.path.join(meipass, "scripts", filename) if meipass else "",
+            os.path.join(meipass, filename) if meipass else "",
+        ):
+            if p and os.path.isfile(p):
+                return p
+    bridge_dir = os.path.dirname(os.path.abspath(__file__))
+    root_dir = os.path.dirname(bridge_dir)
+    for p in (
+        os.path.join(root_dir, "scripts", filename),
+        os.path.join(root_dir, filename),
+        os.path.join(bridge_dir, filename),
+    ):
+        if os.path.isfile(p):
+            return p
     return None
 
 

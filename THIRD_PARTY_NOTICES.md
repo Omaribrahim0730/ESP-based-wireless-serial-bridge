@@ -6,12 +6,12 @@ It bundles or depends on the following third-party open-source components, each 
 
 ---
 
-## 1. com0com — Null-Modem Emulator (`com0com/` and `com0com_v3/`)
+## 1. com0com — Null-Modem Emulator (`drivers/com0com_v2.2.2.0/` and `drivers/com0com_v3.0.0.0/`)
 - **Author:** Vyacheslav Frolov (and signed Windows driver packaging by Pete Batard / community maintainers)
 - **License:** GNU General Public License v2.0 (GPL-2.0)
 - **Included Versions:**
-  - `com0com/` — v2.2.2.0 (Legacy `CNCPORTS` class signed driver + `setupc.exe`)
-  - `com0com_v3/` — v3.0.0.0 (Windows `Ports (COM & LPT)` class signed driver + `setupc.exe`)
+  - `drivers/com0com_v2.2.2.0/` — v2.2.2.0 (Legacy `CNCPORTS` class signed driver + `setupc.exe`)
+  - `drivers/com0com_v3.0.0.0/` — v3.0.0.0 (Windows `Ports (COM & LPT)` class signed driver + `setupc.exe`)
 - **Upstream Source Code:**
   - https://sourceforge.net/projects/com0com/
   - https://github.com/Rupan/com0com

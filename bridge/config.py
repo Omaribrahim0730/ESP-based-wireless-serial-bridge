@@ -16,7 +16,9 @@ def _load_version() -> str:
         if meipass:
             candidates.append(os.path.join(meipass, "VERSION"))
         candidates.append(os.path.join(os.path.dirname(sys.executable), "VERSION"))
-    candidates.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "VERSION"))
+    bridge_dir = os.path.dirname(os.path.abspath(__file__))
+    candidates.append(os.path.join(os.path.dirname(bridge_dir), "VERSION"))
+    candidates.append(os.path.join(bridge_dir, "VERSION"))
 
     for path in candidates:
         if os.path.isfile(path):
