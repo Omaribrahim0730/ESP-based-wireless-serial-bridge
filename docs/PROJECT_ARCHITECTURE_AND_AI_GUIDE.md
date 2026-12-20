@@ -98,7 +98,7 @@ This project is an ultra-low-latency **Wireless Serial/UART Bridge** engineered 
 
 ```
 ESP-based-wireless-serial-bridge/
-├── VERSION                                  # Single SemVer source of truth (e.g. 7.0.0)
+├── VERSION                                  # Single SemVer source of truth (MAJOR.MINOR.PATCH)
 ├── build.bat                                # Builds ESP firmware, syncs esp_firmware/firmware.bin, packages EXE, cleans build/
 ├── requirements.txt                         # Python runtime & build dependencies
 ├── LICENSE                                  # GNU GPL-3.0 license

@@ -1,4 +1,4 @@
-# Wireless UART Bridge (v7.0.0) — User, Field Tuning & RF Engineering Guide
+# Wireless Serial Bridge — User, Field Tuning & RF Engineering Guide
 
 This guide explains **every configurable option** in the Wireless UART Bridge PC application and ESP-01S firmware, **when to use each option**, **recommended configurations for real-world field scenarios**, **how to read the live telemetry bar**, and the **verified ESP8266 SDK RF calibration internals** behind our thermal/stability design.
 
@@ -116,7 +116,7 @@ This guide explains **every configurable option** in the Wireless UART Bridge PC
 - **Diagnostic File Logging**:
   - Writes timestamped system + traffic logs continuously to disk. Enable when capturing intermittent field dropouts for post-mortem analysis; leave off during routine tuning to avoid unnecessary disk writes.
 - **Wireless Firmware Update (OTA)**:
-  - **Use Embedded** flashes the exact `firmware.bin` version bundled inside the `.exe` (`v7.0.0`).
+  - **Use Embedded** flashes the exact `firmware.bin` bundled inside the `.exe` (always matched to the app's `VERSION`).
   - **Reset Wi-Fi settings to factory defaults after OTA** *(Default: OFF)*: By default, OTA **preserves** your saved EEPROM Wi-Fi/RF configuration. Check this box only if you want the ESP to return to factory SoftAP (`ESP-01S_Bridge`, `192.168.4.1`) after flashing.
 
 ---
@@ -188,7 +188,7 @@ UDP Active | RTT:  2.4 ms (1% Worst:  9.8, Avg:  3.1) | FEC: 2 | PC-ARQ: 0 | ESP
 | **`ESP-ARQ` huge (hundreds/thousands), `PC-ARQ` small** | ESP-01S TX degradation: high silicon temperature (70–85 °C), PA compression at `20.5 dBm`, or 3.3 V rail noise/sag during TX bursts. | 1. Ensure ESP runs **v6.7.0+** (`RF_PRE_INIT` full cal + `freq_trace_enable` + live `VDD33` PA comp).<br>2. Drop **RF TX Power** to `17.0 dBm (68)` or `13.0 dBm (52)`.<br>3. Switch **Data Rate** to `6 Mbps Fixed`.<br>4. Add/check a `470 µF` bulk cap + `100 nF` ceramic cap right at ESP `VCC/GND` and verify linear regulator heat. |
 | **`PC-ARQ` and `Dup` climbing together, `Max RTT` spiking 100–300 ms** | Packets are being **delayed** (not lost) — classic Windows Wi-Fi background scanning or power-save nap. | Enable **Low-Latency Wi-Fi**. If already ON, verify `wlan_autoconfig_lock` and `power_plan_aspm` show `Applied` (and try switching Wi-Fi channel to `1`, `6`, or `11`). |
 | **`VCC Min` drops `< 3.05 V` or `VCC_RIPPLE > 150 mV` in `Query ESP`** | Under-powered 3.3 V regulator, thin/long power wires, or missing bulk decoupling capacitor on the ESP-01S. | Improve 3.3 V regulator current capacity (≥ 500 mA peak), shorten wires, add `470 µF` low-ESR electrolytic + `100 nF` ceramic across `VCC–GND`, and optionally lower RF TX power to `17.0 dBm`. |
-| **Performance degrades after 5–10 minutes of heat, even with `v6.5` restart** | Stale cold-boot `RF_CAL` reused from flash (`phy_init_data[114]=1`) + uncompensated crystal drift. | Update ESP firmware to **v7.0.0** via OTA. If mounted in an extreme heat soak, click **Quick Actions → Reset ESP** once warmed up (runs fresh 200 ms `RF_CAL` at hot temperature) and use `17.0 dBm` + `6M`/`12M`. |
+| **Performance degrades after 5–10 minutes of heat, even with `v6.5` restart** | Stale cold-boot `RF_CAL` reused from flash (`phy_init_data[114]=1`) + uncompensated crystal drift. | Update ESP firmware to the latest bundled build via OTA (**Settings → Diagnostics & Firmware → Use Embedded**). If mounted in an extreme heat soak, click **Quick Actions → Reset ESP** once warmed up (runs fresh 200 ms `RF_CAL` at hot temperature) and use `17.0 dBm` + `6M`/`12M`. |
 | **ECU app does not list the virtual `COM#` port** | Legacy app only scans `Device Manager → Ports (COM & LPT)` (`Win32_SerialPort`), while `com0com v2.2.2.0` hides ports under `CNCPorts`. | In **Settings → Connection**, select **`v3.0.0.0 — Ports Class`**, click **Switch Driver**, then click **Connect to COM** before launching the ECU app. |
 | **PC Hotspot fails when offline ("No internet")** | Windows 10/11 `icssvc` requires an adapter with `NCSI InternetAccess` capability. | Handled automatically since **v6.8.0+** via `*MSLOOP` (`10.254.254.1`) + local `OfflineNcsiResponder`. Ensure no third-party firewall blocks local loopback traffic on `10.254.254.1:53` / `:80`. |
 
@@ -274,8 +274,8 @@ To verify on your real ESP-01S whether the 26 MHz crystal drifts in the compensa
 
 Benchmarked head-to-head on an ESP-01S (GPIO1↔GPIO3 hardware loopback) paired with an **Intel AC 8260** Windows 11 laptop with **Low-Latency Wi-Fi Mode ON** (including the `lfsvc` Trigger-Start `Disabled` lock):
 
-### 6.1 Recommended Profiles (`v7.0.0`)
-| Goal | Mode | Channel | PHY / Rate | TX Power | Measured Bench Performance (16 B round-trip, `v7.0.0`) |
+### 6.1 Recommended Profiles
+| Goal | Mode | Channel | PHY / Rate | TX Power | Measured Bench Performance (16 B round-trip, measured on `v7.0.0`) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Lowest Overall Latency (SoftAP, Live Tuning / Config)** | **ESP SoftAP** | **Cleanest of `1 / 6 / 11`** *(Ch 6 won on bench)* | **`11G` + `12M` Fixed** *(or **`6M`** for stronger under-hood driving margin)* | **`68` (`17.0 dBm`)** | **115200 baud (2 min, 7,769 pkts):** `med = 3.44 ms`, `P95 = 5.21 ms`, **`P99 = 7.44 ms`**, `P99.5 = 8.66 ms`, **`ESP-ARQ = 0`**, `PC-ARQ = 27`<br>**9600 baud (60 s, 1,967 pkts):** `med = 19.61 ms` (`+1.7 ms` over 17.9 ms UART wire), `P99 = 23.42 ms`, **`ESP-ARQ = 0`** *(and `6M`: `P99 = 23.71 ms` with `−27%` `MAC_ACKTO`)* |
 | **Strict 50 ms ECU Flashing & Zero 100 ms Intel Stalls** | **PC Mobile Hotspot** *(Intel 8260 = AP, ESP = STA)* | **Ch 6** *(connect to Ch 6 SoftAP first, then start Hotspot before rebooting ESP to STA)* | **`11N` + `MCS0` Fixed** *(best under-hood RF margin)* or **`MCS1`** | **`68` (`17.0 dBm`)** | **115200 baud (2 min, 7,773 pkts, even on congested Ch 11):** `L=0`, `med = 3.84 ms`, `P99 = 15.65 ms`, **`max = 36.45 ms`**, **`0` packets ≥ 40 ms**, **`0` packets ≥ 80 ms**, **`ESP-ARQ = 0`**, **zero 51.6 s Intel client dwells** |
@@ -287,6 +287,6 @@ Benchmarked head-to-head on an ESP-01S (GPIO1↔GPIO3 hardware loopback) paired 
 - **Avoid `AUTO` Rate in Both SoftAP and STA (`11N`):** Fixed **`11G 12M`** (or **`6M`** for +3 dB under-hood margin) in SoftAP and fixed **`11N MCS0` / `MCS1`** in Hotspot STA eliminate rate-control hunting and cut hardware ACK timeouts dramatically.
 - **Keep TX Power at `68` (`17.0 dBm`):** Lowering ESP TX power to `20–48` (`5–12 dBm`) increased 9600-baud `≥40 ms` spikes up to 6× without reducing median latency.
 - **Intel `Mixed Mode Protection = CTS-to-self Enabled` (`CtsToItself = 1`, auto-applied by `scripts/wifi_tuning_mode.ps1`):** Proven in a 4-leg interleaved ABBA (`5,841` vs `5,840` pkts) to cut P99 by `−11%`, P99.5 by `−13%`, `≥20 ms` spikes by `−50%`, `MAC_ACKTO` by `−24%`, and `ESP-ARQ` to `0`.
-- **ESP `MAC_RETRY = 15` + Multi-Retry MAC-Aware ARQ (`4 → 8 → 14 → 22 → 36 → 60 ms`) + Outlier-Clamped PC ARQ (`v7.0.0`):** Uses the exact 4-bit ceiling of `rcReachRetryLimit()` (`15`), recovers multi-packet RF drops nearly 2× faster, prevents single `≥60 ms` dwells from poisoning PC ARQ to `28 ms`, and uses a `350 ms` reorder gap timeout to ride through 250–350 ms under-hood fades without `SeqSkips`.
+- **ESP `MAC_RETRY = 15` + Multi-Retry MAC-Aware ARQ (`4 → 8 → 14 → 22 → 36 → 60 ms`) + Outlier-Clamped PC ARQ:** Uses the exact 4-bit ceiling of `rcReachRetryLimit()` (`15`), recovers multi-packet RF drops nearly 2× faster, prevents single `≥60 ms` dwells from poisoning PC ARQ to `28 ms`, and uses a `350 ms` reorder gap timeout to ride through 250–350 ms under-hood fades without `SeqSkips`.
 - **Tighter UART RX Coalescer (`idleGapUs = 1.125 × char + 50 µs`, clamped `140..2400 µs`):** Shaves `0.10–0.22 ms` off every returning ECU reply (`~146 µs` at 115200 8N1, `~1221 µs` at 9600 8N1) with zero mid-frame packet splitting.
 

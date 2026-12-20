@@ -10,6 +10,9 @@ change MUST be logged here briefly — even when VERSION is not bumped.
   `docs/PROJECT_ARCHITECTURE_AND_AI_GUIDE.md`, `tools/latency_test.py`,
   `tools/udp_timeline_monitor.py`, `bridge/gui/settings_window.py`, `bridge/main_gui.py`,
   `docs/images/gui_settings_wifi.png`):
+  - Removed rolling app version tags from living doc titles/prose (`USER_AND_TUNING_GUIDE.md`,
+    `PROJECT_ARCHITECTURE_AND_AI_GUIDE.md`, `README.md`) so future version bumps only touch
+    `VERSION` and `CHANGELOG.txt` (keeping version labels only on historical notes and benchmark snapshots).
   - Fixed broken relative link `esp_firmware/src/main.cpp` -> `../esp_firmware/src/main.cpp` and
     stale v6.9.x version references in `docs/USER_AND_TUNING_GUIDE.md`.
   - Replaced fragile `[Releases](../../releases)` in `README.md` with the full canonical GitHub Releases URL.

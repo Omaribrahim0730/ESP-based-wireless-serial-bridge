@@ -7,7 +7,7 @@ Your PC Software (COM3) ⇄ Wireless Serial Bridge (Windows) ⇄ Wi-Fi ⇄ ESP82
 ```
 
 <p align="center">
-  <img src="docs/images/gui_main.png" alt="Wireless Serial Bridge v7.0.0 Main Window" width="760">
+  <img src="docs/images/gui_main.png" alt="Wireless Serial Bridge Main Window" width="760">
 </p>
 
 ### Why this exists (instead of a generic ESP Wi-Fi serial bridge)
