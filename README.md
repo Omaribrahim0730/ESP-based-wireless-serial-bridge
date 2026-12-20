@@ -38,13 +38,17 @@ Most ESP8266 Wi-Fi-to-serial projects (transparent TCP bridges, ESP-Link, Telnet
 ### Supported ESP8266 Hardware
 - **Verified hardware:** Developed and silicon-tested on **ESP-01S (1 MB flash)**.
 - **Other ESP8266 boards (1 MB+ flash):** Other 1 MB+ modules and boards (`ESP-12F`, NodeMCU, Wemos D1 Mini, etc.) should work with the same firmware (`dout` flash mode). Two hardware notes to keep in mind:
-  - Development boards with an onboard **`A0` resistor voltage divider** (such as NodeMCU / Wemos D1 Mini) will skew the optional live `VDD33` power-rail voltage reading (`ADC_MODE(ADC_VCC)` expects `TOUT`/`A0` floating). The bridge itself still runs normally with live VCC monitoring left at its default **OFF**.
+  - **ADC / `A0` (`TOUT`) pin caveat on dev boards:** The pre-built `esp01_1m` binary enables `ADC_MODE(ADC_VCC)` and runs a boot-time `VDD33` rail check to compensate the RF PA TX-power table (`system_phy_set_tpw_via_vdd33()`), which expects `TOUT`/`A0` to be **floating** (true on bare `ESP-01S` / `ESP-12F`). On dev boards with an onboard `A0 → GND` voltage divider (such as NodeMCU or Wemos D1 Mini), that divider loads `TOUT` and can skew the boot `VDD33` reading and PA calibration — uncomment `-D DISABLE_ADC_VCC` in `esp_firmware/platformio.ini` and rebuild if using a board with a wired `A0` divider.
   - **Legacy 512 KB ESP-01 modules are NOT supported** — the compiled firmware (`~314 KB`, `esp01_1m` layout) requires at least **1 MB flash** to fit the binary and the OTA update slot.
 
-### Bare Modules vs. Development Boards
+### Bare Modules vs. Development Boards & UART Pinout
+- **UART Pinout (`UART0` only):** The ESP8266 has two hardware UARTs (`UART0` and TX-only `UART1` on `GPIO2`). This firmware uses **`UART0` (`Serial`)** exclusively (`UART1` is unused):
+  - **`GPIO1` (`TXD0` / `TX`)** → Target `RX`
+  - **`GPIO3` (`RXD0` / `RX`)** → Target `TX`
+  - **`GND`** → Target `GND`
 - **Bare modules (`ESP-01S`, `ESP-12F`):** Do **not** include a voltage regulator or USB port. Supply clean **3.3 V** from an external regulator *(never power directly from 5 V)*, tie `EN`/`CH_PD` to `3.3 V` for normal boot (pull `GPIO0` to `GND` only during initial serial flashing), and use a USB-to-TTL adapter **once** for the first flash *(all later updates happen wirelessly over Wi-Fi via OTA)*.
-- **Development boards (`NodeMCU`, `Wemos D1 Mini`):** Include an onboard **3.3 V regulator** and **USB-to-serial chip** for initial flashing — no separate USB-to-TTL flasher needed. When wiring `UART0` (`TX`/`RX`) to your target hardware in normal operation, power the board without USB data fighting `UART0` (or isolate the onboard USB-UART bridge).
-- **UART Logic Levels (All ESP8266 Boards):** ESP8266 `TX`/`RX` pins are **3.3 V logic**. If your target ECU, PLC, or microcontroller uses **5 V TTL UART**, place a 3.3 V level shifter (or simple voltage divider) on the line feeding ESP `RX`.
+- **Development boards (`NodeMCU`, `Wemos D1 Mini`):** Include an onboard **3.3 V regulator** and **USB-to-serial chip** for initial flashing — no separate USB-to-TTL flasher needed. Because the onboard USB chip is wired to `UART0` (`GPIO1`/`GPIO3`), power the board without USB data fighting `UART0` (or isolate the onboard USB-UART bridge) when connecting to target hardware.
+- **UART Logic Levels (All ESP8266 Boards):** ESP8266 `GPIO1`/`GPIO3` pins are **3.3 V logic**. If your target ECU, PLC, or microcontroller uses **5 V TTL UART**, place a 3.3 V level shifter (or simple voltage divider) on the line feeding ESP `RX` (`GPIO3`).
 
 ### PC Requirements
 - Windows 10 or Windows 11 (64-bit) with Administrator privileges (needed by the virtual COM driver and Windows Wi-Fi tuning).
@@ -55,7 +59,7 @@ Most ESP8266 Wi-Fi-to-serial projects (transparent TCP bridges, ESP-Link, Telnet
 
 ### Option A — Pre-Built Windows App (Recommended)
 1. Download **`Wireless serial bridge v7.exe`** and **`firmware.bin`** from the **[Releases](https://github.com/Omaribrahim0730/ESP-based-wireless-serial-bridge/releases)** page.
-2. Flash `firmware.bin` to your ESP8266 (`1 MB+` flash, `dout`, address `0x00000`) using esptool or PlatformIO, then wire the ESP to your target serial device (**`TX → RX`**, **`RX → TX`**, **`GND → GND`**).
+2. Flash `firmware.bin` to your ESP8266 (`1 MB+` flash, `dout`, address `0x00000`) using esptool or PlatformIO, then wire ESP **`UART0`** to your target serial device (**`GPIO1 / TX → Target RX`**, **`GPIO3 / RX → Target TX`**, **`GND → Target GND`**).
 3. Double-click **`Wireless serial bridge v7.exe`** *(it automatically requests Administrator rights via Windows UAC)*:
    - Connect your laptop Wi-Fi to **`ESP-01S_Bridge`** (default password `12345678`), or click **PC Hotspot** for strict flashing sessions.
    - Click **Connect to COM** — on first run, this installs the bundled `com0com` virtual serial driver and **creates and assigns a new virtual `COM#` port** (the exact number varies by PC and is shown in the top status bar).
@@ -153,7 +157,8 @@ Every setting is organized into 5 tabs inside **Settings** plus a **Quick Action
   <img src="docs/images/gui_settings_ota.png" alt="Tab 4 — Diagnostics and Wireless OTA" width="600">
 </p>
 
-- **ESP Power-Rail Diagnostics (`VDD3P3`):** Optional live 3.3 V rail voltage monitoring *(default **OFF** for zero ADC RF jitter; boot-time PA calibration still runs automatically on every startup)*.
+- **ESP Power-Rail Diagnostics (`VDD3P3`):** Optional live 3.3 V rail voltage monitoring *(default **OFF**)*:
+  - **Why periodic `VDD` checks cause Wi-Fi jitter:** The ESP8266 has only one internal SAR ADC (`TOUT`), and the **Wi-Fi PHY shares that same analog front-end**. Every `ESP.getVcc()` (`readvdd33()`) call temporarily switches the RF/ADC mux away from normal radio operation for `~1–2 ms` to sample the supply rail. Polling every `500 ms` risks deafening the receiver right when an incoming PC → ESP packet arrives (causing a missed 802.11 hardware ACK and a retry spike), and any `≥ 25 mV` shift rewrites the PA TX-power table mid-session. Leave this **OFF** during normal operation and enable it only when diagnosing a suspect 3.3 V regulator *(on boards with a floating `A0`, boot-time PA calibration still runs once at startup unless built with `-D DISABLE_ADC_VCC`)*.
 - **Logging & Diagnostics:** Enable continuous session log files to disk and toggle **Verbose / Debug Logs**.
 - **Wireless Firmware Update (OTA):** Flash the bundled firmware (**Use Embedded**) or a custom `.bin` (**Select .bin...**) wirelessly over TCP Port 24 (`~3 s`), with an option to factory-reset Wi-Fi settings after flashing.
 

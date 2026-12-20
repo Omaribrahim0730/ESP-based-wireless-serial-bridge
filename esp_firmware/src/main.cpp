@@ -68,9 +68,14 @@ void IRAM_ATTR __wrap_wDev_ProcessCollision(uint32_t q_idx) {
 }
 #endif
 
-// Enable internal VDD3P3 (3.3V RF power rail) measurement via floating ESP-01S
-// ADC0
+// Enable internal VDD3P3 (3.3V RF power rail) measurement via floating
+// TOUT/A0 pin (ESP-01S / bare ESP-12F). Define DISABLE_ADC_VCC in
+// platformio.ini for dev boards with an onboard A0 voltage divider (NodeMCU /
+// Wemos D1 Mini) so the SDK keeps its default 3.3 V PA calibration and never
+// reads TOUT.
+#ifndef DISABLE_ADC_VCC
 ADC_MODE(ADC_VCC);
+#endif
 // Enforce RF calibration across wake/reset transitions
 RF_MODE(RF_CAL);
 // Early-boot PHY hook invoked by core_esp8266_phy.cpp:user_rf_pre_init() before
@@ -421,10 +426,16 @@ unsigned long loopMaxUs = 0;
 unsigned long espArqRetries = 0;
 
 void sampleVccRail(bool isBoot = false) {
+#ifdef DISABLE_ADC_VCC
+  (void)isBoot;
+  return;
+#else
   // ESP.getVcc() returns 1/1024 V units; convert to exact millivolts (rounded).
   uint16_t raw = ESP.getVcc();
   uint16_t mv = (uint16_t)(((uint32_t)raw * 1000UL + 512UL) >> 10);
-  if (mv < 1500 || mv > 4500)
+  // Reject bogus/loaded-A0 readings outside real ESP8266 supply limits
+  // (2.70 V .. 3.65 V) so they can never corrupt PA TX-power calibration.
+  if (mv < 2700 || mv > 3650)
     return;
   uint16_t diffMv =
       (mv >= lastTpwCalMv) ? (mv - lastTpwCalMv) : (lastTpwCalMv - mv);
@@ -445,6 +456,7 @@ void sampleVccRail(bool isBoot = false) {
     vccMinMv = mv;
   if (mv > vccMaxMv)
     vccMaxMv = mv;
+#endif
 }
 
 // Signed 16-bit sequence comparison helper

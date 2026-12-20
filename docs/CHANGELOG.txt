@@ -6,6 +6,16 @@ change MUST be logged here briefly — even when VERSION is not bumped.
 ================================================================================
 
 [v7.0.0] - 2026-12-20
+- Hardware Safety Guard & Documentation Clarity (`esp_firmware/src/main.cpp`,
+  `esp_firmware/platformio.ini`, `README.md`):
+  - Added `#ifndef DISABLE_ADC_VCC` compile guard in `esp_firmware/src/main.cpp` (with a commented
+    toggle in `esp_firmware/platformio.ini`) so dev boards with an onboard `A0` resistor divider
+    (NodeMCU / Wemos D1 Mini) can disable `ADC_MODE(ADC_VCC)` and boot-time `sampleVccRail()` cleanly.
+  - Tightened `sampleVccRail()` sanity range from `1500..4500 mV` to `2700..3650 mV` so loaded or
+    out-of-spec `A0` voltages cannot corrupt `system_phy_set_tpw_via_vdd33()`.
+  - Documented exact `UART0` pins (`GPIO1 / TXD0`, `GPIO3 / RXD0`, `GND`; `UART1 / GPIO2` unused),
+    the `TOUT`/`A0` divider boot-calibration caveat, and why periodic `ESP.getVcc()` SAR-ADC sampling
+    causes ~1–2 ms Wi-Fi RF jitter in `README.md`.
 - Comprehensive README Expansion & UI Showcase (`README.md`, `docs/images/gui_settings_connection.png`,
   `docs/images/gui_settings_framing.png`, `docs/images/gui_settings_lowlat.png`):
   - Verified wire-protocol table (`magic=0xA5`, `pkt_type`, `seq`, `ack`, `prev_len`, `flags`),
