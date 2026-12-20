@@ -6,6 +6,17 @@ change MUST be logged here briefly — even when VERSION is not bumped.
 ================================================================================
 
 [v7.0.0] - 2026-12-20
+- Comprehensive README Expansion & UI Showcase (`README.md`, `docs/images/gui_settings_framing.png`,
+  `docs/images/gui_settings_lowlat.png`):
+  - Replaced hero text flow line with a machine-independent Mermaid `flowchart LR` and renamed
+    headline to `How This Differs From Other Wi-Fi Serial Bridges`.
+  - Added accurate hardware/flash guidance (tested on `ESP-01S` 1 MB, bare modules vs. dev boards
+    with onboard 3.3 V/USB & `A0` divider notes, legacy 512 KB ESP-01 unsupported), UAC auto-elevation,
+    virtual COM creation clarity, and elevated PowerShell requirement for Option B.
+  - Added complete 2.4 GHz Wi-Fi modes (`11B`/`11G`/`11N`) & all supported speeds table, concise
+    5-tab Settings + Quick Actions reference (accurate `Whitelist` / `Force` framing modes),
+    2×2 Settings UI screenshot gallery, and 3 separate collapsible Technical Deep-Dive panels with
+    a Mermaid RUDP / reorder-buffer / backpressure diagram.
 - Audit Cleanup & Settings UI Polish (`README.md`, `docs/USER_AND_TUNING_GUIDE.md`,
   `docs/PROJECT_ARCHITECTURE_AND_AI_GUIDE.md`, `tools/latency_test.py`,
   `tools/udp_timeline_monitor.py`, `bridge/gui/settings_window.py`, `bridge/main_gui.py`,

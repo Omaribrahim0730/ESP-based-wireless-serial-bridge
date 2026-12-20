@@ -1,40 +1,60 @@
 # Wireless Serial Bridge (ESP8266)
 
-**Latency-prioritized ESP8266 wireless serial (COM) bridge for Windows** — a general-purpose wireless replacement for USB-to-UART / FTDI adapters, built for serial tools that time out easily (microcontroller flashing, embedded debugging, industrial PLCs, CNC/telemetry, and automotive ECU tuning from `100` to `2,000,000` baud).
+**Latency-prioritized ESP8266 wireless serial (COM) bridge for Windows** — a general-purpose wireless replacement for USB-to-UART / FTDI adapters, built for serial tools that enforce strict response timeouts (microcontroller flashing, embedded debugging, industrial PLCs, CNC/telemetry, and automotive ECU tuning from `100` to `2,000,000` baud).
 
-```text
-Your PC Software (COM3) ⇄ Wireless Serial Bridge (Windows) ⇄ Wi-Fi ⇄ ESP8266 ⇄ Your Device (MCU / ECU / UART)
+```mermaid
+flowchart LR
+    A["Serial App (Virtual COM#)"] <--> B["Windows Bridge App"]
+    B <--> C["2.4 GHz Wi-Fi (Reliable UDP)"]
+    C <--> D["ESP8266 Module"]
+    D <--> E["Target UART Hardware"]
 ```
 
 <p align="center">
   <img src="docs/images/gui_main.png" alt="Wireless Serial Bridge Main Window" width="760">
 </p>
 
-### Why this exists (instead of a generic ESP Wi-Fi serial bridge)
-- **Stays under strict `50–100 ms` serial timeouts:** Standard Wi-Fi serial bridges use TCP, which freezes for `200–300 ms` whenever a single Wi-Fi packet glitches. This bridge uses a custom **Reliable UDP (`RUDP`)** transport that recovers dropped packets in milliseconds without losing or reordering bytes.
-- **Acts like a real USB-to-serial (FTDI) cable:** Creates a standard Windows `COM#` port so your existing software works unchanged — including automatic mid-session baud rate, parity, and stop-bit changes.
-- **Works completely offline:** No router or internet required. Connect straight to the ESP8266's own Wi-Fi, or launch the built-in offline **PC Hotspot** with one click.
+### How This Differs From Other Wi-Fi Serial Bridges
+Most ESP8266 Wi-Fi-to-serial projects (transparent TCP bridges, ESP-Link, Telnet/raw-socket forwarders) treat UART data like a bulk TCP byte stream. That works for interactive terminals, but breaks strict request-response protocols:
+
+- **Reliable UDP instead of TCP:** Standard TCP bridges freeze for `200–300 ms` whenever a single Wi-Fi packet glitches (waiting on TCP's retransmission timer and blocking all later packets behind it). This bridge runs a custom **Reliable UDP (`RUDP`)** transport that recovers dropped packets in `0–16 ms` without losing or reordering bytes — keeping latency safely below strict `50–100 ms` serial timeouts.
+- **FTDI-like dynamic framing (not a fixed baud rate):** Many Wi-Fi bridges require manually configuring one static baud rate. Here, the bundled `com0com` virtual COM driver forwards live baud-rate, parity, data-bit, stop-bit, and DSR connect/disconnect events from your serial software to the ESP8266 automatically — just like a physical USB-FTDI cable.
+- **Built for offline & noisy RF environments:** Works with zero router or internet (connect directly to the ESP8266 hotspot, or launch the built-in offline **PC Mobile Hotspot**), lets you lock fixed low-jitter Wi-Fi modulation rates live without rebooting, and includes a reversible **Low-Latency Wi-Fi Mode** that pauses Windows background Wi-Fi scanning.
+
+---
+
+## Hardware & Requirements
+
+### Supported ESP8266 Hardware
+- **Verified hardware:** Developed and silicon-tested on **ESP-01S (1 MB flash)**.
+- **Other ESP8266 boards (1 MB+ flash):** Other 1 MB+ modules and boards (`ESP-12F`, NodeMCU, Wemos D1 Mini, etc.) should work with the same firmware (`dout` flash mode). Two hardware notes to keep in mind:
+  - Development boards with an onboard **`A0` resistor voltage divider** (such as NodeMCU / Wemos D1 Mini) will skew the optional live `VDD33` power-rail voltage reading (`ADC_MODE(ADC_VCC)` expects `TOUT`/`A0` floating). The bridge itself still runs normally with live VCC monitoring left at its default **OFF**.
+  - **Legacy 512 KB ESP-01 modules are NOT supported** — the compiled firmware (`~314 KB`, `esp01_1m` layout) requires at least **1 MB flash** to fit the binary and the OTA update slot.
+
+### Bare Modules vs. Development Boards
+- **Bare modules (`ESP-01S`, `ESP-12F`):** Do **not** include a voltage regulator or USB port. Supply clean **3.3 V** from an external regulator *(never power directly from 5 V)*, and use a USB-to-TTL serial adapter **once** for the initial flash *(all later updates happen wirelessly over Wi-Fi via OTA)*.
+- **Development boards (`NodeMCU`, `Wemos D1 Mini`):** Include an onboard **3.3 V regulator** and **USB-to-serial chip** for initial flashing — no separate USB-to-TTL flasher needed. When wiring `UART0` (`TX`/`RX`) to your target hardware in normal operation, power the board without USB data fighting `UART0` (or isolate the onboard USB-UART bridge).
+
+### PC Requirements
+- Windows 10 or Windows 11 (64-bit) with Administrator privileges (needed by the virtual COM driver and Windows Wi-Fi tuning).
 
 ---
 
 ## Quick Start
 
-### What you need
-- An **ESP8266** module (`ESP-01S`, `ESP-12F`, NodeMCU, Wemos D1 Mini, etc.) with clean **3.3 V** power *(do not power an ESP8266 directly from 5 V)*.
-- A USB-to-TTL serial adapter **once** for the first flash *(all future firmware updates happen wirelessly over Wi-Fi)*.
-- A Windows 10/11 PC.
-
 ### Option A — Pre-Built Windows App (Recommended)
 1. Download **`Wireless serial bridge v7.exe`** and **`firmware.bin`** from the **[Releases](https://github.com/Omaribrahim0730/ESP-based-wireless-serial-bridge/releases)** page.
-2. Flash `firmware.bin` to your ESP8266 (`1 MB+` flash, `dout`, address `0x00000`) using esptool or PlatformIO, then wire ESP to your target serial device (**`TX → RX`**, **`RX → TX`**, **`GND → GND`**).
-3. Run **`Wireless serial bridge v7.exe`** as Administrator:
+2. Flash `firmware.bin` to your ESP8266 (`1 MB+` flash, `dout`, address `0x00000`) using esptool or PlatformIO, then wire the ESP to your target serial device (**`TX → RX`**, **`RX → TX`**, **`GND → GND`**).
+3. Double-click **`Wireless serial bridge v7.exe`** *(it automatically requests Administrator rights via Windows UAC)*:
    - Connect your laptop Wi-Fi to **`ESP-01S_Bridge`** (default password `12345678`), or click **PC Hotspot** for strict flashing sessions.
-   - Click **Connect to COM** (automatically installs the bundled virtual COM port driver and assigns a `COM#` port).
-   - Click **START BRIDGE**, then open your serial software on that `COM#` port.
+   - Click **Connect to COM** — on first run, this installs the bundled `com0com` virtual serial driver and **creates and assigns a new virtual `COM#` port** (the exact number varies by PC and is shown in the top status bar).
+   - Click **START BRIDGE**, then open your serial software on that assigned `COM#` port.
 
-> **Safe & reversible:** The virtual COM driver (`com0com`) is bundled and installed automatically, and **Low-Latency Wi-Fi Mode** backs up your Windows Wi-Fi settings before changing anything and restores them cleanly when turned off or when you exit.
+> **Safe & reversible:** The virtual COM driver (`com0com`) is bundled and managed automatically, and **Low-Latency Wi-Fi Mode** saves a full backup of your original Windows Wi-Fi settings before changing anything, then restores them when turned off or when the app closes.
 
 ### Option B — Run from Source
+Open **PowerShell as Administrator** *(required — `com0com` driver/port management and Windows Wi-Fi tuning will fail without elevation)*:
+
 ```powershell
 pip install -r requirements.txt
 python bridge/main_gui.py
@@ -44,64 +64,102 @@ python bridge/main_gui.py
 
 ## How It Works (Plain-English Guide)
 
-You do **not** need a networking or RF background to use this bridge — the defaults are already tuned. This quick guide explains what the settings mean and why they matter if you ever troubleshoot lag or interference.
+You do **not** need a networking or RF background to use this bridge — the defaults are ready out of the box. This short guide explains the concepts behind the settings so you know what to adjust if you ever encounter interference or strict timeouts.
 
-### 1. TCP vs. UDP — Why normal Wi-Fi serial bridges freeze (and how ours doesn't)
-When data travels over Wi-Fi, two standard protocols exist:
-- **TCP** (used by web browsers and most basic ESP serial bridges) guarantees delivery, but when one Wi-Fi packet gets lost in noisy air, TCP waits **`200–300 ms`** before retrying — and pauses every packet behind it until that retry finishes. Most ECU tools and microcontroller flashers give up after `50–100 ms` and disconnect.
-- **UDP** sends packets immediately with zero waiting — fast, but raw UDP doesn't resend lost packets on its own.
+### 1. TCP vs. UDP — Why normal Wi-Fi serial bridges freeze
+When data travels over Wi-Fi, two standard transport protocols exist:
+- **TCP** (used by web browsers and most basic ESP serial bridges) guarantees delivery, but when one Wi-Fi packet gets lost in noisy air, TCP waits **`200–300 ms`** before retrying — and freezes every packet behind it until that retry finishes. Strict ECU tools and microcontroller flashers give up after `50–100 ms` and disconnect.
+- **UDP** sends packets immediately with zero waiting — fast, but raw UDP does not resend lost packets on its own.
 
-**How this bridge solves both:** It runs on **UDP** for speed, then adds its own lightweight reliability layer (**Reliable UDP**):
-1. **0 ms backup copy (`N−1 FEC`):** Every packet quietly carries a backup copy of the previous packet (`≤ 128 B`). If one packet is lost in mid-air, the next packet heals it in **0 ms** with zero retry delay.
-2. **Millisecond retries (`ARQ`):** If a packet still goes missing, the PC or ESP resends it in **`4–16 ms`** instead of waiting 200+ ms — keeping every byte in exact order so flashes and binary data never corrupt.
+**How this bridge solves both:** It runs on **UDP** for immediate transmission, then adds its own lightweight reliability layer (**Reliable UDP**):
+1. **0 ms backup copy (`N−1 FEC`):** Every packet carries a backup copy of the previous packet (`≤ 128 B`). If a single Wi-Fi packet is lost, the very next packet heals it in **0 ms** with zero retry wait.
+2. **Millisecond retries (`ARQ`):** If a packet is still missing, the PC or ESP resends it in **`4–16 ms`** instead of waiting `200+ ms`, delivering every byte strictly in order with zero corruption.
 
-### 2. Wi-Fi Modes (`11B` / `11G` / `11N`) & Speeds (`6M` / `12M`) — Why slower is often better
-Most people assume "faster Wi-Fi = lower latency." For serial data, the opposite is usually true:
+### 2. 2.4 GHz Wi-Fi Modes (`11B` / `11G` / `11N`) & All Supported Speeds
+The ESP8266 operates on the **2.4 GHz** band, which has **3 common Wi-Fi modes**: **`802.11b` (`11B`)**, **`802.11g` (`11G`)**, and **`802.11n` (`11N`)**. *(Newer 5 GHz / 6 GHz modes such as `802.11a`, `11ac`, and `11ax` do not exist on ESP8266 hardware.)*
+
+**Why slower fixed speeds often give lower latency than `Auto`:**
 - Even at `115200` baud, a serial link only uses **~0.1 Mbps**. A `6 Mbps` or `12 Mbps` Wi-Fi link is already **50–100× faster** than the serial cable.
-- On **Auto** speed, Wi-Fi constantly tries to climb to `54–72 Mbps`, which needs a very clean radio signal. In a garage, lab, or near motors/inverters, high speeds fail more often, forcing retries that cause sudden latency spikes.
-- **Locking a modest fixed speed (`12M` or `6M`)** uses simpler, tougher radio signals that punch through noise on the first try.
+- On **`Auto`** speed, Wi-Fi tries to climb up to `54–72 Mbps` using delicate high-order modulation (`64-QAM`) that fails easily in noisy garages, labs, or near motors/ignition systems — causing retries and sudden latency spikes.
+- Locking a **fixed low-to-medium speed** uses tougher modulation (`BPSK` / `QPSK`) that succeeds on the first try.
 
-| Mode | Plain-English Summary | When to use it |
-| :--- | :--- | :--- |
-| **`11G` at `12M` (Default)** | Modern, low-jitter fixed speed (54 Mbps family locked to 12 Mbps). | **Best all-around default** for ESP Hotspot (`SoftAP`) and normal use. |
-| **`11G` at `6M`** | Toughest `11G` signal — cuts wireless retries in weak/noisy environments. | Best if your signal is weak (`< -65 dBm`) or there is heavy interference. |
-| **`11N` at `MCS0` / `MCS1`** | Newer Wi-Fi standard (`Station` mode only on ESP8266). | Great when the ESP connects to your **PC Mobile Hotspot**. |
-| **`11B`** | Older, slower long-range standard (wider airtime per packet). | Only for extreme distance when `11G 6M` can't reach. |
+| Wi-Fi Mode | ESP Support | Supported Data Rates in App | Modulation Family | When to Use |
+| :--- | :---: | :--- | :--- | :--- |
+| **`11G`** *(Default)* | SoftAP & Station | `Auto (1–54M)`, **`6M`**, `9M`, **`12M` [Rec]**, `18M`, `24M`, `36M`, `48M`, `54M` | OFDM (`BPSK` → `64-QAM`) | **`12M` is the best default** for low jitter. Drop to **`6M`** for hot/noisy/weak-signal links (`< -65 dBm`). Higher fixed speeds (`18M–54M`) are only useful at very close, clean-RF range. |
+| **`11N`** | Station (`STA`) Only | `Auto (MCS0–MCS7)`, **`MCS0` (6.5M)**, **`MCS1` (13M) [Rec]**, `MCS2` (19.5M), `MCS3` (26M), `MCS4` (39M), `MCS5` (52M), `MCS6` (58.5M), `MCS7` (65M), `MCS7S` (72.2M Short-GI) | HT20 OFDM (`BPSK` → `64-QAM`) | Great when the ESP joins your **PC Mobile Hotspot** or shop router. Use **`MCS0`** (toughest) or **`MCS1`** (low jitter). |
+| **`11B`** | SoftAP & Station | `Auto (1–11M)`, `1M`, `2M`, `5.5M`, **`11M` [Rec]** | DSSS / CCK | Older long-range mode (takes more airtime per packet). Only use if `11G 6M` cannot reach the distance you need. |
 
-*(TX Power controls radio loudness: `20.5 dBm` = max reach, `17.0 dBm` = cooler ESP chip and cleaner signal at close range.)*
+*(TX Power sets radio output strength: `20.5 dBm` = maximum range, `17.0 dBm` = cooler ESP chip & cleaner signal at close range, `13.0` / `10.0 dBm` = bench testing.)*
 
 ### 3. Wi-Fi Channels (`1, 6, 11`) & `SoftAP` vs. `PC Hotspot`
-- **Wi-Fi Channels** are like highway lanes on the 2.4 GHz band. Channels **`1`**, **`6`**, and **`11`** are the three lanes that don't overlap each other. If many nearby routers share Channel 11, switching the ESP to Channel 6 or 1 moves your link to a quieter lane.
-- **ESP Hotspot (`SoftAP`):** The ESP8266 creates its own Wi-Fi network (`ESP-01S_Bridge`) and your laptop joins it. **Easiest setup** — works out of the box.
-- **PC Hotspot (`ESP Station`):** Your laptop creates the Wi-Fi hotspot (using the built-in **PC Hotspot** button, even with zero internet) and the ESP joins your laptop. Some laptop Wi-Fi cards (such as Intel AC 8260) briefly pause for ~100 ms every minute when acting as a Wi-Fi *client*, but never pause when acting as the *hotspot* — so **PC Hotspot** gives the lowest worst-case spikes for strict flashing.
+- **Wi-Fi Channels** are like highway lanes on the 2.4 GHz band. Channels **`1`**, **`6`**, and **`11`** are the three channels that do not overlap each other. If nearby routers crowd Channel 11, switching the ESP to Channel 6 or 1 moves your link to a quieter lane.
+- **ESP Hotspot (`SoftAP`):** The ESP8266 creates its own Wi-Fi network (`ESP-01S_Bridge`) and your laptop joins it. **Easiest plug-and-play setup.**
+- **PC Hotspot (`ESP Station`):** Your laptop creates a 2.4 GHz hotspot (using the built-in **PC Hotspot** button, even with zero internet) and the ESP connects to your laptop. Some laptop Wi-Fi cards (such as Intel AC 8260) run a brief ~100 ms private dwell once a minute when acting as a Wi-Fi *client*, but never do so when acting as the *hotspot* — making **PC Hotspot** ideal for strict `50 ms` flashing.
 
-### 4. Virtual COM Port (`com0com`) & Low-Latency Wi-Fi Mode
-- **Virtual COM Port:** Serial software expects a hardware port like `COM3`. The bundled `com0com` driver creates a paired virtual port (`COM3 ⇄ Bridge`) and forwards baud rate, data bits, parity, stop bits, and DSR connect/disconnect signals in real time so your software behaves identically to a physical USB-FTDI cable.
-- **Low-Latency Wi-Fi Mode:** Windows periodically pauses your Wi-Fi card for `100–300 ms` to scan for nearby networks and check location services. Toggling **Low-Latency Wi-Fi: ON** temporarily pauses those background scans and power-saving sleeps during your session, then restores every original setting when turned off or when the app exits.
+### 4. Virtual COM Ports (`com0com`) & Low-Latency Wi-Fi Mode
+- **Virtual COM Port:** Serial programs look for a standard Windows `COM#` port. The bundled `com0com` driver creates a paired virtual port (`COM# ⇄ Bridge`) and forwards live baud-rate, framing, and DSR connect/disconnect changes so your software behaves identically to a physical USB-FTDI cable.
+- **Low-Latency Wi-Fi Mode:** Windows periodically pauses your Wi-Fi adapter for `100–300 ms` to scan for nearby networks and run background location/power-save tasks. Turning **Low-Latency Wi-Fi: ON** temporarily pauses those background tasks for your session and restores every original Windows setting when turned off or closed.
+
+---
+
+## Configuration Reference (All 5 Settings Tabs & Quick Actions)
+
+Every setting is organized into 5 tabs inside **Settings** plus a **Quick Actions ▾** menu on the main window:
+
+### Tab 1 — Connection
+- **COM Port Selection:** Choose **Virtual `CNG1` pair (`com0com` automatic pairing)** *(recommended default — creates a new `COM#` port for your serial software)* or bind directly to an existing physical COM port.
+- **Virtual Driver (`com0com`):** Switch between **`v3.0.0.0 (Ports Class)`** *(default — registers under Windows `Ports (COM & LPT)` so older ECU/industrial apps detect it)* and **`v2.2.2.0 (Legacy)`** *(fallback)*, plus **Cleanup com0com Ports** to remove orphaned pairs.
+- **ESP Address & Discovery:** Target ESP IP (`192.168.4.1` default), **Auto-discover ESP IP on Start & Reconnect** (UDP Port 2424 broadcast), and manual **Discover** button.
+- **PC Mobile Hotspot:** Configure SSID/password for an offline 2.4 GHz Windows Mobile Hotspot, **Copy to ESP Station**, and start/stop it from the main window or tab.
+
+### Tab 2 — Serial Framing
+- **Whitelist (`Dynamic RFC2217`)** *(Default)*: Lets your serial software change baud rate, parity, data bits, and stop bits automatically mid-session — constrained to your allowed parity (`None`/`Even`/`Odd`), stop bits (`1`/`2`), data bits (`5`–`8`), baud range (`100`–`2,000,000`), and startup default baud (`9600`).
+- **Force Fixed Framing:** Locks the ESP UART to one fixed baud rate, parity, data bits, and stop bits regardless of what the PC serial software requests.
+
+### Tab 3 — ESP Wi-Fi & RF
+- **Wi-Fi Operating Mode:** Switch between **SoftAP** (SSID, Password, RF Channel `1–13`) and **Station (`STA`)** (scan nearby SSIDs, password, DHCP or Static IP/Gateway/Subnet).
+- **PHY Mode, Data Rate & RF Power:** Choose `11G` / `11N` / `11B`, exact fixed or `Auto` data rate, and TX Power (`10.0`–`20.5 dBm`).
+- **Apply Live (No Reboot):** Applies PHY, Data Rate, and TX Power in ESP RAM immediately with zero disconnect. **Apply to ESP & Reboot** writes settings permanently to EEPROM. **Factory Reset ESP** restores default SoftAP settings.
+
+### Tab 4 — Diagnostics & Firmware
+- **ESP Power-Rail Diagnostics (`VDD3P3`):** Optional live 3.3 V rail voltage monitoring *(default **OFF** for zero ADC RF jitter; boot-time PA calibration still runs automatically on every startup)*.
+- **Logging & Diagnostics:** Enable continuous session log files to disk and toggle **Verbose / Debug Logs**.
+- **Wireless Firmware Update (OTA):** Flash the bundled firmware (**Use Embedded**) or a custom `.bin` (**Select .bin...**) wirelessly over TCP Port 24 (`~3 s`), with an option to factory-reset Wi-Fi settings after flashing.
+
+### Tab 5 — Low-Latency Wi-Fi
+- **13 Individual Checkboxes** grouped into **Scan Lock & Background Services** (`autoconfig=no`, Wi-Fi Direct P2P adapters, `lfsvc`/`wcncsvc`/`ZeroConfigService`), **Wi-Fi Adapter Driver Properties** (Packet Coalescing/RSC, Throughput Booster, MIMO Power Save, Roaming Aggressiveness, 20 MHz Width, 2.4 GHz Lock, vendor anti-sleep flags + `CTS-to-self`), and **Windows Power Plan & Network Stack** (Max Wireless Power + PCIe ASPM Off, NDIS Network Throttling, OS NCSI/IPv6/NetBIOS chatter).
+- **Re-apply Now**, **Restore Defaults**, and **Reset All (App & ESP)** footer control; Hotspot-conflicting items auto-protect when **PC Hotspot** is active.
+
+### Main Window — Quick Actions ▾
+- **Live Latency Graph:** Opens the real-time 60-second oscilloscope latency & event monitor.
+- **Live Data Rate:** Switches ESP fixed data rate in RAM on the fly without reconnecting.
+- **Reconnect Wi-Fi / Unlock Wi-Fi Scan (20s):** Fast Wi-Fi recovery or temporary 20-second network scan window while Low-Latency Mode stays ON.
+- **Flush Buffers / Reset ESP / Query ESP:** Clear serial/bridge queues, reboot ESP remotely (triggers fresh thermal `RF_CAL`), or print full live ESP status & crystal drift telemetry.
 
 ---
 
 ## Inside the App
 
 ### Live 60-Second Latency & Jitter Monitor
-Click the live telemetry bar (or **Quick Actions → Live Latency Graph**) to watch packet round-trip time in real time. A flat blue line staying well below the dashed red **`40 ms`** line means your wireless link is healthy and safe for strict serial protocols.
+Click the live telemetry bar (or **Quick Actions → Live Latency Graph**) to inspect delivery latency in real time. A flat blue median line staying well below the dashed red **`40 ms`** line means your wireless link has plenty of margin for strict serial timeouts.
 
 <p align="center">
   <img src="docs/images/gui_latency_graph.png" alt="Live 60-Second Latency and Jitter Graph" width="700">
 </p>
 
-### Guided RF Settings & 1-Click Wireless Firmware Updates (OTA)
-Safe choices are clearly tagged **`[Recommended]`** right inside the dropdowns, and firmware updates upload wirelessly over Wi-Fi in ~3 seconds so you never have to unwire the ESP8266 once installed.
+### Guided Settings Across Every Layer
 
-| ESP Wi-Fi & RF Settings | Wireless Firmware Update (OTA) & Diagnostics |
+| Serial Framing Policy | ESP Wi-Fi & RF Settings |
 | :---: | :---: |
-| ![ESP Wi-Fi & RF Settings](docs/images/gui_settings_wifi.png) | ![Diagnostics and Wireless OTA](docs/images/gui_settings_ota.png) |
+| ![Serial Framing Tab](docs/images/gui_settings_framing.png) | ![ESP Wi-Fi and RF Tab](docs/images/gui_settings_wifi.png) |
+| **Diagnostics & Wireless OTA** | **Low-Latency Wi-Fi Tuning (13 Reversible Tweaks)** |
+| ![Diagnostics and OTA Tab](docs/images/gui_settings_ota.png) | ![Low-Latency Wi-Fi Tab](docs/images/gui_settings_lowlat.png) |
 
 ---
 
 ## Measured Live-Silicon Performance (`v7.0.0`)
 
-**How to read these numbers:** **Median** is a typical packet; **P99 (`1% Worst`)** is the slowest 1 in 100 packets — and **P99 + Max** are what actually decide whether a strict 50 ms serial tool stays connected.
+**How to read these numbers:** **Median** is a typical packet; **P99 (`1% Worst`)** is the slowest 1 in 100 packets — and **P99 + Max** are what actually decide whether a strict `50 ms` serial tool stays connected.
 
 Measured end-to-end on a real **ESP-01S** (hardware UART TX↔RX loopback, `16 B` frames, `115200` baud) paired with an **Intel Dual Band Wireless-AC 8260** Windows 11 laptop over **2-minute continuous runs**:
 
@@ -113,30 +171,92 @@ Measured end-to-end on a real **ESP-01S** (hardware UART TX↔RX loopback, `16 B
 *\*In SoftAP client mode, Intel AC 8260 firmware performs a private ~51.6 s client dwell (~100–115 ms). Using **PC Mobile Hotspot** (laptop = AP, ESP = STA) eliminates it completely (`max 36.45 ms`, zero `≥ 40 ms` spikes in 2 minutes) — recommended for strict 50 ms flashing or continuous streaming.*
 
 At **9600 baud** (`16 B` frames where raw UART wire + idle gap alone takes `17.9 ms`):
-- `11G 12M`: Median `19.61 ms` (**+1.7 ms** total Wi-Fi + PC overhead), P99 `23.42 ms`, `ESP-ARQ = 0`.
-- `11G 6M`: Median `19.69 ms`, P99 `23.71 ms`, `ESP-ARQ = 0`, **`−27%` ESP hardware MAC ACK timeouts** (best for noisy RF environments).
+- `11G 12M`: Median `19.61 ms` (**+1.7 ms** total Wi-Fi + PC overhead), P99 `23.42 ms`, `ESP Retries = 0`.
+- `11G 6M`: Median `19.69 ms`, P99 `23.71 ms`, `ESP Retries = 0`, **`−27%` ESP hardware MAC ACK timeouts** (best for noisy RF environments).
 
 ---
 
-<details>
-<summary><strong>Under the Hood: Deep Engineering & Protocol Specs (click to expand)</strong></summary>
+## Technical Deep-Dive (For Engineers & Contributors)
 
-- **4-Tier Reliable UDP Engine (UDP Port 23):**
-  - **Tier 1 (0 ms N−1 FEC):** Piggybacks the previous unacknowledged payload (`≤ 128 B`) onto the next datagram so single-packet RF drops recover in **0 ms**.
-  - **Tier 2 (Fast NACK & 8/16-Slot Reorder):** Immediate out-of-order retransmission requests (`1.5 ms` debounce) with strict sequence continuity (0-byte tombstones on buffer flushes).
-  - **Tier 3 (Multi-Retry MAC-Aware & Outlier-Clamped Adaptive Fast-ARQ):**
-    - **ESP8266:** Hooks `libpp.a` in IRAM (`__wrap_lmacProcess*`) to read live 802.11 hardware ACK/timeout counters; fires fast recovery (`4 → 8 → 14 → 22 → 36 → 60 ms`) when hardware MAC confirms a drop, and holds off (`16 ms`) when hardware 802.11 ACK confirms peer receipt.
-    - **Windows PC:** 1 ms Win32 multimedia timer + 1 ms heartbeat with outlier-clamped RFC 6298 Jacobson/Karels adaptive RTO (`13–28 ms` base) that adapts to congested 2.4 GHz channels without letting isolated NIC dwells poison subsequent packets.
-  - **Tier 4 (350 ms Gap Recovery):** Rides through `250–350 ms` RF fades without premature byte drops.
-- **ESP8266 Radio & Thermal Engineering:**
-  - Tuned `AC_BE` EDCA (`AIFS=1, cwMin=3, cwMax=63`), `6 Mbps` OFDM hardware ACKs, exact 4-bit hardware retry ceiling (`MAC_RETRY = 15`), and live RAM-only PHY/rate/TX-power switching (`11B` / `11G` / `11N`, `6M` / `12M` / `MCS0` / `MCS1`, `0..20.5 dBm`) with zero reconnect drops.
-  - Baud-aware single-frame UART coalescer (`140..2400 µs` idle gap) + non-blocking low-baud TSR drain (`100` to `2,000,000` baud, safe down to KWP2000 360/300 baud).
-  - Full boot RF calibration (`RF_CAL` + `system_phy_set_powerup_option(3)`) + 160 MHz active crystal PLL drift tracking + live `VDD33` rail & noise-floor telemetry.
-  - Wireless **OTA firmware updater** over TCP Port 24 (`~3 s` upload).
-- **Windows Virtual COM & Anti-Jitter Toolkit:**
-  - Bundled signed **`com0com` v3.0.0.0** (Windows `Ports (COM & LPT)` class) and **`com0com` v2.2.2.0** (legacy fallback) with full RFC 2217 in-band baud/framing/DSR forwarding (`Auto`, `Whitelist`, and `Force` policies).
-  - **Offline-Capable PC Mobile Hotspot (`scripts/pc_hotspot_mode.ps1`):** Hosts a 2.4 GHz Windows Mobile Hotspot with zero internet (auto-creates temporary `*MSLOOP` loopback + local NCSI responder).
-  - **Multi-Vendor Low-Latency Wi-Fi Mode (`scripts/wifi_tuning_mode.ps1`):** Snapshots and disables Windows background scans (`autoconfig=no`), Trigger-Start geolocation/WCN/PROSet services (`lfsvc`, `wcncsvc`, `ZeroConfigService`), Wi-Fi Direct virtual adapters, Packet Coalescing, MIMO Power Save, PCIe ASPM, and enables `CTS-to-self` mixed-mode protection — with 1-click full restore.
+<details>
+<summary><strong>1. Reliable UDP Wire Protocol, Reorder Buffers, Loss Recovery & Backpressure</strong></summary>
+
+Every data-plane datagram on **UDP Port 23** begins with an **8-byte little-endian header** (`struct.Struct('<BBHHBB')`):
+
+| Byte(s) | Field | Purpose |
+| :---: | :--- | :--- |
+| `0` | `type` | Opcode (`PKT_DATA`, `PKT_ACK`, `PKT_PING`, `PKT_PONG`, `PKT_SYN`, `PKT_SYN_ACK`, `PKT_UART_SET`, `PKT_RST`) |
+| `1` | `flags` | Bitmask (`FLAG_NACK`, `FLAG_HAS_REDUNDANT`, `FLAG_PURE_ACK`, etc.) |
+| `2–3` | `seq` | 16-bit wrapping sequence number (compared via signed modular `seq_diff`) |
+| `4–5` | `ack` | Cumulative sequence number of the last in-order packet delivered |
+| `6` | `curr_len` | Payload length of `seq` (`0..256` bytes; `0` = valid sequence tombstone on buffer flush) |
+| `7` | `prev_len` | Optional piggybacked length of `seq - 1` (`0..128` bytes for Tier 1 `N−1 FEC`) |
+
+```mermaid
+flowchart LR
+    subgraph PC["Windows Bridge Engine"]
+        TX["TX Sliced Reader (256 B, TX_WINDOW_HIGH=8)"]
+        PCRX["PC Reorder Buffer + 350 ms Gap Timer"]
+    end
+    subgraph AIR["UDP Port 23 (8 B Header + N-1 FEC)"]
+        PKT["PKT_DATA (seq, ack, curr, prev N-1)"]
+        NACK["PKT_ACK / FLAG_NACK (1.5 ms debounce)"]
+    end
+    subgraph ESP["ESP8266 Firmware"]
+        ESPRX["ESP 8-Slot Reorder Buffer"]
+        RING["2,048 B UART TX Ring (Backpressure)"]
+        COAL["Baud-Aware UART Coalescer"]
+    end
+    TX --> PKT --> ESPRX --> RING
+    COAL --> PKT
+    ESPRX --> NACK --> TX
+    PCRX --> NACK
+    PKT --> PCRX
+```
+
+- **4-Tier Loss Recovery:**
+  - **Tier 1 (`0 ms` N−1 FEC):** Piggybacks `seq - 1` (`≤ 128 B`) onto `seq`. A single dropped UDP datagram heals immediately on the next packet arrival with zero ARQ delay.
+  - **Tier 2 (`FLAG_NACK` & Reorder Buffers):** Out-of-order arrivals buffer into the **ESP 8-slot fixed reorder buffer** (`RX_REORDER_SLOTS = 8`, static RAM, zero heap fragmentation) or the **PC reorder dictionary** (`_rx_reorder_buf`), immediately triggering a `FLAG_NACK` (`1.5 ms` debounce) requesting `ack + 1`. Stale keys `< expected_seq` are pruned atomically on every drain and FEC jump so `expected_seq` can never rewind.
+  - **Tier 3 (Fast-ARQ):** Millisecond retransmission timers on both ends (adaptive RFC 6298 on PC, IRAM MAC-aware on ESP).
+  - **Tier 4 (`350 ms` Gap-Skipper & Gross-Desync):** Holes persisting `≥ 350 ms` (`DESYNC_GAP_TIMEOUT_MS = 350`) advance cleanly to the lowest buffered sequence so prolonged fades don't permanently deadlock the stream.
+- **0-Byte Flush Tombstones & Backpressure:**
+  - When a serial purge or baud switch flushes buffered bytes, a 0-byte sequence tombstone advances the sequence stream cleanly without leaving phantom holes.
+  - **ESP → PC Backpressure:** Before accepting a packet into UART TX, ESP checks `uartTxSpace()` against its **2,048 B TX ring**; if full, it drops the packet without advancing `rxExpectedSeq`, causing PC window backpressure naturally.
+  - **PC → App Backpressure:** PC `tx_thread` reads `CNG1` in `256 B` (`MAX_UDP_PAYLOAD`) slices and pauses reads whenever `len(_tx_window) >= TX_WINDOW_HIGH (8)`, blocking the serial app's Win32 `WriteFile` just like a physical FTDI adapter.
+
+</details>
+
+<details>
+<summary><strong>2. ESP8266 Firmware: IRAM MAC Hooks, Radio Tuning & Thermal Stability</strong></summary>
+
+- **Linker-Wrapped IRAM 802.11 MAC Hooks (`platformio.ini` + `esp_firmware/src/main.cpp`):**
+  - Wraps Espressif `libpp.a` symbols (`-Wl,--wrap=lmacProcessTxSuccess`, `--wrap=lmacProcessAckTimeout`, `--wrap=lmacProcessTxError`, `--wrap=wDev_ProcessCollision`) in `IRAM_ATTR` to read real hardware 802.11 MAC ACK/timeout counters in real time.
+  - **Multi-Retry MAC-Aware Fast-ARQ:** When hardware MAC confirms an RF drop (`espMacAckTimeouts` or `espMacTxErrors` incremented), ESP accelerates retransmission across retries `0..5` (`4 → 8 → 14 → 22 → 36 → 60 ms`). When `espMacTxSuccess` confirms the peer's Wi-Fi NIC already hardware-ACKed the frame, retry-0 holds off to `16 ms` to avoid duplicate-packet storms.
+- **802.11 Medium Access & PHY Tuning:**
+  - Tunes `AC_BE` EDCA (`AIFS=1, cwMin=3, cwMax=63`), forces `6 Mbps` OFDM hardware ACKs, and sets the hardware retry ceiling to `MAC_RETRY = 15` (exact 4-bit ceiling of `rcReachRetryLimit()`).
+  - Supports live RAM-only PHY (`11B`/`11G`/`11N`), fixed data rate, and TX power switching without resetting Wi-Fi or dropping UDP Port 23.
+- **UART Framing, Coalescer & Low-Baud Safety:**
+  - Baud-aware single-frame UART coalescer (`140..2400 µs` idle gap) packs contiguous request/response bytes into a single UDP frame without adding artificial delay.
+  - Non-blocking TSR drain safely supports `100` to `2,000,000` baud (including slow KWP2000 300/360 baud init sequences) without tripping the ESP8266 watchdog.
+- **Thermal RF Calibration & Crystal Drift:**
+  - `RF_PRE_INIT()` runs full boot `RF_CAL` (`system_phy_set_powerup_option(3)`) + `freq_trace_enable` for 160 MHz active crystal PLL drift tracking (`phy_freq_offset` telemetry in `+QUERY`) + boot-time `VDD33` PA compensation.
+  - SoftAP advertises `Gateway = 0.0.0.0` and `DNS = 127.0.0.1` so Windows never floods the ESP with NCSI or DNS probe traffic.
+
+</details>
+
+<details>
+<summary><strong>3. Windows Bridge Engine, Virtual COM & Anti-Jitter Architecture</strong></summary>
+
+- **Virtual COM & RFC 2217 In-Band Control (`bridge/core/com0com_parser.py` & `bridge/port_manager.py`):**
+  - Opens `\\.\CNG1` with `IOCTL_SERIAL_LSRMST_INSERT` enabled so `com0com` injects baud-rate, line-control (data bits/parity/stop bits), and DSR open/close transitions directly into the byte stream — parsed cleanly even across 1-byte split read boundaries.
+  - Dual bundled signed drivers: **`com0com` v3.0.0.0** (`Ports (COM & LPT)` class) and **`com0com` v2.2.2.0** (`CNCPORTS` legacy fallback).
+- **Win32 Low-Latency I/O & Outlier-Clamped RFC 6298 PC ARQ (`bridge/core/win32_utils.py` & `bridge/bridge_engine.py`):**
+  - Uses `timeBeginPeriod(1)` 1 ms multimedia timer, `1 ms` heartbeat loop, and reusable thread-local `OVERLAPPED` `WriteFile` (`write_overlapped`) with exact partial-offset resumption and generational queue invalidation (`_write_gen`) on TX-only app purges.
+  - Adaptive PC ARQ implements RFC 6298 Jacobson/Karels (`13–28 ms` base, `1.0×..3.6×` progression capped at `80 ms`), excluding isolated `≥ 60 ms` NIC dwell outliers and clamping per-sample error to `±8 ms` so a single Intel dwell never inflates subsequent RTOs.
+- **Forensic WLAN Diagnostics & Windows Anti-Jitter Scripts (`bridge/core/wlan_diag.py`, `scripts/*.ps1`):**
+  - Direct `wlanapi.dll` bindings read live 802.11 RSSI, TX/RX PHY rates, hardware retry/ACK-fail/FCS counters, and kernel `WLAN_ACM` / `WLAN_MSM` events to classify spikes (`AIRTIME_CCA_OR_RF_RETRIES`, `ESP_TO_PC_RETURN_DELAY`, `OS_STALL`, etc.).
+  - `scripts/pc_hotspot_mode.ps1` starts a 2.4 GHz Windows Mobile Hotspot completely offline via a temporary `*MSLOOP` adapter (`10.254.254.1`) + local `OfflineNcsiResponder`.
+  - `scripts/wifi_tuning_mode.ps1` snapshots and toggles 13 multi-vendor adapter/OS properties (including `CTS-to-self` mixed-mode protection) with full restore on `-Disable` or exit.
 
 </details>
 
@@ -144,7 +264,7 @@ At **9600 baud** (`16 B` frames where raw UART wire + idle gap alone takes `17.9
 
 ## Building & Automated Verification
 
-The project includes a 4-gate automated verifier (Python AST checks, PowerShell AST checks, PlatformIO ESP8266 build + `VERSION` parity, and **50 native-C++ + Python functional tests** compiling the real `esp_firmware/src/main.cpp` via MinGW `g++`):
+The repository includes a 4-gate automated verifier (Python AST checks, PowerShell AST checks, PlatformIO ESP8266 build + `VERSION` parity, and **50 native-C++ + Python functional tests** compiling the real `esp_firmware/src/main.cpp` via MinGW `g++`):
 
 ```powershell
 # Run all 4 pre-ship gates (compiles firmware, syncs esp_firmware/firmware.bin, runs all 50 tests)
