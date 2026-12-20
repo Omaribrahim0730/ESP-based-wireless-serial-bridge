@@ -118,58 +118,64 @@ The ESP8266 operates on the **2.4 GHz** band, which has **3 common Wi-Fi modes**
 Every setting is organized into 5 tabs inside **Settings** plus a **Quick Actions ▾** menu on the main window:
 
 ### Tab 1 — Connection
+
+<p align="center">
+  <img src="docs/images/gui_settings_connection.png" alt="Tab 1 — Connection, com0com Driver, and PC Hotspot" width="600">
+</p>
+
 - **COM Port Selection:** Choose **Virtual `CNG1` pair (`com0com` automatic pairing)** *(recommended default — creates a new `COM#` port for your serial software)* or bind directly to an **existing physical/virtual COM port**.
 - **Virtual Driver (`com0com`):** Switch between **`v3.0.0.0 (Ports Class)`** *(default — registers under Windows `Ports (COM & LPT)` so older ECU/industrial apps detect it)* and **`v2.2.2.0 (Legacy)`** *(fallback)*, plus **Cleanup com0com Ports** to remove orphaned pairs.
 - **ESP Address & Discovery:** Target ESP IP (`192.168.4.1` default), **Auto-discover ESP IP on Start & Reconnect** (UDP Port 2424 broadcast), plus **Discover ESP** and **Query ESP** buttons.
 - **PC Mobile Hotspot:** Configure SSID/password for an offline 2.4 GHz Windows Mobile Hotspot, **Copy to ESP STA**, and **Start/Stop Hotspot** from either this tab or the main window.
 
 ### Tab 2 — Serial Framing
+
+<p align="center">
+  <img src="docs/images/gui_settings_framing.png" alt="Tab 2 — Serial Framing Policy" width="600">
+</p>
+
 - **Whitelist (`Dynamic RFC2217`)** *(Default)*: Lets your serial software change baud rate, parity, data bits, and stop bits automatically mid-session — constrained to your allowed parity (`None`/`Even`/`Odd`), stop bits (`1`/`2`), data bits (`5`–`8`), baud range (`100`–`2,000,000`), and startup default baud (`9600`).
 - **Force Fixed Framing:** Locks the ESP UART to one fixed baud rate, parity, data bits, and stop bits regardless of what the PC serial software requests.
 
 ### Tab 3 — ESP Wi-Fi & RF
+
+<p align="center">
+  <img src="docs/images/gui_settings_wifi.png" alt="Tab 3 — ESP Wi-Fi and RF Settings" width="600">
+</p>
+
 - **Wi-Fi Operating Mode:** Switch between **SoftAP** (SSID, Password, RF Channel `1–13`) and **Station (`STA`)** (scan nearby SSIDs, password, and `DHCP`, static `IP`, or `IP/GW` with a fixed `255.255.255.0` subnet mask).
 - **PHY Mode, Data Rate & RF Power:** Choose `11G` / `11N` / `11B`, exact fixed or `Auto` data rate, and TX Power (`10.0`–`20.5 dBm`).
 - **Apply Live (No Reboot):** Applies **Data Rate** and **RF TX Power** live in ESP RAM within the active PHY mode with zero disconnect *(changing PHY mode `11B` ↔ `11G` ↔ `11N` requires **Apply to ESP & Reboot**)*. **Apply to ESP & Reboot** writes all settings permanently to EEPROM. **Factory Reset ESP** restores default SoftAP settings.
 
 ### Tab 4 — Diagnostics & Firmware
+
+<p align="center">
+  <img src="docs/images/gui_settings_ota.png" alt="Tab 4 — Diagnostics and Wireless OTA" width="600">
+</p>
+
 - **ESP Power-Rail Diagnostics (`VDD3P3`):** Optional live 3.3 V rail voltage monitoring *(default **OFF** for zero ADC RF jitter; boot-time PA calibration still runs automatically on every startup)*.
 - **Logging & Diagnostics:** Enable continuous session log files to disk and toggle **Verbose / Debug Logs**.
 - **Wireless Firmware Update (OTA):** Flash the bundled firmware (**Use Embedded**) or a custom `.bin` (**Select .bin...**) wirelessly over TCP Port 24 (`~3 s`), with an option to factory-reset Wi-Fi settings after flashing.
 
 ### Tab 5 — Low-Latency Wi-Fi
+
+<p align="center">
+  <img src="docs/images/gui_settings_lowlat.png" alt="Tab 5 — Low-Latency Wi-Fi Tuning" width="600">
+</p>
+
 - **13 Individual Checkboxes** grouped into **Scan Lock & Background Services** (`autoconfig=no`, Wi-Fi Direct P2P adapters, `lfsvc`/`wcncsvc`/`ZeroConfigService`), **Wi-Fi Adapter Driver Properties** (Packet Coalescing/RSC, Throughput Booster, MIMO Power Save, Roaming Aggressiveness, 20 MHz Width, 2.4 GHz Lock, vendor anti-sleep flags + `CTS-to-self`), and **Windows Power Plan & Network Stack** (Max Wireless Power + PCIe ASPM Off, NDIS Network Throttling, OS NCSI/IPv6/NetBIOS chatter).
 - **Re-apply Now**, **Restore Defaults**, and **Reset All (App & ESP)** footer control; Hotspot-conflicting items auto-protect when **PC Hotspot** is active.
 
-### Main Window — Quick Actions ▾
-- **Live Latency Graph:** Opens the real-time 60-second oscilloscope latency & event monitor.
+### Main Window — Quick Actions ▾ & Live Latency Graph
+
+<p align="center">
+  <img src="docs/images/gui_latency_graph.png" alt="Live 60-Second Latency and Jitter Graph" width="660">
+</p>
+
+- **Live Latency Graph** *(also opens by clicking the live telemetry bar)*: Real-time 60-second oscilloscope latency & event monitor. A flat blue median line staying well below the dashed red **`40 ms`** line means your link has healthy margin for strict serial timeouts.
 - **Live Data Rate:** Switches ESP fixed data rate in RAM on the fly without reconnecting.
 - **Reconnect Wi-Fi / Unlock Wi-Fi Scan (20s):** Fast Wi-Fi recovery or temporary 20-second network scan window while Low-Latency Mode stays ON.
 - **Flush Buffers / Reset ESP / Query ESP:** Clear serial/bridge queues, reboot ESP remotely (triggers fresh thermal `RF_CAL`), or print full live ESP status & crystal drift telemetry.
-
----
-
-## Inside the App
-
-### Live 60-Second Latency & Jitter Monitor
-Click the live telemetry bar (or **Quick Actions → Live Latency Graph**) to inspect delivery latency in real time. A flat blue median line staying well below the dashed red **`40 ms`** line means your wireless link has plenty of margin for strict serial timeouts.
-
-<p align="center">
-  <img src="docs/images/gui_latency_graph.png" alt="Live 60-Second Latency and Jitter Graph" width="700">
-</p>
-
-### Guided Settings Across All 5 Tabs
-
-<p align="center">
-  <strong>Tab 1 — Connection, Virtual COM Driver &amp; Offline PC Hotspot</strong><br>
-  <img src="docs/images/gui_settings_connection.png" alt="Connection, com0com Driver, and PC Hotspot Tab" width="620">
-</p>
-
-| Tab 2 — Serial Framing Policy | Tab 3 — ESP Wi-Fi & RF Settings |
-| :---: | :---: |
-| ![Serial Framing Tab](docs/images/gui_settings_framing.png) | ![ESP Wi-Fi and RF Tab](docs/images/gui_settings_wifi.png) |
-| **Tab 4 — Diagnostics & Wireless OTA** | **Tab 5 — Low-Latency Wi-Fi (13 Reversible Tweaks)** |
-| ![Diagnostics and OTA Tab](docs/images/gui_settings_ota.png) | ![Low-Latency Wi-Fi Tab](docs/images/gui_settings_lowlat.png) |
 
 ---
 
