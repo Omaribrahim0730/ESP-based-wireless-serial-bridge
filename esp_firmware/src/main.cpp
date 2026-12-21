@@ -141,7 +141,7 @@ RF_PRE_INIT() {
 #define DISCOVERY_PORT 2424 // Broadcast Device Discovery Port (UDP)
 
 #ifndef FIRMWARE_VERSION
-#define FIRMWARE_VERSION "7.0.1"
+#define FIRMWARE_VERSION "7.0.2"
 #endif
 
 // Default Serial Configuration on Boot
@@ -1412,7 +1412,20 @@ void applyRateAndPowerLive() {
   applyEspMacTuning();
 }
 
-void applyPhySettings() {
+// Clear fixed-rate & rate-limit masks before STA association / scan so 802.11
+// Probe/Auth/Assoc/EAPOL management frames never get forced onto HT MCS / high OFDM rates.
+void clearFixedRateForAssoc() {
+  uint8_t effectivePhy = getEffectivePhyMode();
+  wifi_set_user_fixed_rate(FIXED_RATE_MASK_NONE, PHY_RATE_12);
+  wifi_set_user_limit_rate_mask(LIMIT_RATE_MASK_NONE);
+  if (effectivePhy == PHY_11B) {
+    wifi_set_user_sup_rate(RATE_11B5M, RATE_11B2M);
+  } else {
+    wifi_set_user_sup_rate(RATE_11B5M, RATE_11G36M);
+  }
+}
+
+void applyPhyModeOnly() {
   uint8_t effectivePhy = getEffectivePhyMode();
   phy_mode_t targetSdkPhy = PHY_MODE_11N;
   switch (effectivePhy) {
@@ -1431,7 +1444,10 @@ void applyPhySettings() {
     wifi_set_phy_mode(targetSdkPhy);
   }
 
-  applyRateAndPowerLive();
+  uint8_t tpw = bridgeCfg.tx_power;
+  if (tpw > 82)
+    tpw = 82;
+  system_phy_set_max_tpw(tpw);
 
   // Disable Forced Power Management (FPM) and all Wi-Fi sleep modes permanently
   wifi_fpm_close();
@@ -1439,11 +1455,29 @@ void applyPhySettings() {
   wifi_set_sleep_type(NONE_SLEEP_T);
 }
 
+void applyPhySettings() {
+  applyPhyModeOnly();
+  applyRateAndPowerLive();
+}
+
 void enforceNoSleep() {
   if (wifi_get_sleep_type() != NONE_SLEEP_T) {
     WiFi.setSleepMode(WIFI_NONE_SLEEP);
     wifi_set_sleep_type(NONE_SLEEP_T);
   }
+}
+
+void invalidatePeerMacCache();
+
+// Re-bind UDP sockets & QoS cleanly after runtime AP <-> STA netif transitions
+void rebindNetworkServers() {
+  udpSessionActive = false;
+  invalidatePeerMacCache();
+  dataUDP.stop();
+  dataUDP.begin(DATA_PORT);
+  discoveryUDP.stop();
+  discoveryUDP.begin(DISCOVERY_PORT);
+  applyUdpVoiceQoS();
 }
 
 void startSoftAP(bool fallback = false) {
@@ -1488,6 +1522,7 @@ void startSoftAP(bool fallback = false) {
 
 bool initWiFi() {
   if (bridgeCfg.wifi_mode == MODE_STA && strlen(bridgeCfg.sta_ssid) > 0) {
+    isFallbackAP = false;
     WiFi.persistent(false);
     WiFi.mode(WIFI_STA);
     unsigned long modeStart = millis();
@@ -1495,7 +1530,10 @@ bool initWiFi() {
       delay(20);
     }
 
-    applyPhySettings();
+    // Set PHY mode & power, but keep fixed-rate lock OFF until WL_CONNECTED so
+    // Probe/Auth/Assoc/EAPOL handshakes never fail due to forced HT MCS/OFDM rate.
+    applyPhyModeOnly();
+    clearFixedRateForAssoc();
 
     if (bridgeCfg.sta_static_ip != 0) {
       IPAddress ip(bridgeCfg.sta_static_ip);
@@ -1508,17 +1546,34 @@ bool initWiFi() {
       // Configure ESP's own STA client stack with 0.0.0.0 DNS (ESP never
       // queries DNS)
       WiFi.config(ip, gw, sn, IPAddress(0, 0, 0, 0), IPAddress(0, 0, 0, 0));
+    } else {
+      // Explicitly enable DHCP client (clears any stale static IP from prior sessions)
+      WiFi.config(IPAddress(0, 0, 0, 0), IPAddress(0, 0, 0, 0),
+                  IPAddress(0, 0, 0, 0));
     }
 
     WiFi.setAutoReconnect(true);
     WiFi.begin(bridgeCfg.sta_ssid, bridgeCfg.sta_password);
 
     unsigned long startMs = millis();
+    unsigned long lastRetryMs = startMs;
     bool connected = false;
     while (millis() - startMs < 20000) {
-      if (WiFi.status() == WL_CONNECTED) {
+      wl_status_t st = WiFi.status();
+      if (st == WL_CONNECTED) {
         connected = true;
         break;
+      }
+      // If association fails mid-window (e.g. AP still finishing boot or changed channel),
+      // issue a clean re-begin after 8 s instead of spinning silently until 20 s timeout.
+      unsigned long nowLoop = millis();
+      if ((nowLoop - lastRetryMs >= 8000) &&
+          (st == WL_CONNECT_FAILED || st == WL_NO_SSID_AVAIL ||
+           (nowLoop - startMs >= 10000))) {
+        lastRetryMs = nowLoop;
+        WiFi.disconnect(false);
+        delay(50);
+        WiFi.begin(bridgeCfg.sta_ssid, bridgeCfg.sta_password);
       }
       delay(100);
       if (USE_LED_INDICATOR) {
@@ -1531,18 +1586,12 @@ bool initWiFi() {
       WiFi.disconnect(true);
       delay(100);
 
-      WiFi.mode(WIFI_AP);
-      unsigned long apWait = millis();
-      while (wifi_get_opmode() != WIFI_AP && (millis() - apWait < 1000)) {
-        delay(50);
-      }
-
       startSoftAP(true);
       return false;
     }
     isFallbackAP = false;
     activeWifiMode = MODE_STA;
-    applyEspMacTuning();
+    applyRateAndPowerLive();
     enforceNoSleep();
     return true;
   } else {
@@ -3453,50 +3502,92 @@ void loop() {
 
   // 5. Runtime Wi-Fi Disconnect Watchdog & Autonomous Station Recovery
   static unsigned long staDisconnectStart = 0;
+  static unsigned long staLastRetryMs = 0;
   static unsigned long lastStaCheck = 0;
   static unsigned long lastFallbackProbe = 0;
-  static unsigned long fallbackProbeInterval = 15000;
+  static bool fallbackProbeInited = false;
+  static bool fallbackScanActive = false;
+  static unsigned long fallbackProbeInterval = 10000;
 
   if (activeWifiMode == MODE_STA) {
     unsigned long now = millis();
     if (!isFallbackAP) {
+      fallbackProbeInited = false;
+      fallbackScanActive = false;
       if (now - lastStaCheck >= 500) {
         lastStaCheck = now;
         if (WiFi.status() == WL_CONNECTED) {
+          if (staDisconnectStart != 0) {
+            // Re-apply fixed data rate & MAC tuning after STA re-association succeeded
+            applyRateAndPowerLive();
+            enforceNoSleep();
+          }
           staDisconnectStart = 0;
-          fallbackProbeInterval = 15000;
+          staLastRetryMs = 0;
+          fallbackProbeInterval = 10000;
         } else {
           if (staDisconnectStart == 0) {
             staDisconnectStart = now;
-          } else if (now - staDisconnectStart >= 20000) {
-            udpSessionActive = false;
+            staLastRetryMs = now;
+            // Temporarily clear fixed-rate lock so STA re-association handshakes succeed cleanly
+            clearFixedRateForAssoc();
+          } else if (now - staDisconnectStart >= 25000) {
+            // Enter Fallback SoftAP after 25 s so SoftAP stays quickly accessible;
+            // periodic fallback scanning (every 10 s, capped at 20 s) catches the AP when it returns.
             if (controlClient)
               controlClient.stop();
 
             WiFi.setAutoReconnect(false);
             WiFi.disconnect(true);
             delay(50);
-            WiFi.mode(WIFI_AP);
             startSoftAP(true);
+            rebindNetworkServers();
             staDisconnectStart = 0;
+            staLastRetryMs = 0;
             lastFallbackProbe = millis();
+            fallbackProbeInited = true;
+            fallbackProbeInterval = 10000;
+          } else if (now - staLastRetryMs >= 8000) {
+            // Kick a fresh WiFi.begin() every 8 s in case the AP restarted on a new channel/BSSID
+            staLastRetryMs = now;
+            WiFi.disconnect(false);
+            delay(40);
+            WiFi.begin(bridgeCfg.sta_ssid, bridgeCfg.sta_password);
           }
         }
       }
     } else {
+      if (!fallbackProbeInited) {
+        // Avoid triggering an immediate scan on the very first loop() tick after boot timeout
+        lastFallbackProbe = now;
+        fallbackProbeInited = true;
+      }
       bool apInUse = udpSessionActive ||
                      (controlClient && controlClient.connected()) ||
                      (WiFi.softAPgetStationNum() > 0);
-      if (!ctrlScanPending && !apInUse &&
+      if (!ctrlScanPending && !fallbackScanActive && !apInUse &&
           (now - lastFallbackProbe >= fallbackProbeInterval)) {
         lastFallbackProbe = now;
         if ((WiFi.getMode() & WIFI_STA) == 0) {
           WiFi.enableSTA(true);
+          delay(80); // Allow NONOSDK AP->AP_STA transition to settle before async scan
         }
-        WiFi.scanNetworks(true);
+        clearFixedRateForAssoc();
+        int startRes = WiFi.scanNetworks(true);
+        if (startRes == -1 || startRes >= 0) {
+          fallbackScanActive = true;
+        } else {
+          applyRateAndPowerLive();
+          if (WiFi.getMode() != WIFI_AP) {
+            WiFi.enableSTA(false);
+          }
+        }
       }
-      int scanStatus = (!ctrlScanPending) ? WiFi.scanComplete() : -1;
-      if (scanStatus >= 0) {
+      int scanStatus = (!ctrlScanPending && fallbackScanActive)
+                           ? WiFi.scanComplete()
+                           : -1;
+      if (fallbackScanActive && scanStatus >= 0) {
+        fallbackScanActive = false;
         bool routerFound = false;
         for (int i = 0; i < scanStatus; ++i) {
           if (WiFi.SSID(i) == bridgeCfg.sta_ssid) {
@@ -3506,23 +3597,30 @@ void loop() {
         }
         WiFi.scanDelete();
         if (routerFound && !apInUse) {
-          isFallbackAP = false;
           if (initWiFi()) {
-            fallbackProbeInterval = 15000;
+            rebindNetworkServers();
+            fallbackProbeInterval = 10000;
           } else {
-            if (fallbackProbeInterval < 120000) {
-              fallbackProbeInterval *= 2;
-            }
+            rebindNetworkServers();
+            // Cap recovery backoff at 20 s (never 120 s lockout!)
+            fallbackProbeInterval =
+                (fallbackProbeInterval < 20000) ? (fallbackProbeInterval + 5000)
+                                                : 20000;
             lastFallbackProbe = millis();
           }
-        } else if (isFallbackAP && (WiFi.getMode() & WIFI_STA) != 0) {
-          WiFi.enableSTA(false);
+        } else {
+          if (isFallbackAP && (WiFi.getMode() & WIFI_STA) != 0) {
+            WiFi.enableSTA(false);
+          }
+          applyRateAndPowerLive();
         }
-      } else if (scanStatus < -1) {
+      } else if (fallbackScanActive && scanStatus < -1) {
+        fallbackScanActive = false;
         WiFi.scanDelete();
         if (isFallbackAP && (WiFi.getMode() & WIFI_STA) != 0) {
           WiFi.enableSTA(false);
         }
+        applyRateAndPowerLive();
       }
     }
   }

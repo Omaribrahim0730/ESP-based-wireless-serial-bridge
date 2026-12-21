@@ -4,6 +4,7 @@ import os
 import re
 import sys
 import time
+import ctypes
 import select
 import socket
 import logging
@@ -13,7 +14,7 @@ from .win32_utils import configure_low_latency_udp_socket
 
 logger = logging.getLogger(__name__)
 
-_broadcast_cache = {'time': 0.0, 'targets': ['255.255.255.255', '192.168.4.255']}
+_broadcast_cache = {'time': 0.0, 'targets': ['255.255.255.255', '192.168.4.255', '192.168.137.255'], 'ifaces': []}
 
 
 def get_embedded_firmware_path():
@@ -180,83 +181,243 @@ def _recv_line_from_sock(sock, buf, timeout):
         buf.extend(chunk)
 
 
-def get_broadcast_targets():
-    """Retrieve broadcast target addresses for all active local IPv4 interfaces (locale-independent, cached for 10s)."""
+def _get_local_ipv4_interfaces_win32():
+    """Enumerate active local IPv4 (local_ip, broadcast_ip) pairs via native Win32 GetAdaptersAddresses (< 2 ms)."""
+    if sys.platform != 'win32':
+        return []
+
+    class _SOCKADDR(ctypes.Structure):
+        _fields_ = [("sa_family", ctypes.c_ushort), ("sa_data", ctypes.c_ubyte * 14)]
+
+    class _SOCKET_ADDRESS(ctypes.Structure):
+        _fields_ = [("lpSockaddr", ctypes.POINTER(_SOCKADDR)), ("iSockaddrLength", ctypes.c_int)]
+
+    class _IP_ADAPTER_UNICAST_ADDRESS_LH(ctypes.Structure):
+        pass
+
+    _IP_ADAPTER_UNICAST_ADDRESS_LH._fields_ = [
+        ("Length", ctypes.c_ulong),
+        ("Flags", ctypes.c_ulong),
+        ("Next", ctypes.POINTER(_IP_ADAPTER_UNICAST_ADDRESS_LH)),
+        ("Address", _SOCKET_ADDRESS),
+        ("PrefixOrigin", ctypes.c_int),
+        ("SuffixOrigin", ctypes.c_int),
+        ("DadState", ctypes.c_int),
+        ("ValidLifetime", ctypes.c_ulong),
+        ("PreferredLifetime", ctypes.c_ulong),
+        ("LeaseLifetime", ctypes.c_ulong),
+        ("OnLinkPrefixLength", ctypes.c_ubyte),
+    ]
+
+    class _IP_ADAPTER_ADDRESSES_HEADER(ctypes.Structure):
+        pass
+
+    _IP_ADAPTER_ADDRESSES_HEADER._fields_ = [
+        ("Length", ctypes.c_ulong),
+        ("IfIndex", ctypes.c_ulong),
+        ("Next", ctypes.POINTER(_IP_ADAPTER_ADDRESSES_HEADER)),
+        ("AdapterName", ctypes.c_char_p),
+        ("FirstUnicastAddress", ctypes.POINTER(_IP_ADAPTER_UNICAST_ADDRESS_LH)),
+        ("FirstAnycastAddress", ctypes.c_void_p),
+        ("FirstMulticastAddress", ctypes.c_void_p),
+        ("FirstDnsServerAddress", ctypes.c_void_p),
+        ("DnsSuffix", ctypes.c_wchar_p),
+        ("Description", ctypes.c_wchar_p),
+        ("FriendlyName", ctypes.c_wchar_p),
+        ("PhysicalAddress", ctypes.c_ubyte * 8),
+        ("PhysicalAddressLength", ctypes.c_ulong),
+        ("Flags", ctypes.c_ulong),
+        ("Mtu", ctypes.c_ulong),
+        ("IfType", ctypes.c_ulong),
+        ("OperStatus", ctypes.c_int),
+    ]
+
+    AF_INET = 2
+    GAA_FLAG_SKIP_ANYCAST = 0x0002
+    GAA_FLAG_SKIP_MULTICAST = 0x0004
+    GAA_FLAG_SKIP_DNS_SERVER = 0x0008
+    ERROR_BUFFER_OVERFLOW = 111
+    IF_OPER_STATUS_UP = 1
+
+    iphlpapi = ctypes.windll.iphlpapi
+    iphlpapi.GetAdaptersAddresses.argtypes = [
+        ctypes.c_ulong, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)
+    ]
+    iphlpapi.GetAdaptersAddresses.restype = ctypes.c_ulong
+
+    flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER
+    buf_len = ctypes.c_ulong(16384)
+    buf = ctypes.create_string_buffer(buf_len.value)
+    ret = iphlpapi.GetAdaptersAddresses(AF_INET, flags, None, buf, ctypes.byref(buf_len))
+    if ret == ERROR_BUFFER_OVERFLOW:
+        buf = ctypes.create_string_buffer(buf_len.value)
+        ret = iphlpapi.GetAdaptersAddresses(AF_INET, flags, None, buf, ctypes.byref(buf_len))
+    if ret != 0:
+        return []
+
+    pairs = []
+    seen = set()
+    cur = ctypes.cast(buf, ctypes.POINTER(_IP_ADAPTER_ADDRESSES_HEADER))
+    while cur:
+        adapter = cur.contents
+        if adapter.OperStatus == IF_OPER_STATUS_UP:
+            ua = adapter.FirstUnicastAddress
+            while ua:
+                u = ua.contents
+                if u.Address.lpSockaddr:
+                    sa = u.Address.lpSockaddr.contents
+                    if sa.sa_family == AF_INET:
+                        ip_bytes = bytes(sa.sa_data[2:6])
+                        ip_str = socket.inet_ntoa(ip_bytes)
+                        prefix = int(u.OnLinkPrefixLength)
+                        if 8 <= prefix <= 30:
+                            try:
+                                iface = ipaddress.IPv4Interface(f"{ip_str}/{prefix}")
+                                if not iface.ip.is_loopback and not iface.ip.is_link_local:
+                                    bcast = str(iface.network.broadcast_address)
+                                    key = (ip_str, bcast)
+                                    if key not in seen:
+                                        seen.add(key)
+                                        pairs.append(key)
+                            except ValueError:
+                                pass
+                ua = u.Next
+        cur = adapter.Next
+    return pairs
+
+
+def _get_local_ipv4_interfaces():
+    """Return cached active local IPv4 (local_ip, broadcast_ip) pairs (2 s TTL)."""
     now = time.time()
-    if now - _broadcast_cache['time'] < 10.0 and _broadcast_cache['targets']:
+    if now - _broadcast_cache['time'] < 2.0 and _broadcast_cache.get('ifaces'):
+        return list(_broadcast_cache['ifaces'])
+
+    pairs = []
+    try:
+        pairs = _get_local_ipv4_interfaces_win32()
+    except Exception:
+        pairs = []
+
+    if pairs:
+        targets = {'255.255.255.255', '192.168.4.255', '192.168.137.255'}
+        for _, bcast in pairs:
+            targets.add(bcast)
+        _broadcast_cache['time'] = now
+        _broadcast_cache['ifaces'] = pairs
+        _broadcast_cache['targets'] = list(targets)
+    return list(pairs)
+
+
+def get_broadcast_targets():
+    """Retrieve broadcast target addresses for all active local IPv4 interfaces (< 2 ms via Win32 API)."""
+    now = time.time()
+    if now - _broadcast_cache['time'] < 2.0 and _broadcast_cache.get('targets'):
         return list(_broadcast_cache['targets'])
 
-    targets = {'255.255.255.255', '192.168.4.255'}
-    try:
-        import subprocess
-        flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)
-        ps_cmd = (
-            "Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | "
-            "ForEach-Object { \"$($_.IPAddress)/$($_.PrefixLength)\" }"
-        )
-        out = subprocess.check_output(
-            ["powershell.exe", "-NoProfile", "-Command", ps_cmd],
-            text=True,
-            stderr=subprocess.DEVNULL,
-            timeout=2.5,
-            creationflags=flags,
-        )
-        for line in out.splitlines():
-            cidr = line.strip()
-            if '/' not in cidr:
-                continue
-            try:
-                iface = ipaddress.IPv4Interface(cidr)
-                if not iface.ip.is_loopback and not iface.ip.is_link_local and 8 <= iface.network.prefixlen <= 30:
-                    targets.add(str(iface.network.broadcast_address))
-            except ValueError:
-                continue
-    except Exception:
-        pass
+    pairs = _get_local_ipv4_interfaces()
+    targets = {'255.255.255.255', '192.168.4.255', '192.168.137.255'}
+    for _, bcast in pairs:
+        targets.add(bcast)
     res = list(targets)
-    _broadcast_cache['time'] = now
-    _broadcast_cache['targets'] = res
+    if pairs:
+        _broadcast_cache['time'] = now
+        _broadcast_cache['targets'] = res
     return res
 
 
 def discover_esp(timeout=1.5, stop_on_first=False):
-    """Broadcasts a UDP discovery probe on port 2424 to find ESP bridges on any local network interface."""
+    """Broadcasts UDP discovery probes on port 2424 across every active local IPv4 interface."""
     found = []
-    s = None
-    try:
+    sockets = []
+    sock_targets = {}
+    probe = b"DISCOVER_ESP_BRIDGE\r\n"
+
+    def _open_udp(bind_ip):
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
         configure_low_latency_udp_socket(s)
-        s.settimeout(min(0.25, max(0.02, timeout)))
-        s.bind(('', 0))
+        s.setblocking(False)
+        s.bind((bind_ip, 0))
+        return s
 
-        for target in get_broadcast_targets():
+    try:
+        pairs = _get_local_ipv4_interfaces()
+        # Open one socket per active local IPv4 interface so multi-homed Windows laptops
+        # (Ethernet + VMware + PC Mobile Hotspot 192.168.137.1 + SoftAP 192.168.4.x) always
+        # transmit broadcasts out EVERY interface rather than only the default-gateway NIC.
+        for local_ip, bcast_ip in pairs:
             try:
-                s.sendto(b"DISCOVER_ESP_BRIDGE\r\n", (target, DISCOVERY_PORT))
+                s = _open_udp(local_ip)
+                dests = [bcast_ip, '255.255.255.255']
+                if local_ip.startswith('192.168.4.'):
+                    dests.append('192.168.4.1')
+                sockets.append(s)
+                sock_targets[s] = dests
             except Exception:
                 pass
 
-        start = time.time()
-        while time.time() - start < timeout:
+        # Always keep one wildcard fallback socket for default routing / non-Windows hosts
+        try:
+            s_any = _open_udp('')
+            sockets.append(s_any)
+            sock_targets[s_any] = get_broadcast_targets()
+        except Exception:
+            pass
+
+        if not sockets:
+            return found
+
+        def _send_burst():
+            for s in sockets:
+                for target in sock_targets.get(s, ()):
+                    try:
+                        s.sendto(probe, (target, DISCOVERY_PORT))
+                    except Exception:
+                        pass
+
+        # Send initial burst immediately; send a 2nd burst at +160 ms because 802.11 broadcast
+        # frames have zero hardware MAC retries and can collide on busy 2.4 GHz channels.
+        start = time.monotonic()
+        deadline = start + max(0.05, float(timeout))
+        reprobe_at = start + 0.16
+        reprobed = False
+        _send_burst()
+
+        while True:
+            now = time.monotonic()
+            if now >= deadline:
+                break
+            if not reprobed and now >= reprobe_at:
+                reprobed = True
+                _send_burst()
+            wait_s = min(0.08, deadline - now)
+            if not reprobed:
+                wait_s = min(wait_s, max(0.005, reprobe_at - now))
             try:
-                data, addr = s.recvfrom(1024)
-                msg = data.decode('utf-8', errors='replace').strip()
-                if msg.startswith('+ESP_BRIDGE:'):
-                    info = {'ip': addr[0], 'raw': msg}
-                    for part in msg[len('+ESP_BRIDGE:'):].split(','):
-                        if '=' in part:
-                            k, v = part.split('=', 1)
-                            info[k.lower()] = v
-                    if not any(f['ip'] == info['ip'] for f in found):
-                        found.append(info)
-                        if stop_on_first:
-                            break
-            except (socket.timeout, TimeoutError):
-                continue
+                readable, _, _ = select.select(sockets, [], [], max(0.005, wait_s))
+            except Exception:
+                break
+            for s in readable:
+                while True:
+                    try:
+                        data, addr = s.recvfrom(1024)
+                    except (BlockingIOError, socket.timeout, TimeoutError, ConnectionResetError, OSError):
+                        break
+                    msg = data.decode('utf-8', errors='replace').strip()
+                    if msg.startswith('+ESP_BRIDGE:'):
+                        info = {'ip': addr[0], 'raw': msg}
+                        for part in msg[len('+ESP_BRIDGE:'):].split(','):
+                            if '=' in part:
+                                k, v = part.split('=', 1)
+                                info[k.lower()] = v
+                        if not any(f['ip'] == info['ip'] for f in found):
+                            found.append(info)
+                            if stop_on_first:
+                                return found
     except Exception:
         pass
     finally:
-        if s is not None:
+        for s in sockets:
             try:
                 s.close()
             except Exception:

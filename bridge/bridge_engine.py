@@ -1049,10 +1049,10 @@ class BridgeEngine:
                     continue
             if handshake_ok:
                 break
-            if self.auto_discover and not discovery_attempted:
+            if self.auto_discover and (not discovery_attempted or attempt == SYN_MAX_RETRIES - 2):
                 discovery_attempted = True
                 try:
-                    bridges = discover_esp(timeout=0.45, stop_on_first=True)
+                    bridges = discover_esp(timeout=0.55, stop_on_first=True)
                     if bridges:
                         found_ip = bridges[0].get('ip')
                         if found_ip:

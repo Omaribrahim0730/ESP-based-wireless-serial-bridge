@@ -1642,7 +1642,8 @@ class TuningBridgeApp:
             finally:
                 self.wifi_tuning_busy = False
                 self._safe_ui(self._update_wifi_tuning_btn_ui)
-                self.refresh_wifi_tuning_status(check_startup_recovery=False)
+                if final_state_parsed is None or rc != 0:
+                    self.refresh_wifi_tuning_status(check_startup_recovery=False)
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -1745,33 +1746,66 @@ class TuningBridgeApp:
         hs_rc = 0
         wt_rc = 0
         if is_admin:
-            if disable_hotspot and hs_script:
+            if disable_hotspot and disable_low_latency and wt_script and hs_script:
+                # Combined teardown fast path: restore Low-Latency Wi-Fi FIRST (-SkipHotspotRestart)
+                # in a single PowerShell process so its adapter restart also tears down Mobile Hotspot
+                # cleanly (~2 s instead of waiting ~15 s in StopTetheringAsync), then run pc_hotspot -Disable
+                # to finalize state/loopback/firewall cleanup (and StopTetheringAsync only if still On).
+                combined_cmd = (
+                    f"& {_ps_quote(wt_script)} -Disable -SkipHotspotRestart -BackupFile {_ps_quote(wt_backup)}; "
+                    f"$wtRc = $LASTEXITCODE; "
+                    f"& {_ps_quote(hs_script)} -Disable -StateFile {_ps_quote(hs_state)} -WifiBackupFile {_ps_quote(wt_backup)}; "
+                    f"$hsRc = $LASTEXITCODE; "
+                    f"Write-Host \"TEARDOWN_RC:WT=$wtRc;HS=$hsRc\"; "
+                    f"if ($wtRc -ne 0) {{ exit $wtRc }} else {{ exit $hsRc }}"
+                )
                 res = subprocess.run(
                     [
                         "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
-                        "-File", hs_script, "-Disable", "-StateFile", hs_state, "-WifiBackupFile", wt_backup,
+                        "-Command", combined_cmd,
                     ],
                     capture_output=True, text=True, timeout=timeout_s, creationflags=creation_flags,
                 )
-                hs_rc = res.returncode
-                rc = hs_rc
-            if disable_low_latency and wt_script:
-                res2 = subprocess.run(
-                    [
-                        "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
-                        "-File", wt_script, "-Disable", "-BackupFile", wt_backup,
-                    ],
-                    capture_output=True, text=True, timeout=timeout_s, creationflags=creation_flags,
-                )
-                wt_rc = res2.returncode
-                if wt_rc != 0:
-                    rc = wt_rc
+                rc = res.returncode
+                wt_rc = rc
+                hs_rc = rc
+                for line in (res.stdout or "").splitlines():
+                    if line.startswith("TEARDOWN_RC:"):
+                        try:
+                            parts = dict(p.split("=", 1) for p in line.split(":", 1)[1].split(";") if "=" in p)
+                            wt_rc = int(parts.get("WT", rc))
+                            hs_rc = int(parts.get("HS", rc))
+                        except Exception:
+                            pass
+            else:
+                if disable_hotspot and hs_script:
+                    res = subprocess.run(
+                        [
+                            "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                            "-File", hs_script, "-Disable", "-StateFile", hs_state, "-WifiBackupFile", wt_backup,
+                        ],
+                        capture_output=True, text=True, timeout=timeout_s, creationflags=creation_flags,
+                    )
+                    hs_rc = res.returncode
+                    rc = hs_rc
+                if disable_low_latency and wt_script:
+                    res2 = subprocess.run(
+                        [
+                            "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                            "-File", wt_script, "-Disable", "-BackupFile", wt_backup,
+                        ],
+                        capture_output=True, text=True, timeout=timeout_s, creationflags=creation_flags,
+                    )
+                    wt_rc = res2.returncode
+                    if wt_rc != 0:
+                        rc = wt_rc
         else:
             cmds = []
+            if disable_low_latency and wt_script:
+                skip_arg = " -SkipHotspotRestart" if disable_hotspot else ""
+                cmds.append(f"& {_ps_quote(wt_script)} -Disable{skip_arg} -BackupFile {_ps_quote(wt_backup)}")
             if disable_hotspot and hs_script:
                 cmds.append(f"& {_ps_quote(hs_script)} -Disable -StateFile {_ps_quote(hs_state)} -WifiBackupFile {_ps_quote(wt_backup)}")
-            if disable_low_latency and wt_script:
-                cmds.append(f"& {_ps_quote(wt_script)} -Disable -BackupFile {_ps_quote(wt_backup)}")
             if cmds:
                 elevated_body = "; ".join(cmds) + "; exit $LASTEXITCODE"
                 res = _run_elevated_powershell(elevated_body, timeout_s=timeout_s + 15)

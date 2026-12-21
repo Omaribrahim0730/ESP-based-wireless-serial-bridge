@@ -5,6 +5,58 @@ Format: Newest changes at the top. EVERY code, firmware, script, or config
 change MUST be logged here briefly — even when VERSION is not bumped.
 ================================================================================
 
+[v7.0.2] - 2026-12-21
+- Low-Latency Wi-Fi & PC Mobile Hotspot Toggle Speed Optimizations (`scripts/wifi_tuning_mode.ps1`,
+  `scripts/pc_hotspot_mode.ps1`, `bridge/main_gui.py`):
+  - **Single-Transaction `INetCfg` COM Protocol Bindings (`scripts/wifi_tuning_mode.ps1`):** Replaced
+    3 sequential `Disable-NetAdapterBinding` / `Enable-NetAdapterBinding` CIM calls (`13-21 s` per
+    toggle) with a single-transaction Windows `INetCfg` COM helper (`WirelessBridgeNetCfg.Bindings`,
+    with automatic cmdlet fallback), cutting binding toggles to `1.1-4.8 s` (`-70%` to `-90%`).
+  - **Direct `NetBT` Registry Write & Fast Driver Property Writes (`scripts/wifi_tuning_mode.ps1`):**
+    Replaced slow unfiltered `Win32_NetworkAdapterConfiguration.SetTcpipNetbios` (`3-5 s`) with
+    direct `NetbiosOptions` registry writes ahead of adapter restart (`< 15 ms`, keeping filtered
+    CIM fallback for no-restart runs) and direct registry writes for matched `Set-GenericAdvProp`
+    values.
+  - **Fixed Broken `Status -eq 'Up'` Hotspot-Wait Deadlock (`scripts/wifi_tuning_mode.ps1`):**
+    Replaced the 16-iteration `Get-NetAdapter.Status -eq 'Up'` loop (which always timed out for
+    `~17.5 s` in Hotspot mode because the STA interface is `Disconnected`) with `Wait-WifiAdapterReady`
+    + `Wait-WifiRadioReady` (polling `WlanSvc` + `RmSvc` radio state), plus `-PresentOnly` Wi-Fi
+    Direct PnP filtering and a 5-attempt `WiFiDeviceOff` fresh-handle retry in `scripts/pc_hotspot_mode.ps1`.
+  - **Fast `.NET NetworkInterface` / Firewall Registry Checks & Combined Teardown Fast Path
+    (`scripts/pc_hotspot_mode.ps1`, `scripts/wifi_tuning_mode.ps1`, `bridge/main_gui.py`):**
+    Eliminated redundant CIM module loads in `-Status` (`3.1 s -> 0.85 s`), replaced `Get-NetFirewallRule`
+    scans (`~3.4 s`) with registry existence checks + `netsh advfirewall`, skipped redundant post-toggle
+    `-Status` subprocess calls in `main_gui.py`, and reordered combined teardown (`wifi_tuning -Disable
+    -SkipHotspotRestart` then `pc_hotspot -Disable` in one PowerShell process) so the single adapter
+    restart tears down Mobile Hotspot cleanly (`35.4 s -> 16.2 s`, `-54%`).
+  - **Order B Offline NCSI Snapshot Fix (`scripts/pc_hotspot_mode.ps1`):** When Low-Latency Wi-Fi is
+    enabled before offline PC Hotspot (`*MSLOOP`), `pc_hotspot_mode.ps1` now inherits the original
+    `NcsiEnableActiveProbing` value from `wifi_tuning_backup.json` (and only writes it back on
+    `-Disable` when `LoopbackTouched` is true), preventing combined teardown from leaving NCSI at `0`.
+- ESP8266 STA Timeout/Recovery & Fast Native Win32 Auto-Discovery Fixes (`esp_firmware/src/main.cpp`,
+  `bridge/core/esp_control.py`, `bridge/bridge_engine.py`, `tests/mock_sdk/ESP8266WiFi.h`,
+  `tests/test_ultimate_bridge_suite.py`):
+  - **Fixed STA Association Under Fixed-Rate Lock (`esp_firmware/src/main.cpp`):** `initWiFi()` and
+    the runtime disconnect watchdog now clear `wifi_set_user_fixed_rate()` / `wifi_set_user_limit_rate_mask()`
+    via `clearFixedRateForAssoc()` BEFORE `WiFi.begin()` / re-association (and explicitly enable DHCP
+    via `WiFi.config(0,0,0)` when `sta_static_ip == 0`), then re-apply `applyRateAndPowerLive()` only
+    after `WL_CONNECTED` so 802.11 Probe/Auth/Assoc/EAPOL handshakes never get stuck on forced HT MCS
+    or high OFDM rates. Tuned runtime STA disconnect timeout to `25 s` (with `WiFi.begin()` retries
+    every `8 s`, keeping boot timeout at `20 s`) so Fallback SoftAP remains quickly reachable while
+    reliable periodic scanning (`10 s`, capped at `20 s`) automatically catches returning APs/Hotspots.
+  - **Fixed Fallback AP -> STA Recovery Lockout & Socket Rebind (`esp_firmware/src/main.cpp`):**
+    Initialized `lastFallbackProbe` cleanly at boot, added an `80 ms` settle after `WiFi.enableSTA(true)`
+    before `WiFi.scanNetworks(true)` (with fixed-rate cleared during scan), capped fallback probe backoff
+    at `20 s` (instead of `120 s` lockout), and added `rebindNetworkServers()` so `dataUDP`, `discoveryUDP`,
+    and QoS cleanly rebind after every runtime AP <-> STA transition.
+  - **Replaced Slow PowerShell Discovery With Native Win32 `GetAdaptersAddresses` (`bridge/core/esp_control.py`,
+    `bridge/bridge_engine.py`):** Replaced `powershell.exe Get-NetIPAddress` (`1.2-3.5 s`, timed out at
+    `2.5 s` and cached a broken list missing `192.168.137.255` for 10 s) with native Win32
+    `iphlpapi.dll` `GetAdaptersAddresses` (`< 20 ms`, 2 s TTL). `discover_esp()` now binds one UDP
+    socket per active local IPv4 interface (fixing multi-homed Windows broadcast routing on PC Mobile
+    Hotspot + Ethernet/VMware), sends a 2nd broadcast burst at `+160 ms` (compensating for zero MAC
+    retries on 802.11 broadcasts), and retries auto-discovery in `BridgeEngine` (`test_b34`, 52/52 tests).
+
 [v7.0.1] - 2026-12-21
 - Stability, Latency & Exit-Teardown Patch (`scripts/wifi_tuning_mode.ps1`, `bridge/bridge_engine.py`,
   `bridge/main_gui.py`, `bridge/gui/settings_window.py`, `tests/test_ultimate_bridge_suite.py`):

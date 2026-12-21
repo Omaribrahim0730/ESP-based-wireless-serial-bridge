@@ -4232,6 +4232,78 @@ class TestUltimateBridgeSuite(unittest.TestCase):
                 pass
             logger.handlers = orig_handlers
 
+    def test_b34_sta_assoc_rate_clear_fallback_recovery_and_fast_win32_discovery(self):
+        """Verify ESP STA timeout/recovery fixes and fast native Win32 multi-interface discovery:
+        1. initWiFi() clears fixed-rate lock BEFORE WiFi.begin() and re-applies rate ONLY after WL_CONNECTED.
+        2. Fallback recovery settles after WiFi.enableSTA(true), rebinds UDP servers, and caps backoff at 20 s.
+        3. get_broadcast_targets() uses native Win32 GetAdaptersAddresses (< 200 ms, no PowerShell) and
+           includes 192.168.137.255 & 192.168.4.255.
+        4. discover_esp() receives +ESP_BRIDGE replies across its per-interface select() loop.
+        """
+        # 1 & 2. Verify ESP firmware STA association & fallback recovery invariants
+        fw_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "esp_firmware", "src", "main.cpp"))
+        fw_src = open(fw_path, "r", encoding="utf-8").read()
+        init_idx = fw_src.find("bool initWiFi()")
+        self.assertGreater(init_idx, 0)
+        init_body = fw_src[init_idx:init_idx + 3500]
+        clear_pos = init_body.find("clearFixedRateForAssoc()")
+        begin_pos = init_body.find("WiFi.begin(bridgeCfg.sta_ssid")
+        reapply_pos = init_body.find("applyRateAndPowerLive()")
+        self.assertGreater(clear_pos, 0, "initWiFi must clear fixed-rate lock before STA association")
+        self.assertGreater(begin_pos, clear_pos, "clearFixedRateForAssoc() must run BEFORE WiFi.begin()")
+        self.assertGreater(reapply_pos, begin_pos, "applyRateAndPowerLive() must run AFTER WL_CONNECTED")
+        self.assertIn("rebindNetworkServers()", fw_src, "Runtime AP<->STA transitions must rebind UDP servers")
+        self.assertNotIn("fallbackProbeInterval < 120000", fw_src, "Fallback backoff must not lock out for 120 s")
+        self.assertIn("fallbackProbeInterval < 20000", fw_src, "Fallback backoff must be capped at 20 s")
+        self.assertIn("now - staDisconnectStart >= 25000", fw_src, "Runtime STA disconnect timeout must be 25 s")
+
+        # 3. Verify fast Win32 GetAdaptersAddresses broadcast target discovery (zero PowerShell)
+        from core import esp_control
+        esp_control._broadcast_cache['time'] = 0.0
+        esp_control._broadcast_cache['ifaces'] = []
+        t0 = time.perf_counter()
+        targets = esp_control.get_broadcast_targets()
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertLess(elapsed_ms, 500.0, f"Win32 get_broadcast_targets() too slow: {elapsed_ms:.1f} ms")
+        self.assertIn("255.255.255.255", targets)
+        self.assertIn("192.168.4.255", targets)
+        self.assertIn("192.168.137.255", targets)
+
+        # 4. Live local UDP loopback discovery test for multi-socket discover_esp()
+        srv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        srv.bind(("127.0.0.1", 0))
+        port = srv.getsockname()[1]
+        srv.settimeout(1.5)
+        replied = threading.Event()
+
+        def _responder():
+            try:
+                data, addr = srv.recvfrom(256)
+                if b"DISCOVER_ESP_BRIDGE" in data:
+                    srv.sendto(
+                        b"+ESP_BRIDGE:IP=127.0.0.1,MAC=AA:BB:CC:DD:EE:FF,VER=7.0.1,MODE=STA,PHY=11N,POWER=68,PROTO=UDP\r\n",
+                        addr,
+                    )
+                    replied.set()
+            except Exception:
+                pass
+            finally:
+                srv.close()
+
+        th = threading.Thread(target=_responder, daemon=True)
+        th.start()
+        try:
+            with patch.object(esp_control, "DISCOVERY_PORT", port), \
+                 patch.object(esp_control, "_get_local_ipv4_interfaces", return_value=[("127.0.0.1", "127.0.0.1")]), \
+                 patch.object(esp_control, "get_broadcast_targets", return_value=["127.0.0.1"]):
+                found = esp_control.discover_esp(timeout=0.6, stop_on_first=True)
+            self.assertTrue(replied.is_set(), "Discovery responder did not receive probe")
+            self.assertEqual(len(found), 1)
+            self.assertEqual(found[0]["ip"], "127.0.0.1")
+            self.assertEqual(found[0]["mode"], "STA")
+        finally:
+            th.join(timeout=1.0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

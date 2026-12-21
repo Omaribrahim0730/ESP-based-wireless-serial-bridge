@@ -116,12 +116,33 @@ function Get-AnyTetheringManager() {
 }
 
 function Get-HotspotIPv4() {
-    $ips = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object {
-        ($_.IPAddress -like '192.168.137.*') -or
-        ($_.InterfaceAlias -match 'Local Area Connection\*' -and $_.IPAddress -notlike '169.254.*')
-    } | Select-Object -First 1
-    if ($ips -and $ips.IPAddress) { return $ips.IPAddress }
+    try {
+        $nics = [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()
+        foreach ($n in $nics) {
+            $isLoc = ($n.Name -match 'Local Area Connection\*')
+            foreach ($u in $n.GetIPProperties().UnicastAddresses) {
+                if ($u.Address.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
+                    $ipStr = $u.Address.ToString()
+                    if ($ipStr -like '192.168.137.*') { return $ipStr }
+                    if ($isLoc -and $ipStr -notlike '169.254.*' -and $ipStr -ne '127.0.0.1') { return $ipStr }
+                }
+            }
+        }
+    } catch {}
     return $null
+}
+
+function Test-LoopbackActiveFast() {
+    try {
+        $nics = [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()
+        foreach ($n in $nics) {
+            if ($n.Description -match 'KM-TEST Loopback' -and $n.OperationalStatus -eq [System.Net.NetworkInformation.OperationalStatus]::Up) {
+                return $true
+            }
+        }
+        return $false
+    } catch {}
+    return (@(Get-LoopbackPnpDevices | Where-Object { $_.Status -eq 'OK' }).Count -gt 0)
 }
 
 if ($Mode -eq 'Status') {
@@ -143,7 +164,7 @@ if ($Mode -eq 'Status') {
             }
         } catch {}
     }
-    $loopActive = (@(Get-LoopbackPnpDevices | Where-Object { $_.Status -eq 'OK' }).Count -gt 0)
+    $loopActive = Test-LoopbackActiveFast
     $hsIp = Get-HotspotIPv4
     if (-not $hsIp) { $hsIp = '192.168.137.1' }
 
@@ -173,18 +194,35 @@ $ncsiInternetKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\NlaSvc\Parameters\In
 $ncsiFwDnsName = 'WirelessSerialBridge Offline NCSI DNS'
 $ncsiFwHttpName = 'WirelessSerialBridge Offline NCSI HTTP'
 
+function Test-OfflineNcsiFirewallRulesExist() {
+    try {
+        $fwPath = 'HKLM:\SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules'
+        $p = Get-ItemProperty -Path $fwPath -ErrorAction SilentlyContinue
+        if ($p) {
+            foreach ($prop in $p.PSObject.Properties) {
+                if ($prop.Value -is [string] -and $prop.Value.IndexOf('WirelessSerialBridge Offline NCSI', [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                    return $true
+                }
+            }
+            return $false
+        }
+    } catch {}
+    return $true
+}
+
 function Ensure-OfflineNcsiFirewallRules([string]$bindIp = '10.254.254.1') {
     try {
         Remove-OfflineNcsiFirewallRules
-        New-NetFirewallRule -DisplayName $ncsiFwDnsName -Direction Inbound -Action Allow -Protocol UDP -LocalPort 53 -LocalAddress $bindIp -RemoteAddress $bindIp -Profile Any -ErrorAction SilentlyContinue | Out-Null
-        New-NetFirewallRule -DisplayName $ncsiFwHttpName -Direction Inbound -Action Allow -Protocol TCP -LocalPort 80 -LocalAddress $bindIp -RemoteAddress $bindIp -Profile Any -ErrorAction SilentlyContinue | Out-Null
+        netsh advfirewall firewall add rule name="$ncsiFwDnsName" dir=in action=allow protocol=UDP localport=53 localip=$bindIp remoteip=$bindIp profile=any | Out-Null
+        netsh advfirewall firewall add rule name="$ncsiFwHttpName" dir=in action=allow protocol=TCP localport=80 localip=$bindIp remoteip=$bindIp profile=any | Out-Null
     } catch {}
 }
 
 function Remove-OfflineNcsiFirewallRules() {
     try {
-        Get-NetFirewallRule -DisplayName $ncsiFwDnsName -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue | Out-Null
-        Get-NetFirewallRule -DisplayName $ncsiFwHttpName -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue | Out-Null
+        if (-not (Test-OfflineNcsiFirewallRulesExist)) { return }
+        netsh advfirewall firewall delete rule name="$ncsiFwDnsName" 2>&1 | Out-Null
+        netsh advfirewall firewall delete rule name="$ncsiFwHttpName" 2>&1 | Out-Null
     } catch {}
 }
 
@@ -515,7 +553,10 @@ namespace Win32Loopback {
     [Win32Loopback.Installer]::InstallLoopback($infPath)
 }
 
-function Disable-LoopbackDevices() {
+function Disable-LoopbackDevices([bool]$forceScan = $true) {
+    if (-not $forceScan -and -not (Test-LoopbackActiveFast)) {
+        return
+    }
     $devs = Get-LoopbackPnpDevices
     foreach ($d in $devs) {
         if ($d.Status -eq 'OK') {
@@ -525,18 +566,42 @@ function Disable-LoopbackDevices() {
 }
 
 function Get-PrimaryWifiIface() {
-    $netAdapter = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
-        ($_.PhysicalMediaType -match '802\.11|Wireless|Native 802\.11' -or $_.InterfaceDescription -match 'Wi-Fi|Wireless|802\.11|WLAN|Centrino|Killer') -and
-        ($_.InterfaceDescription -notmatch 'Virtual|Direct|VPN|VMware|VirtualBox|Hyper-V|Bluetooth|Loopback')
-    } | Select-Object -First 1
-    if ($netAdapter -and $netAdapter.Name) { return $netAdapter.Name }
+    try {
+        $nics = [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | Where-Object {
+            ($_.NetworkInterfaceType -eq [System.Net.NetworkInformation.NetworkInterfaceType]::Wireless80211 -or
+             $_.Description -match 'Wi-Fi|Wireless|802\.11|WLAN|Centrino|Killer') -and
+            ($_.Description -notmatch 'Virtual|Direct|VPN|VMware|VirtualBox|Hyper-V|Bluetooth|Loopback')
+        } | Sort-Object -Property @{Expression = { if ($_.OperationalStatus -eq [System.Net.NetworkInformation.OperationalStatus]::Up) { 0 } else { 1 } }}
+        $first = $nics | Select-Object -First 1
+        if ($first -and $first.Name) { return $first.Name }
+    } catch {}
     $ifLine = (netsh wlan show interfaces) | Where-Object { $_ -match '^\s+(Name|Interface name)\s*:' } | Select-Object -First 1
     if ($ifLine) { return ($ifLine -split ':', 2)[1].Trim() }
     return $null
 }
 
+function Ensure-HotspotWifiPrereqs() {
+    $wifiIface = Get-PrimaryWifiIface
+    if ($wifiIface) {
+        netsh wlan set autoconfig enabled=yes interface="$wifiIface" | Out-Null
+    }
+    Get-PnpDevice -Class Net -FriendlyName '*Wi-Fi Direct Virtual Adapter*' -PresentOnly -ErrorAction SilentlyContinue | Where-Object {
+        $_.Status -ne 'OK'
+    } | ForEach-Object {
+        Enable-PnpDevice -InstanceId $_.InstanceId -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
+    }
+}
+
 if ($Mode -eq 'Enable') {
     $existingState = Load-HotspotState
+    $wb = $null
+    $wbActive = $false
+    if (Test-Path $WifiBackupFile) {
+        try {
+            $wb = Get-Content $WifiBackupFile -Raw | ConvertFrom-Json
+            if ($wb -and $wb.Active -eq $true) { $wbActive = $true }
+        } catch {}
+    }
     $icssvcCur = Get-ItemProperty $icssvcSettingsKey -ErrorAction SilentlyContinue
     $ncsiCur = Get-ItemProperty $ncsiInternetKey -ErrorAction SilentlyContinue
     $origPeerlessExists = if ($existingState -and $existingState.Active -and ($null -ne $existingState.OrigPeerlessExists)) {
@@ -551,13 +616,19 @@ if ($Mode -eq 'Enable') {
     } else {
         1
     }
+    # Order B safety: if Low-Latency Wi-Fi is already active, inherit its pre-tuning NCSI backup value
+    # so offline *MSLOOP cleanup never snapshots Low-Latency's temporary 0 as the original Windows default.
     $origNcsiProbingExists = if ($existingState -and $existingState.Active -and ($null -ne $existingState.OrigNcsiProbingExists)) {
         [bool]$existingState.OrigNcsiProbingExists
+    } elseif ($wbActive -and ($null -ne $wb.NcsiEnableActiveProbing)) {
+        $true
     } else {
         ($null -ne $ncsiCur -and $null -ne $ncsiCur.EnableActiveProbing)
     }
     $origNcsiProbingVal = if ($existingState -and $existingState.Active -and ($null -ne $existingState.OrigNcsiProbingValue)) {
         [int]$existingState.OrigNcsiProbingValue
+    } elseif ($wbActive -and ($null -ne $wb.NcsiEnableActiveProbing)) {
+        [int]$wb.NcsiEnableActiveProbing
     } elseif ($origNcsiProbingExists) {
         [int]$ncsiCur.EnableActiveProbing
     } else {
@@ -579,29 +650,44 @@ if ($Mode -eq 'Enable') {
     Save-HotspotState $stateObj
 
     # Order B coexistence: ensure Wi-Fi Direct virtual adapters & WlanSvc autoconfig are enabled
-    $wifiIface = Get-PrimaryWifiIface
-    if ($wifiIface) {
-        netsh wlan set autoconfig enabled=yes interface="$wifiIface" | Out-Null
-    }
-    Get-PnpDevice -Class Net -ErrorAction SilentlyContinue | Where-Object {
-        $_.FriendlyName -match 'Wi-Fi Direct Virtual Adapter' -and $_.Status -ne 'OK'
-    } | ForEach-Object {
-        Enable-PnpDevice -InstanceId $_.InstanceId -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
-    }
-
-    if (Test-Path $WifiBackupFile) {
-        try {
-            $wb = Get-Content $WifiBackupFile -Raw | ConvertFrom-Json
-            if ($wb.Active -eq $true -and $wb.OptionResults) {
+    # Fast path: only touch autoconfig/PnP WFD when Low-Latency Wi-Fi is active (or disabled them);
+    # StartTetheringAsync also retries once with full Ensure-HotspotWifiPrereqs if it ever fails.
+    $prereqsRan = $false
+    if ($wbActive) {
+        $wfdVal = if ($wb.OptionResults -and $wb.OptionResults.PSObject.Properties['wifi_direct']) { [string]$wb.OptionResults.wifi_direct } else { '' }
+        $autoVal = if ($wb.OptionResults -and $wb.OptionResults.PSObject.Properties['wlan_autoconfig_lock']) { [string]$wb.OptionResults.wlan_autoconfig_lock } else { '' }
+        if ($autoVal -ne 'Protected (Hotspot)') {
+            $wifiIface = Get-PrimaryWifiIface
+            if ($wifiIface) {
+                netsh wlan set autoconfig enabled=yes interface="$wifiIface" | Out-Null
+            }
+        }
+        if ($wfdVal -ne 'Protected (Hotspot)' -and $wfdVal -ne 'Skipped (OFF)' -and $wfdVal -ne 'Not supported') {
+            Get-PnpDevice -Class Net -FriendlyName '*Wi-Fi Direct Virtual Adapter*' -PresentOnly -ErrorAction SilentlyContinue | Where-Object {
+                $_.Status -ne 'OK'
+            } | ForEach-Object {
+                Enable-PnpDevice -InstanceId $_.InstanceId -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
+            }
+            $prereqsRan = $true
+        }
+        if ($wb.OptionResults -and ($wfdVal -ne 'Protected (Hotspot)' -or $autoVal -ne 'Protected (Hotspot)')) {
+            try {
                 $wb.OptionResults | Add-Member -NotePropertyName 'wifi_direct' -NotePropertyValue 'Protected (Hotspot)' -Force
                 $wb.OptionResults | Add-Member -NotePropertyName 'wlan_autoconfig_lock' -NotePropertyValue 'Protected (Hotspot)' -Force
                 $wb | ConvertTo-Json -Depth 6 | Set-Content -Path $WifiBackupFile -Encoding UTF8
-            }
-        } catch {}
+            } catch {}
+        }
     }
 
-    # 1. Turn Wi-Fi radio ON automatically if currently OFF
+    # 1. Wait briefly for Wi-Fi radio registration (in case adapter just restarted) and turn ON if OFF
     $wifiRadio = Get-WifiRadio
+    if (-not $wifiRadio) {
+        for ($rw = 0; $rw -lt 24; $rw++) {
+            Start-Sleep -Milliseconds 250
+            $wifiRadio = Get-WifiRadio
+            if ($wifiRadio) { break }
+        }
+    }
     if (-not $wifiRadio) {
         Fail-HotspotEnable $stateObj "No Windows Wi-Fi radio found on this device." $false
     }
@@ -712,7 +798,7 @@ if ($Mode -eq 'Enable') {
             Clear-DnsClientCache -ErrorAction SilentlyContinue
 
             $targetGuid = [Guid]$loopAdapter.InterfaceGuid
-            for ($attempt = 0; $attempt -lt 25; $attempt++) {
+            for ($attempt = 0; $attempt -lt 65; $attempt++) {
                 $profs = [Windows.Networking.Connectivity.NetworkInformation]::GetConnectionProfiles()
                 $cand = $profs | Where-Object {
                     $_.NetworkAdapter -and ([Guid]$_.NetworkAdapter.NetworkAdapterId -eq $targetGuid)
@@ -724,15 +810,15 @@ if ($Mode -eq 'Enable') {
                         break
                     }
                 }
-                if ($attempt -eq 6 -or $attempt -eq 14) {
+                if ($attempt -eq 15 -or $attempt -eq 35) {
                     # Force a genuine Windows 10 NlaSvc re-probe by toggling the default gateway route while responder stays bound
                     Clear-DnsClientCache -ErrorAction SilentlyContinue
                     Get-NetRoute -InterfaceIndex $ifIdx -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue |
                         Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue
-                    Start-Sleep -Milliseconds 250
+                    Start-Sleep -Milliseconds 150
                     New-NetRoute -InterfaceIndex $ifIdx -DestinationPrefix '0.0.0.0/0' -NextHop '10.254.254.2' -RouteMetric 9999 -ErrorAction SilentlyContinue | Out-Null
                 }
-                Start-Sleep -Milliseconds 400
+                Start-Sleep -Milliseconds 150
             }
             if ($script:NcsiServer -and $targetProf -and ($targetProf.GetNetworkConnectivityLevel() -ne 'InternetAccess')) {
                 Write-Host "[Hotspot] NCSI probe status: Level=$($targetProf.GetNetworkConnectivityLevel()) DNSBound=$($script:NcsiServer.DnsBound) HTTPBound=$($script:NcsiServer.HttpBound) DNSHits=$($script:NcsiServer.DnsHits) HTTPHits=$($script:NcsiServer.HttpHits) $($script:NcsiServer.LastBindError)" -ForegroundColor Yellow
@@ -794,7 +880,33 @@ if ($Mode -eq 'Enable') {
         }
 
         if ($tm.TetheringOperationalState -ne 'On') {
-            $opRes = Await-WinRTOp ($tm.StartTetheringAsync()) ([Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult]) 20000
+            $opRes = $null
+            for ($startTry = 0; $startTry -lt 5; $startTry++) {
+                $opRes = Await-WinRTOp ($tm.StartTetheringAsync()) ([Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult]) 25000
+                if ($opRes -and ($opRes.Status -eq 'Success' -or $tm.TetheringOperationalState -eq 'On')) {
+                    break
+                }
+                if ($startTry -ge 4) { break }
+                # Safety fallback: if Wi-Fi radio/uCode is still waking up after an adapter reload (WiFiDeviceOff)
+                # or autoconfig/WFD was disabled externally, settle + ensure prerequisites + refresh manager and retry.
+                if (-not $prereqsRan) {
+                    Ensure-HotspotWifiPrereqs
+                    $prereqsRan = $true
+                }
+                $settleMs = if ($opRes -and $opRes.Status -eq 'WiFiDeviceOff') { 2500 } else { 1000 }
+                if ($opRes -and $opRes.Status -eq 'WiFiDeviceOff') {
+                    for ($rw = 0; $rw -lt 15; $rw++) {
+                        $rNow = Get-WifiRadio
+                        if ($rNow -and $rNow.State -eq 'On') { break }
+                        Start-Sleep -Milliseconds 250
+                    }
+                }
+                Start-Sleep -Milliseconds $settleMs
+                try {
+                    $tmFresh = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager]::CreateFromConnectionProfile($targetProf)
+                    if ($tmFresh) { $tm = $tmFresh }
+                } catch {}
+            }
             if (-not $opRes -or ($opRes.Status -ne 'Success' -and $tm.TetheringOperationalState -ne 'On')) {
                 $errDetail = if ($opRes) { "$($opRes.Status) $($opRes.AdditionalErrorMessage)".Trim() } else { "Timed out waiting for Mobile Hotspot to start" }
                 if ($script:NcsiServer) {
@@ -811,10 +923,10 @@ if ($Mode -eq 'Enable') {
 
     $finalCfg = $tm.GetCurrentAccessPointConfiguration()
     $hsIp = '192.168.137.1'
-    for ($i = 0; $i -lt 8; $i++) {
-        Start-Sleep -Milliseconds 350
+    for ($i = 0; $i -lt 16; $i++) {
         $ipCand = Get-HotspotIPv4
         if ($ipCand) { $hsIp = $ipCand; break }
+        Start-Sleep -Milliseconds 150
     }
 
     $stateObj.Active = $true
@@ -832,15 +944,24 @@ else {
     # Disable Mode: stop Mobile Hotspot, disable *MSLOOP adapter, remove NCSI firewall rules, restore settings
     $prevState = Load-HotspotState
     $tm = Get-AnyTetheringManager
+    if ($tm -and $tm.TetheringOperationalState -eq 'InTransition') {
+        for ($tw = 0; $tw -lt 14; $tw++) {
+            Start-Sleep -Milliseconds 150
+            if ($tm.TetheringOperationalState -ne 'InTransition') { break }
+        }
+    }
     if ($tm -and $tm.TetheringOperationalState -ne 'Off') {
         try {
             $null = Await-WinRTOp ($tm.StopTetheringAsync()) ([Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult]) 15000
         } catch {}
     }
 
-    Disable-LoopbackDevices
+    $forceLoopScan = [bool]($prevState -and $prevState.LoopbackTouched -eq $true)
+    Disable-LoopbackDevices $forceLoopScan
     Remove-OfflineNcsiFirewallRules
-    Restore-NcsiActiveProbing $prevState
+    if ($forceLoopScan) {
+        Restore-NcsiActiveProbing $prevState
+    }
     Restore-PeerlessTimeout $prevState
 
     if ($prevState) {
