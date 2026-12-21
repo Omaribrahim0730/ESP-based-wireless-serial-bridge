@@ -655,12 +655,11 @@ if ($Mode -eq 'Enable') {
     $prereqsRan = $false
     if ($wbActive) {
         $wfdVal = if ($wb.OptionResults -and $wb.OptionResults.PSObject.Properties['wifi_direct']) { [string]$wb.OptionResults.wifi_direct } else { '' }
-        $autoVal = if ($wb.OptionResults -and $wb.OptionResults.PSObject.Properties['wlan_autoconfig_lock']) { [string]$wb.OptionResults.wlan_autoconfig_lock } else { '' }
-        if ($autoVal -ne 'Protected (Hotspot)') {
-            $wifiIface = Get-PrimaryWifiIface
-            if ($wifiIface) {
-                netsh wlan set autoconfig enabled=yes interface="$wifiIface" | Out-Null
-            }
+        # Windows requires autoconfig=yes in order to START Mobile Hotspot; temporarily unlock now,
+        # then re-lock autoconfig=no right after StartTetheringAsync succeeds to stop 60s scans.
+        $wifiIface = Get-PrimaryWifiIface
+        if ($wifiIface) {
+            netsh wlan set autoconfig enabled=yes interface="$wifiIface" | Out-Null
         }
         if ($wfdVal -ne 'Protected (Hotspot)' -and $wfdVal -ne 'Skipped (OFF)' -and $wfdVal -ne 'Not supported') {
             Get-PnpDevice -Class Net -FriendlyName '*Wi-Fi Direct Virtual Adapter*' -PresentOnly -ErrorAction SilentlyContinue | Where-Object {
@@ -670,10 +669,9 @@ if ($Mode -eq 'Enable') {
             }
             $prereqsRan = $true
         }
-        if ($wb.OptionResults -and ($wfdVal -ne 'Protected (Hotspot)' -or $autoVal -ne 'Protected (Hotspot)')) {
+        if ($wb.OptionResults -and $wfdVal -ne 'Protected (Hotspot)') {
             try {
                 $wb.OptionResults | Add-Member -NotePropertyName 'wifi_direct' -NotePropertyValue 'Protected (Hotspot)' -Force
-                $wb.OptionResults | Add-Member -NotePropertyName 'wlan_autoconfig_lock' -NotePropertyValue 'Protected (Hotspot)' -Force
                 $wb | ConvertTo-Json -Depth 6 | Set-Content -Path $WifiBackupFile -Encoding UTF8
             } catch {}
         }
@@ -935,6 +933,45 @@ if ($Mode -eq 'Enable') {
     $stateObj.LastError = ''
     Save-HotspotState $stateObj
 
+    # Order B post-Hotspot lock: if Low-Latency Wi-Fi Mode is active, lock autoconfig=no now
+    # that Hotspot is running (stops 60s WlanSvc scans) and disable WFD virtual adapter sleep.
+    if ($wbActive) {
+        $wbPost = $wb
+        try {
+            if (Test-Path $WifiBackupFile) { $wbPost = Get-Content $WifiBackupFile -Raw | ConvertFrom-Json }
+        } catch {}
+        $disabledOpts = @()
+        if ($wbPost -and $wbPost.DisabledOptions) { $disabledOpts = @($wbPost.DisabledOptions) }
+        if ($disabledOpts -notcontains 'wlan_autoconfig_lock') {
+            $wifiIfacePost = Get-PrimaryWifiIface
+            if ($wifiIfacePost) {
+                netsh wlan set autoconfig enabled=no interface="$wifiIfacePost" | Out-Null
+            }
+            try {
+                if ($wbPost -and $wbPost.OptionResults) {
+                    $wbPost.OptionResults | Add-Member -NotePropertyName 'wlan_autoconfig_lock' -NotePropertyValue 'Applied' -Force
+                    $wbPost | ConvertTo-Json -Depth 6 | Set-Content -Path $WifiBackupFile -Encoding UTF8
+                }
+            } catch {}
+        }
+        if ($disabledOpts -notcontains 'power_plan_aspm') {
+            try {
+                $wfdAds = @(Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceDescription -match 'Wi-Fi Direct Virtual Adapter' })
+                if ($wfdAds.Count -gt 0) {
+                    $wfdGuids = @($wfdAds | ForEach-Object { $_.InterfaceGuid })
+                    Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}' -ErrorAction SilentlyContinue | ForEach-Object {
+                        try {
+                            $pObj = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue
+                            if ($pObj -and ($wfdGuids -contains $pObj.NetCfgInstanceId) -and ($pObj.PnPCapabilities -ne 24)) {
+                                Set-ItemProperty -Path $_.PSPath -Name 'PnPCapabilities' -Value 24 -Type DWord -ErrorAction SilentlyContinue
+                            }
+                        } catch {}
+                    }
+                }
+            } catch {}
+        }
+    }
+
     Write-Host "HOTSPOT_IP: $hsIp"
     Write-Host "HOTSPOT_SSID: $($stateObj.Ssid)"
     Write-Host "FINAL_STATE: ACTIVE" -ForegroundColor Green
@@ -943,6 +980,20 @@ if ($Mode -eq 'Enable') {
 else {
     # Disable Mode: stop Mobile Hotspot, disable *MSLOOP adapter, remove NCSI firewall rules, restore settings
     $prevState = Load-HotspotState
+    # Never leave a disconnected Wi-Fi STA interface stuck with autoconfig=no after Hotspot shuts down
+    try {
+        $wifiIfaceDis = Get-PrimaryWifiIface
+        if ($wifiIfaceDis) {
+            $wbDis = $null
+            if (Test-Path $WifiBackupFile) {
+                try { $wbDis = Get-Content $WifiBackupFile -Raw | ConvertFrom-Json } catch {}
+            }
+            $staConnected = ((netsh wlan show interfaces) -join "`n") -match 'State\s*:\s*connected'
+            if (-not ($wbDis -and $wbDis.Active -eq $true) -or -not $staConnected) {
+                netsh wlan set autoconfig enabled=yes interface="$wifiIfaceDis" | Out-Null
+            }
+        }
+    } catch {}
     $tm = Get-AnyTetheringManager
     if ($tm -and $tm.TetheringOperationalState -eq 'InTransition') {
         for ($tw = 0; $tw -lt 14; $tw++) {

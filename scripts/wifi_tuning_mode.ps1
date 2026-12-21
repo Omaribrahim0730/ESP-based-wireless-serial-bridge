@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     Generic Multi-Vendor Low-Latency Wi-Fi Lockdown ("Tuning Mode") for Wireless Serial Bridge.
     Works across Windows 10/11 laptops (Intel, Realtek, Qualcomm/Atheros, MediaTek, Broadcom).
@@ -631,10 +631,6 @@ if ($Mode -eq 'UnlockScan') {
         Write-Host "SCAN_LOCK: SKIPPED (Low-Latency Wi-Fi is OFF)" -ForegroundColor DarkGray
         exit 0
     }
-    if (Test-HotspotActiveForScan $BackupFile) {
-        Write-Host "SCAN_LOCK: SKIPPED (PC Mobile Hotspot is active)" -ForegroundColor Cyan
-        exit 0
-    }
     Step "Temporarily unlock Wi-Fi scanning (autoconfig enabled=yes) on '$iface' while keeping Low-Latency driver/power tweaks active" {
         netsh wlan set autoconfig enabled=yes interface="$iface" | Out-Null
     }
@@ -651,10 +647,7 @@ if ($Mode -eq 'LockScan') {
         Write-Host "SCAN_LOCK: SKIPPED (Low-Latency Wi-Fi is OFF)" -ForegroundColor DarkGray
         exit 0
     }
-    if (Test-HotspotActiveForScan $BackupFile) {
-        Write-Host "SCAN_LOCK: SKIPPED (Protected by PC Mobile Hotspot)" -ForegroundColor Cyan
-        exit 0
-    }
+    $isHsActive = Test-HotspotActiveForScan $BackupFile
     $curConn = Get-WlanConnectionInfo $iface
     $lockSsid = if ($curConn.Ssid) { $curConn.Ssid } else { $Ssid }
     $lockProf = if ($curConn.Profile) { $curConn.Profile } else { $lockSsid }
@@ -677,7 +670,8 @@ if ($Mode -eq 'LockScan') {
         Step "Re-lock Wi-Fi scanning (autoconfig enabled=no) on '$iface'" {
             netsh wlan set autoconfig enabled=no interface="$iface" | Out-Null
         }
-        Write-Host "SCAN_LOCK: LOCKED ($iface | SSID=$lockSsid)" -ForegroundColor Green
+        $lockLabel = if ($isHsActive -and -not $lockSsid) { 'PC Mobile Hotspot' } else { $lockSsid }
+        Write-Host "SCAN_LOCK: LOCKED ($iface | SSID=$lockLabel)" -ForegroundColor Green
     } else {
         Write-Host "SCAN_LOCK: SKIPPED ($iface | wlan_autoconfig_lock disabled)" -ForegroundColor DarkGray
     }
@@ -858,6 +852,27 @@ if ($Mode -eq 'Apply') {
         $mmcssProps = Get-ItemProperty $mmcssKey -ErrorAction SilentlyContinue
         $wlanPwr = Get-PowerCfgIndices '19cbb8fa-5279-450e-9fac-8a3d5fedd0c1' '12bbebe6-58d6-4636-95bb-3217ef867c1a' 0 2
         $aspmPwr = Get-PowerCfgIndices '501a4d13-42af-4429-9fd1-a8218c268e20' 'ee12f906-d277-404b-b6da-e5fa1a576df5' 1 2
+        $origPcf = try { (Get-NetOffloadGlobalSetting -ErrorAction SilentlyContinue).PacketCoalescingFilter.ToString() } catch { 'Enabled' }
+        $wfdPowerSnap = @{}
+        if ($existingBackup -and $existingBackup.Active -and $existingBackup.WfdPowerSnapshot) {
+            foreach ($wp in $existingBackup.WfdPowerSnapshot.PSObject.Properties) {
+                $wfdPowerSnap[$wp.Name] = $wp.Value
+            }
+        } else {
+            $wfdAdapters = @(Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceDescription -match 'Wi-Fi Direct Virtual Adapter' })
+            if ($wfdAdapters.Count -gt 0) {
+                $wfdGuids = @($wfdAdapters | ForEach-Object { $_.InterfaceGuid })
+                Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}' -ErrorAction SilentlyContinue | ForEach-Object {
+                    try {
+                        $pObj = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue
+                        if ($pObj -and ($wfdGuids -contains $pObj.NetCfgInstanceId)) {
+                            $hasPnp = ($null -ne $pObj.PnPCapabilities)
+                            $wfdPowerSnap[$_.PSPath] = @{ Exists = $hasPnp; Value = $(if ($hasPnp) { [int]$pObj.PnPCapabilities } else { $null }) }
+                        }
+                    } catch {}
+                }
+            }
+        }
 
         $backupData = @{
             Active                   = $true
@@ -869,6 +884,8 @@ if ($Mode -eq 'Apply') {
             OriginalConnectionMode   = $origConnMode
             Registry                 = $regSnapshot
             Bindings                 = $bindingsSnapshot
+            PacketCoalescingFilter   = if ($existingBackup -and $existingBackup.Active -and $existingBackup.PacketCoalescingFilter) { [string]$existingBackup.PacketCoalescingFilter } else { $origPcf }
+            WfdPowerSnapshot         = $wfdPowerSnap
             LfsvcRunning             = if ($existingBackup -and $existingBackup.Active) { [bool]$existingBackup.LfsvcRunning } elseif ($lfSvcObj) { $lfSvcObj.Status -eq 'Running' } else { $false }
             LfsvcStartType           = if ($existingBackup -and $existingBackup.Active -and $existingBackup.LfsvcStartType) { [string]$existingBackup.LfsvcStartType } elseif ($lfSvcObj) { [string]$lfSvcObj.StartType } else { 'Manual' }
             WcncsvcRunning           = if ($existingBackup -and $existingBackup.Active) { [bool]$existingBackup.WcncsvcRunning } elseif ($wcnSvcObj) { $wcnSvcObj.Status -eq 'Running' } else { $false }
@@ -1036,6 +1053,15 @@ if ($Mode -eq 'Apply') {
                 }
             }
         }
+        try {
+            $curPcf = (Get-NetOffloadGlobalSetting -ErrorAction SilentlyContinue).PacketCoalescingFilter.ToString()
+            if ($curPcf -ne 'Disabled') {
+                Set-NetOffloadGlobalSetting -PacketCoalescingFilter Disabled -ErrorAction SilentlyContinue
+                $stList += 'Applied'
+            } else {
+                $stList += 'Already set'
+            }
+        } catch {}
         Set-OptResult 'packet_coalescing' (Merge-OptStatus $stList)
     } else {
         Write-Host "  [SKIP] Packet Coalescing & RSC (disabled by user)" -ForegroundColor DarkGray
@@ -1205,6 +1231,21 @@ if ($Mode -eq 'Apply') {
                 Set-ItemProperty -Path $regPath -Name 'PnPCapabilities' -Value 24 -Type DWord -ErrorAction SilentlyContinue
                 $script:needsAdapterRestart = $true
             }
+            # Also disable AllowComputerToTurnOffDevice (PnPCapabilities=24) on Wi-Fi Direct virtual Hotspot adapters
+            try {
+                $wfdAds = @(Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceDescription -match 'Wi-Fi Direct Virtual Adapter' })
+                if ($wfdAds.Count -gt 0) {
+                    $wfdGuids = @($wfdAds | ForEach-Object { $_.InterfaceGuid })
+                    Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}' -ErrorAction SilentlyContinue | ForEach-Object {
+                        try {
+                            $pObj = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue
+                            if ($pObj -and ($wfdGuids -contains $pObj.NetCfgInstanceId) -and ($pObj.PnPCapabilities -ne 24)) {
+                                Set-ItemProperty -Path $_.PSPath -Name 'PnPCapabilities' -Value 24 -Type DWord -ErrorAction SilentlyContinue
+                            }
+                        } catch {}
+                    }
+                }
+            } catch {}
         }
         Set-OptResult 'power_plan_aspm' $(if ($pwrChanged) { 'Applied' } else { 'Already set' })
     } else {
@@ -1324,8 +1365,17 @@ if ($Mode -eq 'Apply') {
                 }
             }
         }
-        Write-Host "  [PROTECT] WLAN AutoConfig kept enabled for PC Mobile Hotspot" -ForegroundColor Cyan
-        Set-OptResult 'wlan_autoconfig_lock' 'Protected (Hotspot)'
+        # Now that PC Mobile Hotspot is already UP, lock autoconfig=no on the STA interface
+        # to eliminate 60-second Windows WlanSvc background scans (verified safe while Hotspot runs).
+        if (Test-OptEnabled 'wlan_autoconfig_lock') {
+            Step "Lock '$iface' background scanning post-Hotspot (netsh wlan set autoconfig enabled=no)" {
+                netsh wlan set autoconfig enabled=no interface="$iface" | Out-Null
+            }
+            Set-OptResult 'wlan_autoconfig_lock' 'Applied'
+        } else {
+            Write-Host "  [SKIP] Lock WLAN AutoConfig background scans (disabled by user)" -ForegroundColor DarkGray
+            Set-OptResult 'wlan_autoconfig_lock' 'Skipped (OFF)'
+        }
     } elseif (Test-OptEnabled 'wlan_autoconfig_lock') {
         Step "Lock '$iface' onto '$targetSsid' (netsh wlan set autoconfig enabled=no)" {
             netsh wlan set autoconfig enabled=no interface="$iface" | Out-Null
@@ -1518,13 +1568,28 @@ else {
         powercfg /setactive SCHEME_CURRENT
     }
 
-    Step "Restore NCSI active probing & MMCSS network throttling defaults" {
+    Step "Restore NCSI active probing, PacketCoalescingFilter & MMCSS network throttling defaults" {
         $ncsiVal = if ($backup -and $null -ne $backup.NcsiEnableActiveProbing) { [int]$backup.NcsiEnableActiveProbing } else { 1 }
         $thrVal = if ($backup -and $null -ne $backup.NetworkThrottlingIndex) { $backup.NetworkThrottlingIndex } else { 10 }
         $rspVal = if ($backup -and $null -ne $backup.SystemResponsiveness) { [int]$backup.SystemResponsiveness } else { 20 }
+        $pcfVal = if ($backup -and $backup.PacketCoalescingFilter) { [string]$backup.PacketCoalescingFilter } else { 'Enabled' }
         Set-ItemProperty -Path $ncsiKey -Name 'EnableActiveProbing' -Value $ncsiVal -Type DWord -ErrorAction SilentlyContinue
         Set-ItemProperty -Path $mmcssKey -Name 'NetworkThrottlingIndex' -Value $thrVal -Type DWord -ErrorAction SilentlyContinue
         Set-ItemProperty -Path $mmcssKey -Name 'SystemResponsiveness' -Value $rspVal -Type DWord -ErrorAction SilentlyContinue
+        try { Set-NetOffloadGlobalSetting -PacketCoalescingFilter $pcfVal -ErrorAction SilentlyContinue } catch {}
+        if ($backup -and $backup.WfdPowerSnapshot) {
+            foreach ($wp in $backup.WfdPowerSnapshot.PSObject.Properties) {
+                $wPath = $wp.Name
+                $wEntry = $wp.Value
+                if (Test-Path $wPath) {
+                    if ($wEntry.Exists -and $null -ne $wEntry.Value) {
+                        Set-ItemProperty -Path $wPath -Name 'PnPCapabilities' -Value ([int]$wEntry.Value) -Type DWord -ErrorAction SilentlyContinue
+                    } else {
+                        Remove-ItemProperty -Path $wPath -Name 'PnPCapabilities' -ErrorAction SilentlyContinue
+                    }
+                }
+            }
+        }
     }
 
     $restoreProfile = if ($backup -and $backup.ConnectedProfile) { $backup.ConnectedProfile } elseif ($Ssid) { $Ssid } elseif ($backup -and $backup.ConnectedSsid) { $backup.ConnectedSsid } else { '' }

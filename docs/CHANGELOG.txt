@@ -5,6 +5,40 @@ Format: Newest changes at the top. EVERY code, firmware, script, or config
 change MUST be logged here briefly — even when VERSION is not bumped.
 ================================================================================
 
+[v7.0.4] - 2026-12-21
+- Telemetry Blind-Spot Fixes (`bridge/bridge_engine.py`, `bridge/config.py`, `tests/test_ultimate_bridge_suite.py`):
+  - **Late/Duplicate ESP-ARQ Accounting (`bridge/bridge_engine.py`):** Counted `diff < 0` (and
+    duplicate buffered out-of-order) `PKT_DATA` retransmissions with `esp_retries > 0` (+1 per
+    received retry, zero double-counting, ignoring `esp_retries == 0` non-ARQ duplicates) so
+    PC-side `ESP-ARQ` matches ESP's real retransmission count instead of reporting `0` when PC
+    `PKT_ACK`s are delayed.
+  - **Continuous-Traffic RF/MAC Telemetry Refresh (`bridge/config.py`, `bridge/bridge_engine.py`):**
+    Added `PING_TELEM_REFRESH_S = 1.0` so `heartbeat_thread` emits a lightweight `PKT_PING` once
+    per second even during uninterrupted bidirectional traffic, keeping `esp_mac_ack_to`,
+    `esp_mac_tx_ok`, `esp_rssi_dbm`, `esp_noise_dbm`, and `esp_vcc_mv` live in forensic logs and GUI.
+  - **PC UDP Socket `IP_TOS = 0x00` Alignment (`bridge/config.py`, `bridge/core/win32_utils.py`):**
+    Replaced legacy `IP_TOS_VOICE` (`0xB8` / `AC_VO`) with `IP_TOS_BEST_EFFORT` (`0x00` / `AC_BE`)
+    in `configure_low_latency_udp_socket()` to match ESP8266 `activeUdpTos = 0x00` and prevent
+    `AC_VO` (`cwMax=7`) backoff collisions on Windows hosts with `DisableUserTOSSetting = 0`.
+- Post-Hotspot Background-Scan Lock, WFD Virtual Adapter Tuning & RF Forensic Warnings
+  (`scripts/wifi_tuning_mode.ps1`, `scripts/pc_hotspot_mode.ps1`, `bridge/bridge_engine.py`,
+  `bridge/gui/telemetry_graph.py`, `tests/test_ultimate_bridge_suite.py`):
+  - **Post-Hotspot `autoconfig=no` Lock (Order A & Order B):** Both scripts now keep `autoconfig=yes`
+    only while starting/stopping Mobile Hotspot, then lock `autoconfig=no` on the primary `Wi-Fi`
+    interface once Hotspot is active (eliminating 60-second Windows `WlanSvc` background scans
+    that pulled the shared radio off-channel for 30-46 ms x 6 beacon periods; safely restored to
+    `autoconfig=yes` on Hotspot or Low-Latency Wi-Fi disable).
+  - **Global `PacketCoalescingFilter` & Wi-Fi Direct Virtual Adapter Power-Save:** Low-Latency Wi-Fi
+    Mode now also disables Windows' global `PacketCoalescingFilter` and sets `PnPCapabilities = 24`
+    (`AllowComputerToTurnOffDevice = Disabled`) on `Microsoft Wi-Fi Direct Virtual Adapter*`
+    instances, snapshotting and restoring both on `-Disable`.
+  - **Real-Time RF/NIC Forensic Warnings (`SCAN`, `RX_FRZ`, `PM_SLP`):** Added packet-signature
+    detectors in `BridgeEngine` (+ latency graph vertical markers & session health counters) that
+    warn automatically on off-channel Wi-Fi scan bursts (`>=3` outbound dwells in 2 s or kernel
+    `WLAN_ACM_ScanComplete`), laptop NIC/NDIS RX freezes (`>=30 ms` hold with `>=4` queued return
+    frames dumped in `<=3.5 ms`), and Wi-Fi power-save / PM sleep wakeups (`>=35 ms` outbound
+    stall after `>=50 ms` idle).
+
 [v7.0.3] - 2026-12-21
 - ESP8266 MAC-Aware ARQ Flaw Fixes & Tighter ESP/PC ARQ Timings (`esp_firmware/src/main.cpp`,
   `bridge/bridge_engine.py`, `tests/test_ultimate_bridge_suite.py`):

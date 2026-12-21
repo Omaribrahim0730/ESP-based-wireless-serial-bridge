@@ -19,7 +19,8 @@ try:
         PURGE_TXCLEAR,
         PURGE_RXCLEAR,
         PURGE_ALL,
-        IP_TOS_VOICE,
+        IP_TOS_BEST_EFFORT,
+    IP_TOS_VOICE,
         SIO_UDP_CONNRESET,
     )
 except ImportError:
@@ -35,7 +36,8 @@ except ImportError:
         PURGE_TXCLEAR,
         PURGE_RXCLEAR,
         PURGE_ALL,
-        IP_TOS_VOICE,
+        IP_TOS_BEST_EFFORT,
+    IP_TOS_VOICE,
         SIO_UDP_CONNRESET,
     )
 
@@ -375,7 +377,7 @@ def purge_comm_all(port_handle) -> bool:
 
 
 def configure_low_latency_udp_socket(sock: socket.socket):
-    """Configure a Windows UDP socket with WMM Voice QoS (DSCP EF) and disable ICMP Port Unreachable resets."""
+    """Configure a Windows UDP socket with AC_BE (IP_TOS=0x00) and disable ICMP Port Unreachable resets."""
     # 1. Disable Windows SIO_UDP_CONNRESET so ICMP unreachable never raises WinError 10054
     try:
         connreset_val = getattr(socket, 'SIO_UDP_CONNRESET', SIO_UDP_CONNRESET)
@@ -383,9 +385,11 @@ def configure_low_latency_udp_socket(sock: socket.socket):
     except Exception:
         pass
 
-    # 2. Set IP_TOS = IP_TOS_VOICE (DSCP EF / 802.11e WMM Voice AC_VO queue) for minimum Wi-Fi contention window
+    # 2. Explicitly use IP_TOS = 0x00 (802.11e AC_BE, matching ESP8266 activeUdpTos = 0x00).
+    #    Avoids WMM AC_VO (0xB8 / DSCP EF) whose tiny cwMax=7 causes backoff collisions under
+    #    congestion on Windows systems with DisableUserTOSSetting=0 enabled.
     try:
-        sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, IP_TOS_VOICE)
+        sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, IP_TOS_BEST_EFFORT)
     except Exception:
         pass
 

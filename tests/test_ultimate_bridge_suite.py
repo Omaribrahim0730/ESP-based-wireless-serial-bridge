@@ -4338,6 +4338,163 @@ class TestUltimateBridgeSuite(unittest.TestCase):
         finally:
             th.join(timeout=1.0)
 
+    def test_b35_esp_arq_dup_accounting_and_active_telem_ping(self):
+        """Telemetry blind-spot fixes:
+        1. Late/duplicate ESP ARQ retransmissions (diff < 0 with esp_retries > 0) MUST
+           increment esp_arq_retries by +1 per retransmission without double-counting,
+           while non-ARQ duplicates (esp_retries == 0) MUST NOT increment it.
+        2. During continuous active bidirectional traffic (idle_time < KEEPALIVE_IDLE_S and
+           since_alive < PING_FORCE_INTERVAL_S), heartbeat_thread MUST still send periodic
+           PKT_PING frames at PING_TELEM_REFRESH_S cadence so ESP RSSI/NF/MAC/VCC counters
+           stay live instead of freezing at 0.
+        """
+        import bridge_engine as be_mod
+
+        def _feed_esp_data(payload: bytes, seq: int, retries: int):
+            pkt = pack_ull(PKT_DATA, seq=seq, ack=0, flags=((retries & 0x07) << 4), payload=payload)
+            self.link.feed_pc_rx_datagram(pkt)
+
+        # 1. Verify ESP-ARQ accounting across diff == 0, diff < 0, and reorder-buffer packets
+        _feed_esp_data(b"A", seq=1, retries=0)
+        self.assertEqual(self.engine.esp_arq_retries, 0)
+
+        # Late ESP retry #1 for already-delivered seq=1 (diff == -1, retries=1) -> +1
+        _feed_esp_data(b"A", seq=1, retries=1)
+        self.assertEqual(self.engine.esp_arq_retries, 1)
+
+        # Late ESP retry #2 for seq=1 (diff == -1, retries=2) -> +1 (total 2, no double count!)
+        _feed_esp_data(b"A", seq=1, retries=2)
+        self.assertEqual(self.engine.esp_arq_retries, 2)
+
+        # Non-ARQ network duplicate (diff == -1, retries=0) -> +0
+        _feed_esp_data(b"A", seq=1, retries=0)
+        self.assertEqual(self.engine.esp_arq_retries, 2)
+
+        # True recovery on seq=2 (original lost, retries=1 arrives at diff == 0) -> +1 (total 3)
+        _feed_esp_data(b"B", seq=2, retries=1)
+        self.assertEqual(self.engine.esp_arq_retries, 3)
+
+        # Subsequent late duplicate of seq=2 (diff == -1, retries=2) -> +1 (total 4, NOT 5!)
+        _feed_esp_data(b"B", seq=2, retries=2)
+        self.assertEqual(self.engine.esp_arq_retries, 4)
+
+        # Out-of-order seq=4 arrives with retries=1 -> +1 (total 5), then repeat retries=2 -> +1 (total 6)
+        _feed_esp_data(b"D", seq=4, retries=1)
+        self.assertEqual(self.engine.esp_arq_retries, 5)
+        _feed_esp_data(b"D", seq=4, retries=2)
+        self.assertEqual(self.engine.esp_arq_retries, 6)
+
+        # 2. Verify heartbeat_thread emits telemetry PKT_PING during continuous active traffic
+        sent_types = []
+        orig_send = self.engine._send_raw_ull_packet
+
+        def _spy_send(pkt_type, *args, **kwargs):
+            sent_types.append(pkt_type)
+            return orig_send(pkt_type, *args, **kwargs)
+
+        stop_hb = threading.Event()
+        with patch.object(be_mod, "PING_TELEM_REFRESH_S", 0.04), \
+             patch.object(be_mod, "KEEPALIVE_IDLE_S", 0.02), \
+             patch.object(be_mod, "PING_FORCE_INTERVAL_S", 5.0), \
+             patch.object(self.engine, "_send_raw_ull_packet", side_effect=_spy_send):
+            t_hb = threading.Thread(
+                target=self.engine.heartbeat_thread,
+                args=(self.link.mock_sock, stop_hb),
+                daemon=True,
+            )
+            t_hb.start()
+            try:
+                # Continuously keep traffic & alive timestamps fresh (< KEEPALIVE_IDLE_S)
+                t_end = time.perf_counter() + 0.16
+                while time.perf_counter() < t_end:
+                    now = time.time()
+                    self.engine._last_traffic_time = now
+                    self.engine._last_alive_time = now
+                    time.sleep(0.005)
+            finally:
+                stop_hb.set()
+                t_hb.join(timeout=1.0)
+
+        ping_count = sum(1 for pt in sent_types if pt == PKT_PING)
+        self.assertGreaterEqual(
+            ping_count, 2,
+            f"Expected >=2 telemetry PKT_PINGs during continuous traffic, got {ping_count}",
+        )
+
+    def test_b36_forensic_scan_rx_freeze_and_pm_warnings(self):
+        """Real-time RF/NIC forensic anomaly warnings:
+        1. Off-channel Wi-Fi scan burst (>=3 outbound TX-stall dwells with esp_dup_delta_ms <= 3ms
+           within 2s) MUST increment health_scan_bursts, record SCAN graph event, and log WARN.
+        2. Laptop NIC/NDIS RX freeze (>=30ms hold with esp_dup_delta_ms >= 8ms and >=4 return
+           packets dumped in <=3.5ms) MUST increment health_rx_freezes, record RX_FRZ, and log WARN.
+        3. Wi-Fi power-save / PM wakeup stall (>=35ms outbound stall after >=50ms idle) MUST
+           increment health_pm_stalls, record PM_SLP, and log WARN.
+        4. PC UDP socket must configure IP_TOS = 0x00 (AC_BE), matching ESP8266 activeUdpTos.
+        """
+        from core.win32_utils import configure_low_latency_udp_socket
+
+        # 0. Verify PC socket IP_TOS = 0x00 (AC_BE)
+        s_chk = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            configure_low_latency_udp_socket(s_chk)
+            self.assertEqual(s_chk.getsockopt(socket.IPPROTO_IP, socket.IP_TOS), 0x00)
+        finally:
+            s_chk.close()
+
+        # Disable quiet-period suppression so warnings emit immediately
+        self.engine._connected.set()
+        self.engine._session_connected_mono = time.monotonic() - 10.0
+        warn_msgs = []
+        orig_warn = self.engine.logger.warning
+        self.engine.logger.warning = lambda msg, *a, **kw: (warn_msgs.append(str(msg)), orig_warn(msg, *a, **kw))
+
+        # 1. Simulate Wi-Fi Power-Save / PM wakeup stall (45ms outbound stall after 120ms idle)
+        now_p = time.perf_counter()
+        self.engine._last_big_stall = {
+            'seq': 10, 't_perf': now_p, 'total_ack_ms': 45.0, 'pc_retries': 3,
+            'idle_before_ms': 120.0, 'rx_burst_count': 0, 'rx_burst_start': now_p,
+            'rx_burst_span_ms': 0.0, 'max_dup_delta_ms': 0.0, 'min_dup_delta_ms': 9999.0,
+            'outbound_classified': False, 'rx_freeze_warned': False,
+        }
+        self.engine._inspect_rx_anomaly(now_p + 0.0004, PKT_ACK, 10, esp_dup_delta_ms=0.6)
+        self.assertEqual(self.engine.health_pm_stalls, 1)
+        self.assertEqual(self.engine.health_rx_freezes, 0)
+        self.assertTrue(any("power-save / PM wakeup" in m for m in warn_msgs), f"Missing PM warning: {warn_msgs}")
+
+        # 2. Simulate Off-Channel Wi-Fi Scan burst (2 more outbound dwells within 2s -> 3 total!)
+        for seq_i in (11, 12):
+            np2 = time.perf_counter()
+            self.engine._last_big_stall = {
+                'seq': seq_i, 't_perf': np2, 'total_ack_ms': 34.0, 'pc_retries': 2,
+                'idle_before_ms': 5.0, 'rx_burst_count': 0, 'rx_burst_start': np2,
+                'rx_burst_span_ms': 0.0, 'max_dup_delta_ms': 0.0, 'min_dup_delta_ms': 9999.0,
+                'outbound_classified': False, 'rx_freeze_warned': False,
+            }
+            self.engine._inspect_rx_anomaly(np2 + 0.0003, PKT_ACK, seq_i, esp_dup_delta_ms=0.5)
+        self.assertEqual(self.engine.health_scan_bursts, 1)
+        self.assertTrue(any("Off-channel Wi-Fi scan burst" in m for m in warn_msgs), f"Missing SCAN warning: {warn_msgs}")
+
+        # 3. Simulate Laptop NIC/NDIS RX freeze (44ms hold, ESP received retries on time, 5 pkts dumped in 0.9ms)
+        np3 = time.perf_counter()
+        self.engine._last_big_stall = {
+            'seq': 20, 't_perf': np3, 'total_ack_ms': 44.6, 'pc_retries': 3,
+            'idle_before_ms': 5.0, 'rx_burst_count': 0, 'rx_burst_start': np3,
+            'rx_burst_span_ms': 0.0, 'max_dup_delta_ms': 0.0, 'min_dup_delta_ms': 9999.0,
+            'outbound_classified': False, 'rx_freeze_warned': False,
+        }
+        self.engine._inspect_rx_anomaly(np3 + 0.0001, PKT_DATA, 20)
+        self.engine._inspect_rx_anomaly(np3 + 0.0004, PKT_ACK, 20, esp_dup_delta_ms=10.7)
+        self.engine._inspect_rx_anomaly(np3 + 0.0006, PKT_DATA, 20)
+        self.engine._inspect_rx_anomaly(np3 + 0.0009, PKT_ACK, 20, esp_dup_delta_ms=20.9)
+        self.assertEqual(self.engine.health_rx_freezes, 1)
+        self.assertTrue(any("Wi-Fi RX freeze detected" in m for m in warn_msgs), f"Missing RX_FRZ warning: {warn_msgs}")
+
+        # 4. Verify telemetry exposes all three health counters
+        telem = self.engine.get_telemetry()
+        self.assertEqual(telem['health']['scan_bursts'], 1)
+        self.assertEqual(telem['health']['rx_freezes'], 1)
+        self.assertEqual(telem['health']['pm_stalls'], 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

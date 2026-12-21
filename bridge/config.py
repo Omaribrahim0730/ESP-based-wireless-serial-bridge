@@ -75,6 +75,7 @@ NACK_MIN_INTERVAL_S: float = 0.0015   # 1.5 ms debounce between NACK-triggered r
 HEARTBEAT_STEP_S: float = 0.001       # 1.0 ms supervisor & ARQ timer loop step (paired with 1 ms Win32 timer)
 KEEPALIVE_IDLE_S: float = 0.100       # 100 ms idle UDP keep-alive ping interval
 PING_FORCE_INTERVAL_S: float = 0.250  # 250 ms forced ping interval under 1-way TX load
+PING_TELEM_REFRESH_S: float = 1.0     # 1.0 s RF/MAC/VCC telemetry ping cadence under continuous traffic
 LINK_DEAD_TIMEOUT: float = 1.0        # 1.0 s silence declares UDP session dead (< 1.5s ESP timeout)
 RECONNECT_DELAY: float = 0.5          # 500 ms backoff after failed handshake or dead-link drop
 RTT_SPIKE_LOG_MS: float = 40.0        # Log keep-alive RTT spikes >= 40 ms
@@ -97,7 +98,8 @@ PURGE_ALL: int = PURGE_TXABORT | PURGE_RXABORT | PURGE_TXCLEAR | PURGE_RXCLEAR  
 # ==============================================================================
 # 6. Socket & Driver IOCTL Constants
 # ==============================================================================
-IP_TOS_VOICE: int = 0xB8
+IP_TOS_BEST_EFFORT: int = 0x00  # 802.11e AC_BE (matches ESP activeUdpTos=0x00; avoids AC_VO cwMax=7 congestion bug)
+IP_TOS_VOICE: int = 0xB8        # Legacy constant retained for backwards imports (unused on UDP data socket)
 SIO_UDP_CONNRESET: int = 0x9800000C
 IOCTL_SERIAL_LSRMST_INSERT: int = 0x1B007C
 
@@ -167,6 +169,7 @@ __all__ = [
     "PURGE_RXCLEAR",
     "PURGE_ALL",
     # Socket & IOCTL
+    "IP_TOS_BEST_EFFORT",
     "IP_TOS_VOICE",
     "SIO_UDP_CONNRESET",
     "IOCTL_SERIAL_LSRMST_INSERT",

@@ -69,6 +69,7 @@ from config import (
     GROSS_DESYNC_DIFF,
     HEARTBEAT_STEP_S,
     PING_FORCE_INTERVAL_S,
+    PING_TELEM_REFRESH_S,
     SERIAL_PORT_TIMEOUT_S,
     SERIAL_READ_TIMEOUT_MS,
     SERIAL_WRITE_TIMEOUT_MS,
@@ -246,6 +247,17 @@ class BridgeEngine:
         self.health_os_stalls = 0
         self.health_session_drops = 0
         self.health_io_errors = 0
+        self.health_scan_bursts = 0
+        self.health_rx_freezes = 0
+        self.health_pm_stalls = 0
+
+        # Real-time RF/NIC Anomaly Detectors (off-channel scan, RX freeze, power-save wakeup)
+        self._last_tx_data_perf = 0.0
+        self._last_big_stall = None
+        self._recent_outbound_stalls = collections.deque(maxlen=12)
+        self._last_scan_warn_t = 0.0
+        self._last_rx_freeze_warn_t = 0.0
+        self._last_pm_warn_t = 0.0
 
         # App session state & write generation
         self._app_open = None            # None=unknown (deliver), True=open, False=closed (discard ESP->PC)
@@ -308,6 +320,15 @@ class BridgeEngine:
             self.health_os_stalls = 0
             self.health_session_drops = 0
             self.health_io_errors = 0
+            self.health_scan_bursts = 0
+            self.health_rx_freezes = 0
+            self.health_pm_stalls = 0
+            self._last_tx_data_perf = 0.0
+            self._last_big_stall = None
+            self._recent_outbound_stalls.clear()
+            self._last_scan_warn_t = 0.0
+            self._last_rx_freeze_warn_t = 0.0
+            self._last_pm_warn_t = 0.0
             self.esp_rssi_dbm = None
             self.esp_noise_dbm = None
             self.esp_mac_tx_ok = 0
@@ -390,6 +411,9 @@ class BridgeEngine:
             + self.health_os_stalls
             + self.health_session_drops
             + self.health_io_errors
+            + self.health_scan_bursts
+            + self.health_rx_freezes
+            + self.health_pm_stalls
         )
         metrics = (
             f"1%Worst={t['p99_rtt_ms']:.1f}ms, PC-ARQ={t['arq_retries']}, "
@@ -412,6 +436,12 @@ class BridgeEngine:
                 parts.append(f"Drops={self.health_session_drops}")
             if self.health_io_errors:
                 parts.append(f"IOErr={self.health_io_errors}")
+            if self.health_scan_bursts:
+                parts.append(f"ScanBursts={self.health_scan_bursts}")
+            if self.health_rx_freezes:
+                parts.append(f"RxFreezes={self.health_rx_freezes}")
+            if self.health_pm_stalls:
+                parts.append(f"PmStalls={self.health_pm_stalls}")
             self.logger.warning(
                 f"Session ({mins}m {secs:02d}s): {total_anomalies} issues ({', '.join(parts)}) | {metrics}",
                 extra={"category": log_helpers.WARN},
@@ -490,12 +520,95 @@ class BridgeEngine:
         if self._is_forensic_quiet_period():
             self.logger.debug(f"Wi-Fi event during setup: {ev_name}", extra={"category": log_helpers.SYS})
             return
-        self._record_graph_event(max(self.last_rtt_ms, 5.0), "WLAN")
         note = f" ({detail})" if detail else ""
-        if any(k in ev_name for k in ("Disconnected", "Disassociating", "Roaming", "Scan")):
+        if "Scan" in ev_name:
+            self.health_scan_bursts += 1
+            self._record_graph_event(max(self.last_rtt_ms, 30.0), "SCAN")
+            self.logger.warning(
+                f"Wi-Fi event: {ev_name}{note} — background scan (may cause 30–120 ms spikes; "
+                f"enable Low-Latency Wi-Fi Mode)",
+                extra={"category": log_helpers.WARN},
+            )
+        elif any(k in ev_name for k in ("Disconnected", "Disassociating", "Roaming")):
+            self._record_graph_event(max(self.last_rtt_ms, 5.0), "WLAN")
             self.logger.warning(f"Wi-Fi event: {ev_name}{note}", extra={"category": log_helpers.WARN})
         else:
+            self._record_graph_event(max(self.last_rtt_ms, 5.0), "WLAN")
             self.logger.debug(f"Wi-Fi event: {ev_name}{note}", extra={"category": log_helpers.SYS})
+
+    def _inspect_rx_anomaly(self, now_perf: float, pkt_type: int, ack: int, esp_dup_delta_ms=None):
+        """Detect off-channel Wi-Fi scan bursts, laptop NIC/NDIS RX freezes, and PM sleep wakeups."""
+        st = self._last_big_stall
+        if st is None:
+            return
+        age_s = now_perf - st['rx_burst_start']
+        if age_s > 0.025:
+            self._last_big_stall = None
+            return
+
+        # Count back-to-back queued ESP->PC packets dumped inside a <=3.5ms burst
+        if age_s <= 0.0035:
+            st['rx_burst_count'] += 1
+            st['rx_burst_span_ms'] = age_s * 1000.0
+
+        if esp_dup_delta_ms is not None:
+            if esp_dup_delta_ms > st['max_dup_delta_ms']:
+                st['max_dup_delta_ms'] = esp_dup_delta_ms
+            if esp_dup_delta_ms < st['min_dup_delta_ms']:
+                st['min_dup_delta_ms'] = esp_dup_delta_ms
+
+            # Case 1: Outbound TX stall (all queued PC retries arrived at ESP in <=3.0ms)
+            if esp_dup_delta_ms <= 3.0 and not st['outbound_classified']:
+                st['outbound_classified'] = True
+                now_m = time.monotonic()
+                self._recent_outbound_stalls.append((now_m, st['total_ack_ms']))
+                recent_stalls = [s for s in self._recent_outbound_stalls if (now_m - s[0]) <= 2.0]
+                if len(recent_stalls) >= 3:
+                    self.health_scan_bursts += 1
+                    self._record_graph_event(st['total_ack_ms'], "SCAN")
+                    if not self._is_forensic_quiet_period() and (now_m - self._last_scan_warn_t) >= 15.0:
+                        self._last_scan_warn_t = now_m
+                        avg_dwell = sum(s[1] for s in recent_stalls) / len(recent_stalls)
+                        self.logger.warning(
+                            f"Off-channel Wi-Fi scan burst detected ({len(recent_stalls)} dwells in 2s, "
+                            f"~{avg_dwell:.0f}ms) — background scanner pulling radio off channel "
+                            f"(enable Low-Latency Wi-Fi Mode)",
+                            extra={"category": log_helpers.WARN},
+                        )
+                elif st['total_ack_ms'] >= 35.0 and st['idle_before_ms'] >= 50.0:
+                    self.health_pm_stalls += 1
+                    self._record_graph_event(st['total_ack_ms'], "PM_SLP")
+                    if not self._is_forensic_quiet_period() and (now_m - self._last_pm_warn_t) >= 15.0:
+                        self._last_pm_warn_t = now_m
+                        self.logger.warning(
+                            f"Wi-Fi power-save / PM wakeup stall ({st['total_ack_ms']:.0f}ms after "
+                            f"{st['idle_before_ms']:.0f}ms idle) — NIC or adapter entered sleep "
+                            f"(check Low-Latency Wi-Fi Mode / Power Management)",
+                            extra={"category": log_helpers.WARN},
+                        )
+
+        # Case 2: Laptop NIC/NDIS RX freeze (>=30ms hold where PC->ESP arrived on time
+        #         [max_dup_delta_ms >= 8.0ms] and >=4 queued return packets dumped in <=3.5ms)
+        if (
+            not st['rx_freeze_warned']
+            and not st['outbound_classified']
+            and st['total_ack_ms'] >= 30.0
+            and st['max_dup_delta_ms'] >= 8.0
+            and st['rx_burst_count'] >= 4
+        ):
+            st['rx_freeze_warned'] = True
+            self.health_rx_freezes += 1
+            self._record_graph_event(st['total_ack_ms'], "RX_FRZ")
+            now_m = time.monotonic()
+            if not self._is_forensic_quiet_period() and (now_m - self._last_rx_freeze_warn_t) >= 10.0:
+                self._last_rx_freeze_warn_t = now_m
+                self.logger.warning(
+                    f"Wi-Fi RX freeze detected ({st['total_ack_ms']:.0f}ms hold, "
+                    f"{st['rx_burst_count']} packets dumped in {st['rx_burst_span_ms']:.1f}ms) — "
+                    f"laptop NIC/NDIS RX stall or Bluetooth 2.4GHz coexistence "
+                    f"(check Packet Coalescing, Npcap/VMware filters, or turn Bluetooth OFF)",
+                    extra={"category": log_helpers.WARN},
+                )
 
     def _record_graph_event(self, rtt_ms: float, tag: str):
         now_m = time.monotonic()
@@ -732,6 +845,9 @@ class BridgeEngine:
                 'os_stalls': self.health_os_stalls,
                 'session_drops': self.health_session_drops,
                 'io_errors': self.health_io_errors,
+                'scan_bursts': self.health_scan_bursts,
+                'rx_freezes': self.health_rx_freezes,
+                'pm_stalls': self.health_pm_stalls,
             },
         }
 
@@ -1132,6 +1248,11 @@ class BridgeEngine:
         now_wall = time.time()
 
         was_empty = (len(self._tx_window) == 0)
+        idle_before_ms = 0.0
+        if pkt_type == PKT_DATA:
+            if self._last_tx_data_perf > 0.0:
+                idle_before_ms = (now_perf - self._last_tx_data_perf) * 1000.0
+            self._last_tx_data_perf = now_perf
 
         # Sequence Continuity Invariant: NEVER delete unacknowledged sequence numbers from _tx_window.
         self._tx_window[seq] = {
@@ -1141,6 +1262,7 @@ class BridgeEngine:
             'prev_data': prev_data,
             'sent_time': now_perf,
             'first_sent_perf': now_perf,
+            'idle_before_ms': idle_before_ms,
             'retries': 0,
         }
 
@@ -1267,6 +1389,21 @@ class BridgeEngine:
                         if rtt_sample is None or total_ack_ms > rtt_sample:
                             rtt_sample = total_ack_ms
                             rtt_had_retry = True
+                        if entry['retries'] >= 2 and total_ack_ms >= 25.0:
+                            self._last_big_stall = {
+                                'seq': k,
+                                't_perf': now_perf,
+                                'total_ack_ms': total_ack_ms,
+                                'pc_retries': entry['retries'],
+                                'idle_before_ms': float(entry.get('idle_before_ms', 0.0)),
+                                'rx_burst_count': 0,
+                                'rx_burst_start': now_perf,
+                                'rx_burst_span_ms': 0.0,
+                                'max_dup_delta_ms': 0.0,
+                                'min_dup_delta_ms': 9999.0,
+                                'outbound_classified': False,
+                                'rx_freeze_warned': False,
+                            }
                     elif k == peer_ack and rtt_sample is None:
                         rtt_sample = total_ack_ms
 
@@ -1742,6 +1879,7 @@ class BridgeEngine:
                     continue
 
                 now = time.time()
+                now_perf_rx = time.perf_counter()
                 self._last_alive_time = now
                 self._last_traffic_time = now
                 self.rx_packets_total += 1
@@ -1763,6 +1901,7 @@ class BridgeEngine:
                         self._record_graph_event(max(self.last_rtt_ms, 12.0), "DUP")
                         if esp_dup_delta_ms is not None:
                             self._log_forensic_dup(esp_dup_delta_ms)
+                    self._inspect_rx_anomaly(now_perf_rx, pkt_type, ack, esp_dup_delta_ms=esp_dup_delta_ms)
                     if pkt_type == PKT_UART_ACK:
                         with self._udp_lock:
                             if self._uart_pending and seq_diff(ack, self._uart_pending['seq']) >= 0:
@@ -1835,6 +1974,7 @@ class BridgeEngine:
                     continue
 
                 if pkt_type == PKT_DATA:
+                    self._inspect_rx_anomaly(now_perf_rx, pkt_type, ack)
                     cur_offset = hdr_size + prev_len
                     cur_data = datagram[cur_offset:]
                     prev_data = datagram[hdr_size:cur_offset] if prev_len > 0 else b""
@@ -1856,6 +1996,9 @@ class BridgeEngine:
                             prev_data = b""
 
                         if diff < 0:
+                            if esp_retries > 0:
+                                self.esp_arq_retries += 1
+                                self._record_graph_event(max(self.last_rtt_ms, 12.0), "ESP_ARQ")
                             self._send_raw_ull_packet(PKT_ACK, flags=FLAG_DUP_ACK)
                         elif self._serial_tx_queue.full() and self._app_open is not False and (cur_data or prev_data):
                             self._send_raw_ull_packet(PKT_ACK, flags=FLAG_NONE)
@@ -1899,8 +2042,11 @@ class BridgeEngine:
                                 self._deliver_rx_bytes(cur_data)
                             gross_desync_info = (old_expected, new_expected)
                         else:
-                            if esp_retries > 0 and seq not in self._rx_reorder_buf:
-                                self.esp_arq_retries += esp_retries
+                            if esp_retries > 0:
+                                if seq not in self._rx_reorder_buf:
+                                    self.esp_arq_retries += esp_retries
+                                else:
+                                    self.esp_arq_retries += 1
                             self._rx_reorder_buf[seq] = cur_data
                             if self._rx_reorder_gap_start == 0.0 or self._rx_reorder_gap_seq != self._rx_expected_seq:
                                 self._rx_reorder_gap_start = time.perf_counter()
@@ -2131,7 +2277,12 @@ class BridgeEngine:
 
                 idle_time = now_wall - self._last_traffic_time
                 since_alive = now_wall - self._last_alive_time
-                if (idle_time >= KEEPALIVE_IDLE_S or since_alive >= PING_FORCE_INTERVAL_S) and (now_wall - last_ping_sent >= KEEPALIVE_IDLE_S):
+                since_ping = now_wall - last_ping_sent
+                if (
+                    idle_time >= KEEPALIVE_IDLE_S
+                    or since_alive >= PING_FORCE_INTERVAL_S
+                    or since_ping >= PING_TELEM_REFRESH_S
+                ) and (since_ping >= KEEPALIVE_IDLE_S):
                     last_ping_sent = now_wall
                     token = ping_seq_counter & 0xFFFFFFFF
                     ping_seq_counter += 1

@@ -355,7 +355,7 @@ class TelemetryGraphWindow:
             if rtt_ms > peak_val:
                 peak_val = rtt_ms
         for _, rtt_ms, tag in events:
-            if tag not in ("WLAN", "DROP", "STALL") and rtt_ms > peak_val:
+            if tag not in ("WLAN", "DROP", "STALL", "SCAN", "RX_FRZ", "PM_SLP") and rtt_ms > peak_val:
                 peak_val = rtt_ms
         y_max = self._pick_y_ceiling(peak_val)
 
@@ -567,9 +567,13 @@ class TelemetryGraphWindow:
             seen_ev.add(ev_key)
             x = x_of(t_m)
             y = y_of(rtt_ms)
-            if tag in ("WLAN", "DROP", "STALL"):
-                col = ACCENT_AMBER if tag == "STALL" else ACCENT_RED
-                lbl_txt = "OS/DISK" if tag == "STALL" else tag
+            if tag in ("WLAN", "DROP", "STALL", "SCAN", "RX_FRZ", "PM_SLP"):
+                col = ACCENT_AMBER if tag in ("STALL", "PM_SLP") else ACCENT_RED
+                lbl_txt = {
+                    "STALL": "OS/DISK",
+                    "RX_FRZ": "RX FRZ",
+                    "PM_SLP": "PM SLP",
+                }.get(tag, tag)
                 c.create_line(
                     x, pad_t, x, pad_t + plot_h,
                     fill=col, width=1, dash=(3, 2),
