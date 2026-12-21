@@ -18,7 +18,7 @@ flowchart LR
   <a href="#quick-start">Quick Start</a> &nbsp;·&nbsp;
   <a href="#how-it-works">How It Works</a> &nbsp;·&nbsp;
   <a href="#configuration-reference-all-5-settings-tabs--quick-actions">Settings Reference</a> &nbsp;·&nbsp;
-  <a href="#measured-live-silicon-performance-v700">Benchmarks</a> &nbsp;·&nbsp;
+  <a href="#measured-live-silicon-performance">Benchmarks</a> &nbsp;·&nbsp;
   <a href="#quick-troubleshooting">Troubleshooting</a> &nbsp;·&nbsp;
   <a href="#technical-deep-dive-for-engineers--contributors">Technical Deep-Dive</a> &nbsp;·&nbsp;
   <a href="#building--automated-verification">Build &amp; Test</a>
@@ -184,18 +184,18 @@ Every setting is organized into 5 tabs inside **Settings** plus a **Quick Action
 
 ---
 
-## Measured Live-Silicon Performance (`v7.0.0`)
+## Measured Live-Silicon Performance
 
 **How to read these numbers:** **Median** is a typical packet; **P99 (`1% Worst`)** is the slowest 1 in 100 packets — and **P99 + Max** are what actually decide whether a strict `50 ms` serial tool stays connected.
 
-Measured end-to-end on a real **ESP-01S** (hardware UART TX↔RX loopback, `16 B` frames, `115200` baud) paired with an **Intel Dual Band Wireless-AC 8260** Windows 11 laptop over **2-minute continuous runs**:
+Measured end-to-end on a real **ESP-01S** (hardware UART0 TX↔RX loopback, `115200` baud) paired with an **Intel Dual Band Wireless-AC 8260** Windows 11 laptop:
 
-| Mode | Packets (0 Lost) | Median (ms) | P95 (ms) | P99 (ms) | Max (ms) | `≥ 40 ms` | ESP Retries |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **ESP Hotspot (`SoftAP`)**<br>`11G 12M`, Ch 6, Low-Latency ON | 7,769 / 7,769 | **3.44** | **5.21** | **7.44** | 113.75\* | 6 | **0** |
-| **PC Mobile Hotspot (`ESP STA`)**<br>`11N MCS0`, Ch 11 | 7,773 / 7,773 | 3.84 | 8.85 | 15.65 | **36.45** | **0** | **0** |
+| Mode | Frame / Run | Packets (0 Lost) | Median (ms) | P95 (ms) | P99 (ms) | P99.9 (ms) | Max (ms) | `≥ 40 ms` | ESP Retries |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **PC Mobile Hotspot (`ESP STA`, `v7.0.4`)**<br>`11G 12M`, Ch 6, Low-Latency ON *(post-Hotspot scan lock + PCF/WFD PM OFF)* | `12 B`, 70 s | **7,928 / 7,928** | **3.16** | **4.91** | 10.48 | **13.70** | **18.92** | **0** *(0 ≥ 25 ms)* | 7 *(0.09%)* |
+| **ESP Hotspot (`SoftAP`, `v7.0.0`)**<br>`11G 12M`, Ch 6, Low-Latency ON | `16 B`, 2 min | 7,769 / 7,769 | 3.44 | 5.21 | **7.44** | — | 113.75\* | 6 | 0 |
 
-*\*In SoftAP client mode, Intel AC 8260 firmware performs a private ~51.6 s client dwell (~100–115 ms). Using **PC Mobile Hotspot** (laptop = AP, ESP = STA) eliminates it completely (`max 36.45 ms`, zero `≥ 40 ms` spikes in 2 minutes) — recommended for strict 50 ms flashing or continuous streaming.*
+*\*In SoftAP client mode, Intel AC 8260 firmware performs a private ~51.6 s client dwell (~100–115 ms). Using **PC Mobile Hotspot** (laptop = AP, ESP = STA) with `v7.0.4` Low-Latency Wi-Fi Mode eliminates both the client dwell and 60-second Windows background scans (`max 18.92 ms`, `P99.9 13.70 ms`, zero `≥ 25 ms` spikes across 7,928 frames) — recommended for strict 50 ms flashing or continuous streaming.*
 
 At **9600 baud** (`16 B` frames where raw UART wire + idle gap alone takes `17.9 ms`):
 - `11G 12M`: Median `19.61 ms` (**+1.7 ms** total Wi-Fi + PC overhead), P99 `23.42 ms`, `ESP Retries = 0`.
@@ -268,7 +268,7 @@ flowchart LR
 
 - **Linker-Wrapped IRAM 802.11 MAC Hooks (`platformio.ini` + `esp_firmware/src/main.cpp`):**
   - Wraps Espressif `libpp.a` symbols (`-Wl,--wrap=lmacProcessTxSuccess`, `--wrap=lmacProcessAckTimeout`, `--wrap=lmacProcessTxError`, `--wrap=wDev_ProcessCollision`) in `IRAM_ATTR` to read real hardware 802.11 MAC ACK/timeout counters in real time.
-  - **Multi-Retry MAC-Aware Fast-ARQ:** When hardware MAC confirms an unrecovered RF drop (`espMacTxErrors` increments, or all `MAC_RETRY` = 15 hardware retries are exhausted with `espMacTxSuccess` unchanged and `espMacAckTimeouts` delta `≥ 15`), ESP accelerates retransmission across retries `0..5` (`4 → 8 → 14 → 22 → 36 → 60 ms`). When `espMacTxSuccess` confirms the peer's Wi-Fi NIC already hardware-ACKed the frame, retry-0 holds off to `16 ms` to avoid duplicate-packet storms.
+  - **Multi-Retry MAC-Aware Fast-ARQ:** Reads `espMacTxSuccess`/`espMacAckTimeouts`/`espMacTxErrors` via IRQ-atomic `readEspMacSnapshot()`. When hardware MAC confirms an unrecovered RF drop (`espMacTxErrors` increments, or `dAckTo ≥ MAC_RETRY (15)` without being masked by concurrent `PKT_PONG`/`PKT_ACK` traffic), ESP accelerates retransmission across retries `0..5` (`4 → 7 → 11 → 18 → 30 → 50 ms`; blind fallback `11 → 11 → 16 → 26 → 42 → 70 ms`). When `espMacTxSuccess` confirms a clean hardware ACK (`dOk > 0 && dAckTo < 4`), retry-0 holds off to `16 ms` to avoid duplicate-packet storms.
 - **802.11 Medium Access & PHY Tuning:**
   - Tunes `AC_BE` EDCA (`AIFS=1, cwMin=3, cwMax=63`), forces `6 Mbps` OFDM hardware ACKs, and sets the hardware retry ceiling to `MAC_RETRY = 15` (exact 4-bit ceiling of `rcReachRetryLimit()`).
   - Supports live RAM-only **Data Rate** and **RF TX Power** switching within the active PHY mode without resetting Wi-Fi or dropping UDP Port 23 *(switching the PHY standard `11B` ↔ `11G` ↔ `11N` resets the MAC and uses EEPROM + reboot)*.
@@ -289,11 +289,11 @@ flowchart LR
   - Dual bundled signed drivers: **`com0com` v3.0.0.0** (`Ports (COM & LPT)` class) and **`com0com` v2.2.2.0** (`CNCPORTS` legacy fallback).
 - **Win32 Low-Latency I/O & Outlier-Clamped RFC 6298 PC ARQ (`bridge/core/win32_utils.py` & `bridge/bridge_engine.py`):**
   - Uses `timeBeginPeriod(1)` 1 ms multimedia timer, `1 ms` heartbeat loop, and reusable thread-local `OVERLAPPED` `WriteFile` (`write_overlapped`) with exact partial-offset resumption and generational queue invalidation (`_write_gen`) on TX-only app purges.
-  - Adaptive PC ARQ implements RFC 6298 Jacobson/Karels (`13–28 ms` base, `1.0×..3.6×` progression capped at `80 ms`), excluding isolated `≥ 60 ms` NIC dwell outliers and clamping per-sample error to `±8 ms` so a single Intel dwell never inflates subsequent RTOs.
+  - Adaptive PC ARQ implements RFC 6298 Jacobson/Karels (`10–28 ms` base, `1.0×..3.0×` progression capped at `80 ms`), excluding isolated `≥ 60 ms` NIC dwell outliers and clamping per-sample error to `±8 ms` so a single Intel dwell never inflates subsequent RTOs. UDP data sockets explicitly use `IP_TOS = 0x00` (`AC_BE`) to match the ESP8266.
 - **Forensic WLAN Diagnostics & Windows Anti-Jitter Scripts (`bridge/core/wlan_diag.py`, `scripts/*.ps1`):**
-  - Direct `wlanapi.dll` bindings read live 802.11 RSSI, TX/RX PHY rates, hardware retry/ACK-fail/FCS counters, and kernel `WLAN_ACM` / `WLAN_MSM` events to classify spikes (`AIRTIME_CCA_OR_RF_RETRIES`, `ESP_TO_PC_RETURN_DELAY`, `OS_STALL`, etc.).
-  - `scripts/pc_hotspot_mode.ps1` starts a 2.4 GHz Windows Mobile Hotspot completely offline via a temporary `*MSLOOP` adapter (`10.254.254.1`) + local `OfflineNcsiResponder`.
-  - `scripts/wifi_tuning_mode.ps1` snapshots and toggles 13 multi-vendor adapter/OS properties (including `CTS-to-self` mixed-mode protection) with full restore on `-Disable` or exit.
+  - Direct `wlanapi.dll` bindings read live 802.11 RSSI, TX/RX PHY rates, hardware retry/ACK-fail/FCS counters, and kernel `WLAN_ACM` / `WLAN_MSM` events; packet-signature detectors also warn automatically on off-channel Wi-Fi scan bursts (`SCAN`), laptop NIC/NDIS RX freezes (`RX_FRZ`), and power-save sleep wakeups (`PM_SLP`), with live 1 Hz RF/MAC telemetry refresh even under continuous traffic.
+  - `scripts/pc_hotspot_mode.ps1` starts a 2.4 GHz Windows Mobile Hotspot completely offline via a temporary `*MSLOOP` adapter (`10.254.254.1`) + local `OfflineNcsiResponder`, and cooperates with Low-Latency Wi-Fi Mode to lock `autoconfig=no` post-Hotspot and disable Wi-Fi Direct virtual adapter power-save (`PnPCapabilities = 24`).
+  - `scripts/wifi_tuning_mode.ps1` snapshots and toggles 13 multi-vendor adapter/OS properties (including single-transaction `INetCfg` bindings, global `PacketCoalescingFilter`, WFD virtual adapter power-save, and `CTS-to-self` mixed-mode protection) with full restore on `-Disable` or exit.
 
 </details>
 
@@ -301,10 +301,10 @@ flowchart LR
 
 ## Building & Automated Verification
 
-The repository includes a 4-gate automated verifier (Python AST checks, PowerShell AST checks, PlatformIO ESP8266 build + `VERSION` parity, and **50 native-C++ + Python functional tests** compiling the real `esp_firmware/src/main.cpp` via MinGW `g++`):
+The repository includes a 4-gate automated verifier (Python AST checks, PowerShell AST checks, PlatformIO ESP8266 build + `VERSION` parity, and **54 native-C++ + Python functional tests** compiling the real `esp_firmware/src/main.cpp` via MinGW `g++`):
 
 ```powershell
-# Run all 4 pre-ship gates (compiles firmware, syncs esp_firmware/firmware.bin, runs all 50 tests)
+# Run all 4 pre-ship gates (compiles firmware, syncs esp_firmware/firmware.bin, runs all 54 tests)
 python tools/verify_release.py --sync-fw
 
 # Package standalone Windows executable -> dist\Wireless serial bridge v7.exe
@@ -346,7 +346,7 @@ python tools/verify_release.py --sync-fw
 │   ├── bump_version.py                      # Single-source SemVer bumper for VERSION & firmware
 │   ├── latency_test.py                      # COM loopback RTT & endurance benchmark
 │   └── udp_timeline_monitor.py              # Microsecond 6-stage packet spike forensic monitor
-├── tests/                                   # 50 automated tests + native C++ ESP mock SDK harness
+├── tests/                                   # 54 automated tests + native C++ ESP mock SDK harness
 ├── docs/                                    # Engineering documentation, screenshots & history
 │   ├── images/                              # GUI screenshots embedded in README
 │   ├── USER_AND_TUNING_GUIDE.md             # Field tuning, RF thermal & channel guide
