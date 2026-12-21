@@ -141,7 +141,7 @@ RF_PRE_INIT() {
 #define DISCOVERY_PORT 2424 // Broadcast Device Discovery Port (UDP)
 
 #ifndef FIRMWARE_VERSION
-#define FIRMWARE_VERSION "7.0.4"
+#define FIRMWARE_VERSION "7.0.5"
 #endif
 
 // Default Serial Configuration on Boot
@@ -410,6 +410,17 @@ bool otaWipeEeprom = false;
 uint32_t otaTotalBytes = 0;
 uint32_t otaWrittenBytes = 0;
 unsigned long otaLastDataTime = 0;
+bool controlClientWasConnected = false;
+
+void abortOtaIfActive() {
+  if (isOtaMode) {
+    Update.end(false);
+    isOtaMode = false;
+    otaWipeEeprom = false;
+    otaTotalBytes = 0;
+    otaWrittenBytes = 0;
+  }
+}
 
 // Power-Rail (VDD3P3) & Real-Time Loop Health Telemetry
 // Default OFF for zero SAR-ADC RF jitter during operation; boot-time
@@ -1471,6 +1482,7 @@ void invalidatePeerMacCache();
 
 // Re-bind UDP sockets & QoS cleanly after runtime AP <-> STA netif transitions
 void rebindNetworkServers() {
+  abortOtaIfActive();
   udpSessionActive = false;
   invalidatePeerMacCache();
   dataUDP.stop();
@@ -3254,11 +3266,7 @@ void processControlCommand(const char *line) {
   }
 
   if (strcasecmp(line, "OTA_ABORT") == 0) {
-    if (isOtaMode) {
-      Update.end(false);
-      isOtaMode = false;
-      otaWipeEeprom = false;
-    }
+    abortOtaIfActive();
     controlClient.print("OK OTA_ABORTED\r\n");
     return;
   }
@@ -3267,6 +3275,37 @@ void processControlCommand(const char *line) {
 }
 
 void handleControlClient() {
+  // 1. Unconditional disconnect & orphan-OTA cleanup FIRST.
+  // NOTE: In ESP8266 Arduino Core WiFiClient, `operator bool()` returns `connected()`,
+  // so `if (controlClient && !controlClient.connected())` was dead code (always false)!
+  // Running this BEFORE `controlServer.hasClient()` also ensures a newly reconnecting
+  // client after an aborted OTA is accepted immediately instead of rejected forever.
+  if (!controlClient || !controlClient.connected()) {
+    if (isOtaMode || ctrlScanPending || controlClientWasConnected) {
+      abortOtaIfActive();
+      if (ctrlScanPending) {
+        WiFi.scanDelete();
+        if (ctrlScanPrevMode == WIFI_AP) {
+          WiFi.enableSTA(false);
+        }
+        ctrlScanPending = false;
+      }
+      controlClient.stop();
+      controlClientWasConnected = false;
+      ctrlBufIndex = 0;
+      ctrlLineOverflow = false;
+    }
+  }
+
+  // 2. Unconditional 10-second OTA stall watchdog (recovers half-open sockets over dead Wi-Fi)
+  if (isOtaMode && (millis() - otaLastDataTime > 10000)) {
+    abortOtaIfActive();
+    if (controlClient && controlClient.connected()) {
+      controlClient.print("ERR OTA_TIMEOUT\r\n");
+    }
+    return;
+  }
+
   if (controlServer.hasClient()) {
     if (isOtaMode) {
       WiFiClient rejectClient = controlServer.accept();
@@ -3285,29 +3324,11 @@ void handleControlClient() {
       }
       controlClient = newClient;
       controlClient.setNoDelay(true);
+      controlClientWasConnected = true;
       ctrlBufIndex = 0;
       ctrlLineOverflow = false;
       sendStatus(controlClient);
     }
-  }
-
-  if (controlClient && !controlClient.connected()) {
-    if (isOtaMode) {
-      Update.end(false);
-      isOtaMode = false;
-      otaWipeEeprom = false;
-    }
-    if (ctrlScanPending) {
-      WiFi.scanDelete();
-      if (ctrlScanPrevMode == WIFI_AP) {
-        WiFi.enableSTA(false);
-      }
-      ctrlScanPending = false;
-    }
-    controlClient.stop();
-    ctrlBufIndex = 0;
-    ctrlLineOverflow = false;
-    return;
   }
 
   if (ctrlScanPending) {
@@ -3320,14 +3341,6 @@ void handleControlClient() {
   }
 
   if (isOtaMode && controlClient && controlClient.connected()) {
-    if (millis() - otaLastDataTime > 10000) {
-      Update.end(false);
-      isOtaMode = false;
-      otaWipeEeprom = false;
-      controlClient.print("ERR OTA_TIMEOUT\r\n");
-      return;
-    }
-
     while (isOtaMode && controlClient.available() > 0) {
       otaLastDataTime = millis();
       uint8_t otaBuf[512];
@@ -3551,8 +3564,10 @@ void loop() {
           } else if (now - staDisconnectStart >= 25000) {
             // Enter Fallback SoftAP after 25 s so SoftAP stays quickly accessible;
             // periodic fallback scanning (every 10 s, capped at 20 s) catches the AP when it returns.
+            abortOtaIfActive();
             if (controlClient)
               controlClient.stop();
+            controlClientWasConnected = false;
 
             WiFi.setAutoReconnect(false);
             WiFi.disconnect(true);

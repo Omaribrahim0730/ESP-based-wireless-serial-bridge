@@ -1,19 +1,30 @@
 @echo off
 setlocal EnableDelayedExpansion
 
-REM Optional explicit version bump flags: --bump (patch), --bump-minor, --bump-major
-if /I "%~1"=="--bump" (
-    python tools\bump_version.py --patch
-    if errorlevel 1 exit /b 1
-) else if /I "%~1"=="--bump-patch" (
-    python tools\bump_version.py --patch
-    if errorlevel 1 exit /b 1
-) else if /I "%~1"=="--bump-minor" (
-    python tools\bump_version.py --minor
-    if errorlevel 1 exit /b 1
-) else if /I "%~1"=="--bump-major" (
-    python tools\bump_version.py --major
-    if errorlevel 1 exit /b 1
+set "NO_PAUSE=0"
+set "BUMP_FLAG="
+for %%A in (%*) do (
+    if /I "%%~A"=="--no-pause" (
+        set "NO_PAUSE=1"
+    ) else if /I "%%~A"=="--bump" (
+        set "BUMP_FLAG=--patch"
+    ) else if /I "%%~A"=="--bump-patch" (
+        set "BUMP_FLAG=--patch"
+    ) else if /I "%%~A"=="--bump-minor" (
+        set "BUMP_FLAG=--minor"
+    ) else if /I "%%~A"=="--bump-major" (
+        set "BUMP_FLAG=--major"
+    )
+)
+
+set "EXIT_CODE=0"
+
+if defined BUMP_FLAG (
+    python tools\bump_version.py !BUMP_FLAG!
+    if errorlevel 1 (
+        set "EXIT_CODE=1"
+        goto :finish
+    )
 )
 
 set "APP_VER=7.0.0"
@@ -38,7 +49,8 @@ if defined PIO_CMD (
     call "%PIO_CMD%" run -d esp_firmware
     if errorlevel 1 (
         echo [ERROR] PlatformIO firmware build failed!
-        exit /b 1
+        set "EXIT_CODE=1"
+        goto :finish
     )
     if exist "esp_firmware\.pio\build\esp01_1m\firmware.bin" (
         echo [2/4] Syncing fresh firmware.bin to esp_firmware\firmware.bin...
@@ -54,7 +66,8 @@ echo [3/4] Packaging Standalone Windows Executable v!APP_VER! via PyInstaller...
 pyinstaller --clean --noupx --onefile --noconsole --uac-admin --paths bridge --icon=bridge\assets\logo.ico --add-data "VERSION;." --add-data "bridge\assets\logo.ico;assets" --add-data "drivers\com0com_v2.2.2.0;drivers\com0com_v2.2.2.0" --add-data "drivers\com0com_v3.0.0.0;drivers\com0com_v3.0.0.0" --add-data "esp_firmware\firmware.bin;." --add-data "scripts\wifi_tuning_mode.ps1;scripts" --add-data "scripts\pc_hotspot_mode.ps1;scripts" --name "Wireless serial bridge v7" bridge\main_gui.py
 if errorlevel 1 (
     echo [ERROR] PyInstaller packaging failed!
-    exit /b 1
+    set "EXIT_CODE=1"
+    goto :finish
 )
 
 echo [4/4] Cleaning temporary PyInstaller build cache...
@@ -63,4 +76,10 @@ if exist "Wireless serial bridge v7.spec" del /f /q "Wireless serial bridge v7.s
 
 echo.
 echo Build complete [v!APP_VER!]: dist\Wireless serial bridge v7.exe
-endlocal
+
+:finish
+if "%NO_PAUSE%"=="0" (
+    echo.
+    pause
+)
+endlocal & exit /b %EXIT_CODE%

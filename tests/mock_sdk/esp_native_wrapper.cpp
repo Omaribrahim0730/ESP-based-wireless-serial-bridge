@@ -395,6 +395,8 @@ __declspec(dllexport) uint32_t fw_get_ac_param_packed() {
            ((uint32_t)mock_ac_cwmin << 8) | (uint32_t)mock_ac_cwmax;
 }
 __declspec(dllexport) int fw_get_softap_beacon_ms() { return WiFi.last_softap_beacon_ms; }
+__declspec(dllexport) int fw_is_ota_mode() { return isOtaMode ? 1 : 0; }
+__declspec(dllexport) void fw_disconnect_ctrl_client() { controlClient.is_connected = false; }
 
 __declspec(dllexport) void fw_loop() {
     loop();

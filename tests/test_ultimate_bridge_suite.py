@@ -4495,6 +4495,74 @@ class TestUltimateBridgeSuite(unittest.TestCase):
         self.assertEqual(telem['health']['rx_freezes'], 1)
         self.assertEqual(telem['health']['pm_stalls'], 1)
 
+    def test_b37_ota_disconnect_and_timeout_never_deadlocks(self):
+        """Regression for permanent isOtaMode deadlock when Wi-Fi/TCP drops mid-OTA:
+        1. Starting OTA_START sets isOtaMode = True.
+        2. Abruptly disconnecting controlClient mid-OTA MUST immediately clear isOtaMode
+           on the next loop() tick (not stay stuck forever due to `controlClient && !connected()`),
+           and allow subsequent QUERY commands on Port 24 to succeed.
+        3. Keeping controlClient half-open with no OTA bytes for >10 s MUST fire ERR OTA_TIMEOUT
+           and clear isOtaMode cleanly.
+        """
+        import ctypes
+        dll = self.fw.lib
+        dll.fw_is_ota_mode.restype = ctypes.c_int
+
+        # 1. Start OTA -> enter isOtaMode
+        reply = self.fw.send_ctrl_command("OTA_START 1024")
+        self.assertIn("OK OTA_READY", reply)
+        self.assertEqual(dll.fw_is_ota_mode(), 1)
+
+        # 2. Abrupt TCP drop mid-OTA (simulating Hotspot teardown / Wi-Fi disconnect)
+        dll.fw_disconnect_ctrl_client()
+        dll.fw_loop()
+        self.assertEqual(
+            dll.fw_is_ota_mode(), 0,
+            "isOtaMode stayed stuck True after controlClient disconnected mid-OTA!",
+        )
+
+        # 3. Verify normal Port 24 QUERY works immediately afterward
+        q_reply = self.fw.send_ctrl_command("QUERY")
+        self.assertIn("+STATUS:", q_reply)
+
+        # 4. Half-open TCP stall: start OTA, send nothing for >10 s -> must auto-abort with ERR OTA_TIMEOUT
+        reply2 = self.fw.send_ctrl_command("OTA_START 1024")
+        self.assertIn("OK OTA_READY", reply2)
+        self.assertEqual(dll.fw_is_ota_mode(), 1)
+        t_now = dll.fw_get_millis()
+        self.fw.set_clocks(t_now + 11000, (t_now + 11000) * 1000)
+        dll.fw_loop()
+        self.assertEqual(
+            dll.fw_is_ota_mode(), 0,
+            "isOtaMode did not auto-abort after 10s OTA stall timeout!",
+        )
+        out = ctypes.create_string_buffer(256)
+        n = dll.fw_pop_ctrl_tx(out, 256)
+        self.assertIn("ERR OTA_TIMEOUT", out.value[:n].decode("ascii", errors="ignore"))
+
+        # 5. Verify repeated UDP handshake failures do not flood logs (1 ERR + accurate ~2s cadence)
+        eng_retry = BridgeEngine(auto_discover=False, enable_wlan_diag=False, esp_host="192.168.4.1")
+        err_logs = []
+        eng_retry.logger.error = lambda msg, *a, **kw: err_logs.append(str(msg))
+        attempts = {"n": 0}
+
+        def _fail_five():
+            attempts["n"] += 1
+            if attempts["n"] >= 5:
+                eng_retry.shutdown_event.set()
+            raise TimeoutError("No ULL-RUDP SYN_ACK from ESP at 192.168.4.1:23")
+
+        with patch.object(eng_retry, "_connect_esp", side_effect=_fail_five), \
+             patch("bridge_engine.RECONNECT_DELAY", 0.005):
+            eng_retry._supervise_esp_sessions()
+
+        self.assertEqual(attempts["n"], 5)
+        self.assertEqual(
+            len(err_logs), 1,
+            f"Expected 1 deduplicated handshake error log across 5 failures, got {len(err_logs)}: {err_logs}",
+        )
+        self.assertIn("~2s", err_logs[0])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

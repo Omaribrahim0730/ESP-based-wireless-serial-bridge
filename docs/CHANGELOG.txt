@@ -5,6 +5,28 @@ Format: Newest changes at the top. EVERY code, firmware, script, or config
 change MUST be logged here briefly — even when VERSION is not bumped.
 ================================================================================
 
+[v7.0.5] - 2026-12-21
+- Critical ESP8266 Mid-OTA Deadlock Fix (`esp_firmware/src/main.cpp`,
+  `tests/mock_sdk/esp_native_wrapper.cpp`, `tests/test_ultimate_bridge_suite.py`):
+  - **Fixed Permanent `isOtaMode` Zombie Lockout on Mid-OTA Wi-Fi/TCP Drop:**
+    In Arduino ESP8266 `WiFiClient`, `operator bool()` returns `connected()`, making the old
+    `if (controlClient && !controlClient.connected())` cleanup block dead code (`x && !x`).
+    If Wi-Fi dropped or STA fell back to SoftAP mid-OTA, `isOtaMode` remained `true` forever —
+    blocking UDP Port 23 data, Port 2424 discovery, and rejecting all new Port 24 connections
+    while flashing the LED at 10 Hz until a physical power cycle.
+  - Added `abortOtaIfActive()`, moved unconditional disconnect cleanup BEFORE `hasClient()`,
+    made the 10-second `OTA_TIMEOUT` watchdog unconditional, and called `abortOtaIfActive()`
+    before STA->Fallback AP transitions and `rebindNetworkServers()`. Added native C++
+    regression test `test_b37_ota_disconnect_and_timeout_never_deadlocks`.
+- Interactive Build Log Pause (`build.bat`): Added `pause` on both success and failure so
+  double-clicking `build.bat` keeps the console open to read build output (pass `--no-pause`
+  for non-interactive CLI/CI builds).
+- Deduplicated Handshake Retry Logging (`bridge/bridge_engine.py`, `tests/test_ultimate_bridge_suite.py`):
+  Fixed misleading `Retrying in 0.5s` message (actual probe + backoff cycle is `~2s`) and
+  rate-limited repeated identical handshake failure logs to 1 initial `[ERR]` + 1 concise
+  `Still waiting for ESP (N retries, Xs elapsed)...` `[WARN]` every 30 s while continuing
+  full-speed background retries.
+
 [v7.0.4] - 2026-12-21
 - Telemetry Blind-Spot Fixes (`bridge/bridge_engine.py`, `bridge/config.py`, `tests/test_ultimate_bridge_suite.py`):
   - **Late/Duplicate ESP-ARQ Accounting (`bridge/bridge_engine.py`):** Counted `diff < 0` (and

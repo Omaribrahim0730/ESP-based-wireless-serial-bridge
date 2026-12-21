@@ -887,6 +887,11 @@ class BridgeEngine:
 
     def _supervise_esp_sessions(self):
         """Establish ULL-RUDP session with the ESP, monitor it, and re-handshake on any drop."""
+        handshake_fail_count = 0
+        handshake_fail_start_m = 0.0
+        handshake_last_log_m = 0.0
+        handshake_last_err = ""
+
         while not self.shutdown_event.is_set():
             if self.ser and getattr(self.ser, 'is_open', False):
                 if self._tx_thread_ref is None or not self._tx_thread_ref.is_alive():
@@ -905,10 +910,39 @@ class BridgeEngine:
                 self._close_esp()
                 if self.shutdown_event.is_set():
                     break
-                self.logger.error(f"ESP UDP handshake failed: {e}. Retrying in {RECONNECT_DELAY:.1f}s",
-                                  extra={"category": log_helpers.ERR})
+                err_str = str(e)
+                now_m = time.monotonic()
+                handshake_fail_count += 1
+                if handshake_fail_count == 1 or err_str != handshake_last_err:
+                    if handshake_fail_count == 1:
+                        handshake_fail_start_m = now_m
+                    handshake_last_log_m = now_m
+                    handshake_last_err = err_str
+                    cycle_s = (SYN_MAX_RETRIES * SYN_RETRY_INTERVAL_S) + RECONNECT_DELAY
+                    self.logger.error(
+                        f"ESP UDP handshake failed: {err_str} — retrying in background every ~{cycle_s:.0f}s",
+                        extra={"category": log_helpers.ERR},
+                    )
+                elif (now_m - handshake_last_log_m) >= 30.0:
+                    handshake_last_log_m = now_m
+                    elapsed_s = max(1, int(now_m - handshake_fail_start_m))
+                    self.logger.warning(
+                        f"Still waiting for ESP at {self.esp_host}:{DATA_PORT} "
+                        f"({handshake_fail_count} retries, {elapsed_s}s elapsed)...",
+                        extra={"category": log_helpers.WARN},
+                    )
+                elif self.verbose_logging:
+                    self.logger.debug(
+                        f"ESP UDP handshake retry #{handshake_fail_count} failed: {err_str}",
+                        extra={"category": log_helpers.SYS},
+                    )
                 self.shutdown_event.wait(RECONNECT_DELAY)
                 continue
+
+            handshake_fail_count = 0
+            handshake_fail_start_m = 0.0
+            handshake_last_log_m = 0.0
+            handshake_last_err = ""
 
             session_sock = self.sock
             self.logger.debug(f"Bridge is now ACTIVE (ULL-RUDP Port {DATA_PORT} <-> {self.esp_host}).",
