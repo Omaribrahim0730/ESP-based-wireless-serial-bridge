@@ -1065,7 +1065,8 @@ class SettingsWindow:
         if not confirmed:
             return
 
-        if app.engine:
+        was_bridge_running = bool(app.engine)
+        if was_bridge_running:
             self.logger.info("Stopping active serial bridge to dedicate Port 24 to OTA...", extra={"category": log_helpers.SYS})
             app._stop_bridge()
 
@@ -1120,15 +1121,22 @@ class SettingsWindow:
                             self.ota_progress['value'] = 100
                     except tk.TclError:
                         pass
-                    app.ota_status_var.set("Complete! Bridge auto-starting...")
                     eeprom_note = "EEPROM reset to factory defaults" if wipe_eeprom else "EEPROM Wi-Fi settings preserved"
                     self.logger.info(f"OTA SUCCESS: {msg} ({eeprom_note})", extra={"category": log_helpers.SYS})
                     target_after = host
                     if wipe_eeprom:
                         app.esp_host_var.set('192.168.4.1')
                         target_after = '192.168.4.1'
-                    self.logger.info("Firmware update complete. Auto-starting bridge in 2 seconds...", extra={"category": log_helpers.SYS})
-                    app._auto_restart_bridge_after_ota(target_after)
+                    if was_bridge_running:
+                        app.ota_status_var.set("Complete! Bridge auto-starting...")
+                        self.logger.info("Firmware update complete. Auto-starting bridge in 2 seconds...", extra={"category": log_helpers.SYS})
+                        app._auto_restart_bridge_after_ota(target_after, ensure_com=False)
+                    else:
+                        app.ota_status_var.set("Complete! ESP rebooting...")
+                        self.logger.info(
+                            "Firmware update complete. ESP is rebooting (bridge was stopped — leaving COM/bridge stopped).",
+                            extra={"category": log_helpers.SYS},
+                        )
                 else:
                     app.ota_status_var.set("Failed")
                     self.logger.error(f"OTA FAILED: {msg}", extra={"category": log_helpers.ERR})

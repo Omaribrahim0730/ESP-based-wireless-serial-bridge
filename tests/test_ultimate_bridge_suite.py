@@ -4118,6 +4118,120 @@ class TestUltimateBridgeSuite(unittest.TestCase):
         expected_stream = b"".join(f"[{s}]".encode() for s in range(19203, 19211))
         self.assertEqual(self._drain_pc_serial_queue_bytes(), expected_stream)
 
+    def test_b33_v701_tighter_retry2_non_blocking_exit_ota_no_autostart_and_wirelessmode_match(self):
+        """Verify v7.0.1 fixes:
+        1. Tighter PC ARQ Retry #2 step (1.0x, 1.0x, 1.5x, 2.2x, 3.2x -> 13, 13, 19.5 ms at baseline).
+        2. on_exit() re-entrancy guard & worker-thread teardown pumping Tk events (no Not-Responding hang).
+        3. OTA upload does NOT auto-create COM or auto-start bridge when bridge was already stopped,
+           and DOES auto-restart when bridge was running before OTA.
+        4. wifi_tuning_mode.ps1 Set-GenericAdvProp prioritizes RegistryKeyword before DisplayName.
+        """
+        # 1. Tighter PC ARQ Retry #2 schedule
+        eng = BridgeEngine(serial_port="MOCK", use_com0com=False, enable_wlan_diag=False)
+        self.assertAlmostEqual(eng._compute_live_arq_rto(0), 0.013, places=5)
+        self.assertAlmostEqual(eng._compute_live_arq_rto(1), 0.013, places=5)
+        self.assertAlmostEqual(eng._compute_live_arq_rto(2), 0.0195, places=5)
+        self.assertAlmostEqual(eng._compute_live_arq_rto(3), 0.0286, places=5)
+        self.assertAlmostEqual(eng._compute_live_arq_rto(6), ARQ_RTO_MAX_S, places=5)
+
+        # 2. Verify wifi_tuning_mode.ps1 matches RegistryKeyword before DisplayName
+        from main_gui import get_wifi_tuning_script_path, TuningBridgeApp
+        ps_txt = open(get_wifi_tuning_script_path(), "r", encoding="utf-8").read()
+        kw_pos = ps_txt.find("if ($keywordPattern)")
+        dp_pos = ps_txt.find("if (-not $prop -and $displayPattern)")
+        self.assertGreater(kw_pos, 0, "Set-GenericAdvProp missing keyword-first lookup")
+        self.assertGreater(dp_pos, kw_pos, "Set-GenericAdvProp must check RegistryKeyword before DisplayName")
+
+        # 3 & 4. Test OTA auto-restart gating + on_exit() worker-thread non-reentrant teardown
+        import gc
+        import logging
+        import tkinter as tk
+        from unittest.mock import MagicMock
+
+        logger = logging.getLogger("tuning_bridge")
+        orig_handlers = list(logger.handlers)
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            app = TuningBridgeApp(root, settings_file="")
+            app.settings_dialog.prebuild()
+
+            # 3a. OTA while bridge & COM are STOPPED -> must NOT call _auto_restart_bridge_after_ota or ensure_cng_port
+            app.engine = None
+            app.mapped_port = None
+            app.ota_is_embedded_var.set(True)
+            with patch("gui.settings_window.messagebox.askyesno", return_value=True), \
+                 patch("gui.settings_window.ota_upload_firmware", return_value=(True, "OK")), \
+                 patch.object(app, "_auto_restart_bridge_after_ota") as mock_restart, \
+                 patch("port_manager.ensure_cng_port") as mock_cng:
+                app.settings_dialog.start_ota_upload()
+                # Pump Tk queue until _done runs
+                t0 = time.monotonic()
+                while time.monotonic() - t0 < 2.0:
+                    root.update()
+                    if "Complete!" in app.ota_status_var.get():
+                        break
+                    time.sleep(0.02)
+            self.assertIn("rebooting", app.ota_status_var.get().lower())
+            mock_restart.assert_not_called()
+            mock_cng.assert_not_called()
+
+            # 3b. OTA while bridge WAS RUNNING -> MUST call _auto_restart_bridge_after_ota(..., ensure_com=False)
+            app.engine = MagicMock()
+            app.mapped_port = r"\\.\CNG1"
+            app.ota_status_var.set("Ready")
+            with patch("gui.settings_window.messagebox.askyesno", return_value=True), \
+                 patch("gui.settings_window.ota_upload_firmware", return_value=(True, "OK")), \
+                 patch.object(app, "_stop_bridge") as mock_stop, \
+                 patch.object(app, "_auto_restart_bridge_after_ota") as mock_restart2:
+                app.settings_dialog.start_ota_upload()
+                t0 = time.monotonic()
+                while time.monotonic() - t0 < 2.0:
+                    root.update()
+                    if "Complete!" in app.ota_status_var.get():
+                        break
+                    time.sleep(0.02)
+            mock_stop.assert_called_once()
+            mock_restart2.assert_called_once_with("192.168.4.1", ensure_com=False)
+
+            # 4. on_exit() runs teardown off the Tk main thread, pumps events, and ignores re-entrant clicks
+            app.engine = None
+            app.mapped_port = None
+            app.wifi_tuning_active = True
+            app.pc_hotspot_active = False
+            td_threads = []
+
+            def _slow_teardown(disable_hotspot=False, disable_low_latency=False):
+                td_threads.append(threading.current_thread().ident)
+                time.sleep(0.12)
+                return 0
+
+            with patch("main_gui.get_pc_hotspot_state_path", return_value="__nonexistent_hs_state__.json"), \
+                 patch("main_gui.get_wifi_tuning_backup_path", return_value="__nonexistent_wt_backup__.json"), \
+                 patch.object(app, "_run_network_teardown_sync", side_effect=_slow_teardown) as mock_td:
+                # Schedule a simulated duplicate WM_DELETE_WINDOW click while teardown is in progress
+                root.after(20, app.on_exit)
+                app.on_exit()
+            mock_td.assert_called_once_with(disable_hotspot=False, disable_low_latency=True)
+            self.assertEqual(len(td_threads), 1)
+            self.assertNotEqual(
+                td_threads[0],
+                threading.main_thread().ident,
+                "on_exit() teardown must run on a worker thread (not block the Tk main thread)!",
+            )
+
+            app = None
+            gc.collect()
+        finally:
+            try:
+                if tk.Tk.winfo_exists(root):
+                    for after_id in root.tk.call("after", "info"):
+                        root.after_cancel(after_id)
+                    root.destroy()
+            except Exception:
+                pass
+            logger.handlers = orig_handlers
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

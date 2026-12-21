@@ -141,7 +141,7 @@ RF_PRE_INIT() {
 #define DISCOVERY_PORT 2424 // Broadcast Device Discovery Port (UDP)
 
 #ifndef FIRMWARE_VERSION
-#define FIRMWARE_VERSION "7.0.0"
+#define FIRMWARE_VERSION "7.0.1"
 #endif
 
 // Default Serial Configuration on Boot

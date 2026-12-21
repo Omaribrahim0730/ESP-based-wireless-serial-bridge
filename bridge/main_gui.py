@@ -1724,7 +1724,7 @@ class TuningBridgeApp:
                 pass
             self._ncsi_responder = None
 
-    def _run_network_teardown_sync(self, disable_hotspot: bool, disable_low_latency: bool, timeout_s: int = 25):
+    def _run_network_teardown_sync(self, disable_hotspot: bool, disable_low_latency: bool, timeout_s: int = 45):
         """Synchronously tear down active PC Hotspot / Loopback adapter and/or Low-Latency Wi-Fi."""
         if not disable_hotspot and not disable_low_latency:
             return 0
@@ -3025,14 +3025,16 @@ class TuningBridgeApp:
 
         threading.Thread(target=_do_flush, daemon=True).start()
 
-    def _auto_restart_bridge_after_ota(self, host=None):
+    def _auto_restart_bridge_after_ota(self, host=None, ensure_com: bool = False):
         def _wait_and_start():
             self.logger.info("Waiting 2.0s for ESP reboot...", extra={"category": log_helpers.SYS})
             time.sleep(2.0)
 
             def _do_start():
+                if getattr(self, '_exiting', False):
+                    return
                 if not self.engine:
-                    if not self.mapped_port:
+                    if not self.mapped_port and ensure_com:
                         if self.port_mode.get() == 'cng':
                             try:
                                 n, port, created = port_manager.ensure_cng_port()
@@ -3052,7 +3054,7 @@ class TuningBridgeApp:
                         self.logger.info("Auto-starting bridge now...", extra={"category": log_helpers.SYS})
                         self._start_bridge()
                     else:
-                        self.logger.warning("Could not auto-start bridge: No COM port selected/connected.", extra={"category": log_helpers.WARN})
+                        self.logger.info("Skipping bridge auto-start after OTA: COM port is not connected.", extra={"category": log_helpers.SYS})
 
             self._safe_ui(_do_start)
 
@@ -3135,6 +3137,11 @@ class TuningBridgeApp:
         self._safe_ui(_update_ui)
 
     def on_exit(self):
+        # Guard against re-entrant WM_DELETE_WINDOW clicks while teardown is running
+        if getattr(self, '_exiting', False):
+            return
+        self._exiting = True
+
         if getattr(self, '_log_poll_after_id', None) is not None:
             try:
                 self.root.after_cancel(self._log_poll_after_id)
@@ -3145,6 +3152,23 @@ class TuningBridgeApp:
         self._stop_offline_ncsi_responder()
         self._stop_async_file_logging()
         self.save_gui_settings()
+
+        # Close child windows immediately so they cannot freeze or accept clicks during exit
+        if hasattr(self, 'telemetry_graph') and self.telemetry_graph:
+            try:
+                self.telemetry_graph.destroy()
+            except Exception:
+                pass
+
+        if hasattr(self, 'settings_dialog') and self.settings_dialog and self.settings_dialog.win:
+            try:
+                if tk.Toplevel.winfo_exists(self.settings_dialog.win):
+                    self.settings_dialog.win.destroy()
+            except Exception:
+                pass
+            self.settings_dialog.win = None
+            self.settings_window = None
+
         try:
             self.disconnect_com()
         except Exception as e:
@@ -3171,29 +3195,47 @@ class TuningBridgeApp:
                     need_ll = True
             except Exception:
                 pass
+
         if need_hs or need_ll:
+            # Show closing state and run PowerShell teardown off the Tk main thread while pumping
+            # UI events so Windows NEVER marks the app "Not Responding" or kills _MEIPASS mid-restore.
             try:
-                self._run_network_teardown_sync(
-                    disable_hotspot=need_hs,
-                    disable_low_latency=need_ll,
-                )
-            except Exception as e:
-                self.logger.error(f"Error restoring network state on exit: {e}")
-
-        if hasattr(self, 'telemetry_graph') and self.telemetry_graph:
-            try:
-                self.telemetry_graph.destroy()
+                if hasattr(self, 'root') and self.root and tk.Tk.winfo_exists(self.root):
+                    self.root.title("Closing — Restoring Wi-Fi settings, please wait...")
+                    if hasattr(self, 'telemetry_label') and self.telemetry_label:
+                        self.telemetry_label.config(text="Restoring Windows Wi-Fi settings before exit...", fg=ACCENT_AMBER)
+                    self.root.update()
             except Exception:
                 pass
 
-        if hasattr(self, 'settings_dialog') and self.settings_dialog and self.settings_dialog.win:
-            try:
-                if tk.Toplevel.winfo_exists(self.settings_dialog.win):
-                    self.settings_dialog.win.destroy()
-            except Exception:
-                pass
-            self.settings_dialog.win = None
-            self.settings_window = None
+            done_ev = threading.Event()
+            err_box = [None]
+
+            def _teardown_worker():
+                try:
+                    self._run_network_teardown_sync(
+                        disable_hotspot=need_hs,
+                        disable_low_latency=need_ll,
+                    )
+                except Exception as exc:
+                    err_box[0] = exc
+                finally:
+                    done_ev.set()
+
+            t_td = threading.Thread(target=_teardown_worker, daemon=True)
+            t_td.start()
+            deadline = time.monotonic() + 65.0
+            while not done_ev.wait(timeout=0.05):
+                try:
+                    if hasattr(self, 'root') and self.root and tk.Tk.winfo_exists(self.root):
+                        self.root.update()
+                except Exception:
+                    pass
+                if time.monotonic() >= deadline:
+                    self.logger.error("Timed out waiting for network teardown on exit.")
+                    break
+            if err_box[0] is not None:
+                self.logger.error(f"Error restoring network state on exit: {err_box[0]}")
 
         try:
             if hasattr(self, 'root') and self.root and tk.Tk.winfo_exists(self.root):

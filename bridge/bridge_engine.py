@@ -1216,10 +1216,15 @@ class BridgeEngine:
                 pass
 
     def _compute_live_arq_rto(self, retries: int) -> float:
-        """Return live ARQ timeout: adaptive [13..28 ms] base or static 12 ms."""
+        """Return live ARQ timeout: adaptive [13..28 ms] base or static 12 ms.
+
+        Retry #1 and Retry #2 both use 1.0x base (e.g. 13 ms -> 26 ms cumulative)
+        so brief 15-25 ms 2-drop RF bursts recover ~6-10 ms faster without adding
+        false duplicate retries on normal packets.
+        """
         if not self.adaptive_arq_enabled:
             return compute_arq_rto(retries)
-        mults = (1.0, 1.4, 1.9, 2.6, 3.6)
+        mults = (1.0, 1.0, 1.5, 2.2, 3.2)
         base = self._adaptive_base_rto_s
         if retries <= 0:
             return min(base, ARQ_RTO_MAX_S)

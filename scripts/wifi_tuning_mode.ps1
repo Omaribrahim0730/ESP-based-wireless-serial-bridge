@@ -579,10 +579,15 @@ if ($Mode -eq 'Apply') {
     $advProps = Get-NetAdapterAdvancedProperty -Name $iface -ErrorAction SilentlyContinue
 
     function Set-GenericAdvProp([string]$keywordPattern, [string]$displayPattern, [string[]]$preferredDisplayVals, [string[]]$preferredRegVals) {
-        $prop = $advProps | Where-Object {
-            ($keywordPattern -and $_.RegistryKeyword -match $keywordPattern) -or
-            ($displayPattern -and $_.DisplayName -match $displayPattern)
-        } | Select-Object -First 1
+        # Match exact RegistryKeyword FIRST before falling back to DisplayName so e.g.
+        # '^WirelessMode$' never accidentally matches 'IEEE11nMode' ("802.11n/ac Wireless Mode").
+        $prop = $null
+        if ($keywordPattern) {
+            $prop = $advProps | Where-Object { $_.RegistryKeyword -match $keywordPattern } | Select-Object -First 1
+        }
+        if (-not $prop -and $displayPattern) {
+            $prop = $advProps | Where-Object { $_.DisplayName -match $displayPattern } | Select-Object -First 1
+        }
         if (-not $prop) { return 'Not supported' }
 
         foreach ($dv in $preferredDisplayVals) {

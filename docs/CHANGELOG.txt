@@ -5,6 +5,30 @@ Format: Newest changes at the top. EVERY code, firmware, script, or config
 change MUST be logged here briefly — even when VERSION is not bumped.
 ================================================================================
 
+[v7.0.1] - 2026-12-21
+- Stability, Latency & Exit-Teardown Patch (`scripts/wifi_tuning_mode.ps1`, `bridge/bridge_engine.py`,
+  `bridge/main_gui.py`, `bridge/gui/settings_window.py`, `tests/test_ultimate_bridge_suite.py`):
+  - **Fixed 2.4 GHz `WirelessMode` Lock Bug (`scripts/wifi_tuning_mode.ps1`):** `Set-GenericAdvProp`
+    now matches `RegistryKeyword` first before falling back to `DisplayName` so `^WirelessMode$`
+    no longer accidentally matches `IEEE11nMode` (`802.11n/ac Wireless Mode`) on newer Intel drivers
+    (e.g. Intel AC 8260 `22.200.0.6`). Verified on silicon to cut SoftAP `>= 100 ms` scan-burst spikes
+    by `-77%` (`13 -> 3`) and `>= 40 ms` spikes by `-60%` (`20 -> 8`).
+  - **Tighter PC ARQ Retry #2 (`bridge/bridge_engine.py`):** Adjusted adaptive PC ARQ multiplier
+    schedule from `(1.0, 1.4, 1.9, 2.6, 3.6)` to `(1.0, 1.0, 1.5, 2.2, 3.2)` (`13 -> 26 -> 45.5 ms`
+    cumulative at baseline), cutting 2-drop RF fade recovery by `~6-10 ms` without adding false
+    retries on normal packets.
+  - **Fixed App Hang & Crash on Close While Low-Latency Wi-Fi Is Active (`bridge/main_gui.py`):**
+    Added an `_exiting` re-entrancy guard in `on_exit()`, closed child windows immediately, raised
+    teardown timeout to `45 s`, and moved `_run_network_teardown_sync()` onto a worker thread while
+    pumping `root.update()` so Windows never marks the window "Not Responding" or deletes PyInstaller's
+    `_MEIPASS` temp directory while `wifi_tuning_mode.ps1 -Disable` is still restoring Wi-Fi.
+  - **Fixed OTA Auto-Restart When Bridge/COM Are Stopped (`bridge/gui/settings_window.py`,
+    `bridge/main_gui.py`):** OTA now records `was_bridge_running = bool(app.engine)` before flashing
+    and only restarts the bridge afterward if it was actually running (never auto-creating a COM port
+    or auto-starting a stopped bridge).
+  - Added regression test `test_b33_v701_tighter_retry2_non_blocking_exit_ota_no_autostart_and_wirelessmode_match`
+    (51/51 tests).
+
 [v7.0.0] - 2026-12-20
 - Hardware Safety Guard & Documentation Clarity (`esp_firmware/src/main.cpp`,
   `esp_firmware/platformio.ini`, `README.md`):
