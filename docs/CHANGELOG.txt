@@ -5,6 +5,18 @@ Format: Newest changes at the top. EVERY code, firmware, script, or config
 change MUST be logged here briefly — even when VERSION is not bumped.
 ================================================================================
 
+[Unreleased / v7.0.5+] - 2026-12-21
+- PlatformIO SDK Pin & Honest Engineering README Polish (`esp_firmware/platformio.ini`, `README.md`):
+  - **Pinned Espressif SDK (`esp_firmware/platformio.ini`):** Pinned `platform = espressif8266@4.2.1`
+    (Arduino Core 3.1.2 / NONOSDK 2.2.x) so internal `libpp.a` linker wraps (`--wrap=lmacProcess*`,
+    `--wrap=wDev_ProcessCollision`) remain reproducible across future PlatformIO updates.
+  - **Comprehensive & Honest `README.md` Update:** Added dedicated `Limitations, Security & Safety`
+    section (unsupported DTR/RTS/CTS/BREAK lines, 350 ms gap-skip behavior, no Port 23/24 app auth
+    + WPA2 isolation requirement, 3.3 V logic levels, aggressive EDCA, crash-recovery details),
+    onboard `GPIO2` LED status table, recommended startup orders, full Port 23/24/2424 protocol &
+    admin command reference, 512 KB USB-only build instructions, and tightened ARQ/framing/benchmark/
+    mock-SDK claims for strict engineering accuracy.
+
 [v7.0.5] - 2026-12-21
 - Critical ESP8266 Mid-OTA Deadlock Fix (`esp_firmware/src/main.cpp`,
   `tests/mock_sdk/esp_native_wrapper.cpp`, `tests/test_ultimate_bridge_suite.py`):
