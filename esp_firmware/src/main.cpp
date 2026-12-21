@@ -141,7 +141,7 @@ RF_PRE_INIT() {
 #define DISCOVERY_PORT 2424 // Broadcast Device Discovery Port (UDP)
 
 #ifndef FIRMWARE_VERSION
-#define FIRMWARE_VERSION "7.0.2"
+#define FIRMWARE_VERSION "7.0.3"
 #endif
 
 // Default Serial Configuration on Boot
@@ -164,7 +164,7 @@ RF_PRE_INIT() {
 #define UART_TX_RING_SIZE 2048
 
 // ULL-RUDP Timing Constants
-#define FAST_ARQ_RTO_US 12000 // 12.0 ms initial fast retransmission timeout
+#define FAST_ARQ_RTO_US 11000 // 11.0 ms initial blind fast retransmission timeout
 #define ARQ_RTO_MAX_US                                                         \
   80000 // 80.0 ms max backoff (cumulative 224 ms < 250 ms gap timeout)
 #define NACK_MIN_INTERVAL_US                                                   \
@@ -1788,11 +1788,24 @@ void sendUdpRawHeader(uint8_t pktType, uint16_t seq, uint16_t ack,
   dataUDP.endPacket();
 }
 
+static inline void readEspMacSnapshot(uint32_t &ok, uint32_t &ackTo,
+                                      uint32_t &err) {
+#ifdef ESP8266
+  noInterrupts();
+#endif
+  ok = espMacTxSuccess;
+  ackTo = espMacAckTimeouts;
+  err = espMacTxErrors;
+#ifdef ESP8266
+  interrupts();
+#endif
+}
+
 static inline unsigned long computeEspArqRtoUs(uint8_t retries) {
-  // Graded 1.5x Fast-ARQ schedule (us): 12, 18, 24, 36, 54, 80 ms cap.
-  // Cumulative: 12, 30, 54, 90, 144, 224 ms (< 250 ms REORDER_GAP_TIMEOUT_MS).
+  // Tightened blind Fast-ARQ schedule (us): 11, 11, 16, 26, 42, 70 ms cap
+  // (cumulative 11 -> 22 -> 38 ms stays under 50 ms even through 3 consecutive drops).
   static const unsigned long kArqRtoTableUs[6] = {
-      FAST_ARQ_RTO_US, 18000UL, 24000UL, 36000UL, 54000UL, ARQ_RTO_MAX_US};
+      FAST_ARQ_RTO_US, 11000UL, 16000UL, 26000UL, 42000UL, 70000UL};
   return kArqRtoTableUs[(retries < 5) ? retries : 5];
 }
 
@@ -1867,9 +1880,7 @@ void transmitTxSlot(TxSlot &slot) {
   memcpy(udpTxPacketBuf + offset, slot.data, slot.len);
   offset += slot.len;
 
-  slot.sentMacOk = espMacTxSuccess;
-  slot.sentMacAckTo = espMacAckTimeouts;
-  slot.sentMacErr = espMacTxErrors;
+  readEspMacSnapshot(slot.sentMacOk, slot.sentMacAckTo, slot.sentMacErr);
 
   dataUDP.beginPacket(udpRemoteIP, udpRemotePort);
   dataUDP.write(udpTxPacketBuf, offset);
@@ -2498,19 +2509,25 @@ void handleUdpData() {
       if (activeCoalesceMode != 0) {
         uint32_t macRetryThresh =
             (activeMacRetryLimit >= 5) ? (uint32_t)activeMacRetryLimit : 15UL;
+        uint32_t macOkNow, macAckToNow, macErrNow;
+        readEspMacSnapshot(macOkNow, macAckToNow, macErrNow);
+        uint32_t dOk = macOkNow - slot.sentMacOk;
+        uint32_t dAckTo = macAckToNow - slot.sentMacAckTo;
+        uint32_t dErr = macErrNow - slot.sentMacErr;
+        // Detect HW MAC retry exhaustion even if a concurrent PKT_PONG / PKT_ACK /
+        // next-slot frame incremented espMacTxSuccess by dOk.
         bool hwMacExhausted =
-            (espMacTxSuccess == slot.sentMacOk) &&
-            ((uint32_t)(espMacAckTimeouts - slot.sentMacAckTo) >=
-             macRetryThresh);
-        if (espMacTxErrors != slot.sentMacErr || hwMacExhausted) {
+            (dAckTo >= macRetryThresh) &&
+            (dOk == 0UL || dAckTo >= (macRetryThresh + dOk * 2UL));
+        if (dErr != 0UL || hwMacExhausted) {
           // Hardware MAC dropped frame (error or exhausted all HW retries) ->
-          // trigger fast MAC-aware recovery across retries 0..5 instead of blind backoff
+          // trigger fast MAC-aware recovery across retries 0..5 (4 -> 7 -> 11 -> 18 -> 30 -> 50 ms)
           static const unsigned long kMacDropRtoUs[6] = {
-              4000UL, 8000UL, 14000UL, 22000UL, 36000UL, 60000UL};
+              4000UL, 7000UL, 11000UL, 18000UL, 30000UL, 50000UL};
           rtoUs = kMacDropRtoUs[(slot.retries < 5) ? slot.retries : 5];
-        } else if (slot.retries == 0 && espMacTxSuccess != slot.sentMacOk) {
-          // Hardware 802.11 ACK confirmed peer received frame -> avoid spurious
-          // duplicate at 12ms while peer's ULL-RUDP ACK is returning
+        } else if (slot.retries == 0 && dOk > 0UL && dAckTo < 4UL) {
+          // Clean hardware 802.11 ACK confirmed (low retry count) -> avoid spurious
+          // duplicate at 11ms while peer's ULL-RUDP ACK is returning
           rtoUs = 16000UL;
         }
       }

@@ -5,6 +5,25 @@ Format: Newest changes at the top. EVERY code, firmware, script, or config
 change MUST be logged here briefly — even when VERSION is not bumped.
 ================================================================================
 
+[v7.0.3] - 2026-12-21
+- ESP8266 MAC-Aware ARQ Flaw Fixes & Tighter ESP/PC ARQ Timings (`esp_firmware/src/main.cpp`,
+  `bridge/bridge_engine.py`, `tests/test_ultimate_bridge_suite.py`):
+  - **Atomic ESP MAC Counter Snapshot & Concurrent TX-OK Fix (`esp_firmware/src/main.cpp`):**
+    Added `readEspMacSnapshot()` (IRQ-atomic 3-word read of `espMacTxSuccess`/`espMacAckTimeouts`/
+    `espMacTxErrors`). Fixed `hwMacExhausted` so a concurrent `PKT_PONG`/`PKT_ACK`/next-slot frame
+    incrementing `espMacTxSuccess` no longer masks `dAckTo >= macRetryThresh` or falsely triggers
+    the `16 ms` holdoff, and gated the `16 ms` holdoff to clean deliveries only (`dOk > 0 && dAckTo < 4`).
+  - **Tighter ESP Blind & MAC-Drop Schedules (`esp_firmware/src/main.cpp`):** Tightened ESP blind
+    ARQ table from `12, 18, 24, 36, 54, 80 ms` to `11, 11, 16, 26, 42, 70 ms` (cumulative
+    `11 -> 22 -> 38 ms`, staying under 50 ms even on 3 consecutive drops) and MAC-drop table from
+    `4, 8, 14, 22, 36, 60 ms` to `4, 7, 11, 18, 30, 50 ms`.
+  - **Tighter PC Adaptive ARQ Floor (`bridge/bridge_engine.py`):** Lowered RFC 6298 adaptive PC ARQ
+    clean-channel floor from `13 ms` to `10 ms` (keeping `28 ms` congestion ceiling) with tighter
+    multipliers `(1.0, 1.0, 1.4, 2.0, 3.0)` (`10 -> 20 -> 34 ms` cumulative at clean baseline).
+  - **Verification:** Passed all 4 release gates (`52/52` tests) and verified on live ESP-01S UART0
+    loopback over `com0com` (`115200` baud, `CH=6`, `11G 12M`, `9,479/9,479` frames OK, `0` errors,
+    `med=3.14 ms` / `P99=12.08 ms` on 12 B and `med=7.78 ms` / `P99=16.83 ms` on 64 B).
+
 [v7.0.2] - 2026-12-21
 - Low-Latency Wi-Fi & PC Mobile Hotspot Toggle Speed Optimizations (`scripts/wifi_tuning_mode.ps1`,
   `scripts/pc_hotspot_mode.ps1`, `bridge/main_gui.py`):

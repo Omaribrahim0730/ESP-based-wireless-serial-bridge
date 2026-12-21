@@ -3993,34 +3993,52 @@ class TestUltimateBridgeSuite(unittest.TestCase):
         self.assertEqual(len(fast_retry), 1)
         self.assertEqual((unpack_ull(fast_retry[0][2])[5] >> 4) & 0x07, 1)
 
-        # Retry #2 also hits HW MAC drop -> fires at 8ms (not blind 18ms!)
+        # Retry #2 also hits HW MAC drop -> fires at 7ms (not blind 11ms!)
         fw.set_rf_telemetry(-50, -372, mac_ok=10, mac_ackto=130, mac_err=0)
-        fw.advance_time_ms(8.2)
+        fw.advance_time_ms(7.2)
         fw.step()
         fast_retry2 = fw.pop_all_udp_tx()
         self.assertEqual(len(fast_retry2), 1)
         self.assertEqual((unpack_ull(fast_retry2[0][2])[5] >> 4) & 0x07, 2)
 
-        # Retry #3 also hits HW MAC drop -> fires at 14ms (not blind 24ms!)
+        # Retry #3 also hits HW MAC drop -> fires at 11ms (not blind 16ms!)
         fw.set_rf_telemetry(-50, -372, mac_ok=10, mac_ackto=145, mac_err=0)
-        fw.advance_time_ms(14.2)
+        fw.advance_time_ms(11.2)
         fw.step()
         fast_retry3 = fw.pop_all_udp_tx()
         self.assertEqual(len(fast_retry3), 1)
         self.assertEqual((unpack_ull(fast_retry3[0][2])[5] >> 4) & 0x07, 3)
 
-        # Case B: HW 802.11 MAC ACK confirmed -> holds off past 12ms and retries at 16ms
+        # Case A2: Concurrent PONG/ACK incremented mac_ok by +1 while slot exhausted 15+2 HW retries
+        # -> MUST still trigger 4ms fast MAC-aware recovery (never masked to 16ms holdoff!)
         fw.reset()
         fw.push_udp_rx(syn_115k, ip="192.168.4.2", port=55000)
         fw.step()
         fw.pop_all_udp_tx()
-        fw.set_rf_telemetry(-50, -372, mac_ok=20, mac_err=0)
+        fw.set_rf_telemetry(-50, -372, mac_ok=50, mac_ackto=200, mac_err=0)
+        fw.push_uart_rx(b"CONCURRENT_OK_EXHAUST")
+        fw.advance_time_ms(3.0)
+        fw.step()
+        self.assertEqual(len(fw.pop_all_udp_tx()), 1)
+        fw.set_rf_telemetry(-50, -372, mac_ok=51, mac_ackto=217, mac_err=0)
+        fw.advance_time_ms(4.2)
+        fw.step()
+        conc_retry = fw.pop_all_udp_tx()
+        self.assertEqual(len(conc_retry), 1, "Concurrent mac_ok++ must not mask HW MAC exhaustion!")
+        self.assertEqual((unpack_ull(conc_retry[0][2])[5] >> 4) & 0x07, 1)
+
+        # Case B: Clean HW 802.11 MAC ACK (dOk>0, dAckTo<4) -> holds off past 12ms and retries at 16ms
+        fw.reset()
+        fw.push_udp_rx(syn_115k, ip="192.168.4.2", port=55000)
+        fw.step()
+        fw.pop_all_udp_tx()
+        fw.set_rf_telemetry(-50, -372, mac_ok=20, mac_ackto=10, mac_err=0)
         fw.push_uart_rx(b"MAC_OK_HOLDOFF")
         fw.advance_time_ms(3.0)
         fw.step()
         self.assertEqual(len(fw.pop_all_udp_tx()), 1)
-        fw.set_rf_telemetry(-50, -372, mac_ok=21, mac_err=0)  # Peer HW-ACKed frame!
-        fw.advance_time_ms(13.0)  # > 12ms default, < 16ms MAC-confirmed holdoff
+        fw.set_rf_telemetry(-50, -372, mac_ok=21, mac_ackto=11, mac_err=0)  # Clean HW-ACK (dAckTo=1 < 4)
+        fw.advance_time_ms(13.0)  # > 11ms default, < 16ms MAC-confirmed holdoff
         fw.step()
         self.assertEqual(len(fw.pop_all_udp_tx()), 0)
         fw.advance_time_ms(3.5)  # 16.5ms total -> retry #1
@@ -4029,16 +4047,32 @@ class TestUltimateBridgeSuite(unittest.TestCase):
         self.assertEqual(len(held_retry), 1)
         self.assertEqual((unpack_ull(held_retry[0][2])[5] >> 4) & 0x07, 1)
 
-        # 5. Verify PC-side Outlier-Clamped Jacobson/Karels Adaptive Fast-ARQ RTO [13..28 ms] in BridgeEngine
+        # Case B2: Heavy retry storm (dOk=1, dAckTo=6 >= 4) -> must NOT stretch to 16ms holdoff (fires at 11ms)
+        fw.reset()
+        fw.push_udp_rx(syn_115k, ip="192.168.4.2", port=55000)
+        fw.step()
+        fw.pop_all_udp_tx()
+        fw.set_rf_telemetry(-50, -372, mac_ok=30, mac_ackto=50, mac_err=0)
+        fw.push_uart_rx(b"NO_HOLDOFF_ON_STORM")
+        fw.advance_time_ms(3.0)
+        fw.step()
+        self.assertEqual(len(fw.pop_all_udp_tx()), 1)
+        fw.set_rf_telemetry(-50, -372, mac_ok=31, mac_ackto=56, mac_err=0)
+        fw.advance_time_ms(11.5)
+        fw.step()
+        storm_retry = fw.pop_all_udp_tx()
+        self.assertEqual(len(storm_retry), 1, "Retry storm (dAckTo>=4) must not extend RTO to 16ms holdoff!")
+
+        # 5. Verify PC-side Outlier-Clamped Jacobson/Karels Adaptive Fast-ARQ RTO [10..28 ms] in BridgeEngine
         eng = BridgeEngine(serial_port="MOCK", use_com0com=False, enable_wlan_diag=False)
         self.assertTrue(eng.adaptive_arq_enabled)
-        self.assertAlmostEqual(eng._compute_live_arq_rto(0), 0.013, places=5)
+        self.assertAlmostEqual(eng._compute_live_arq_rto(0), 0.010, places=5)
         for _ in range(10):
             eng._update_rtt_sample(3.0, had_retry=False)
-        self.assertAlmostEqual(eng._compute_live_arq_rto(0), 0.013, places=5)
+        self.assertAlmostEqual(eng._compute_live_arq_rto(0), 0.010, places=5)
         # Isolated >=60ms dwell outlier must be ignored completely; single 45ms tail must NOT slam RTO to 28ms
         eng._update_rtt_sample(110.0, had_retry=False)
-        self.assertAlmostEqual(eng._compute_live_arq_rto(0), 0.013, places=5)
+        self.assertAlmostEqual(eng._compute_live_arq_rto(0), 0.010, places=5)
         eng._update_rtt_sample(45.0, had_retry=False)
         self.assertLess(eng._compute_live_arq_rto(0), 0.018)
         for sample in (5.0, 22.0, 6.0, 24.0, 8.0, 26.0, 7.0, 25.0):
@@ -4048,7 +4082,7 @@ class TestUltimateBridgeSuite(unittest.TestCase):
         self.assertLessEqual(adapted, 0.028)
         self.assertAlmostEqual(eng._compute_live_arq_rto(6), ARQ_RTO_MAX_S, places=5)
         eng._reset_ull_state()
-        self.assertAlmostEqual(eng._compute_live_arq_rto(0), 0.013, places=5)
+        self.assertAlmostEqual(eng._compute_live_arq_rto(0), 0.010, places=5)
 
         eng_static = BridgeEngine(serial_port="MOCK", use_com0com=False, enable_wlan_diag=False, adaptive_arq_enabled=False)
         self.assertAlmostEqual(eng_static._compute_live_arq_rto(0), compute_arq_rto(0), places=5)
@@ -4126,12 +4160,12 @@ class TestUltimateBridgeSuite(unittest.TestCase):
            and DOES auto-restart when bridge was running before OTA.
         4. wifi_tuning_mode.ps1 Set-GenericAdvProp prioritizes RegistryKeyword before DisplayName.
         """
-        # 1. Tighter PC ARQ Retry #2 schedule
+        # 1. Tighter PC ARQ schedule (1.0x, 1.0x, 1.4x, 2.0x, 3.0x -> 10, 10, 14, 20, 30 ms at baseline)
         eng = BridgeEngine(serial_port="MOCK", use_com0com=False, enable_wlan_diag=False)
-        self.assertAlmostEqual(eng._compute_live_arq_rto(0), 0.013, places=5)
-        self.assertAlmostEqual(eng._compute_live_arq_rto(1), 0.013, places=5)
-        self.assertAlmostEqual(eng._compute_live_arq_rto(2), 0.0195, places=5)
-        self.assertAlmostEqual(eng._compute_live_arq_rto(3), 0.0286, places=5)
+        self.assertAlmostEqual(eng._compute_live_arq_rto(0), 0.010, places=5)
+        self.assertAlmostEqual(eng._compute_live_arq_rto(1), 0.010, places=5)
+        self.assertAlmostEqual(eng._compute_live_arq_rto(2), 0.014, places=5)
+        self.assertAlmostEqual(eng._compute_live_arq_rto(3), 0.020, places=5)
         self.assertAlmostEqual(eng._compute_live_arq_rto(6), ARQ_RTO_MAX_S, places=5)
 
         # 2. Verify wifi_tuning_mode.ps1 matches RegistryKeyword before DisplayName

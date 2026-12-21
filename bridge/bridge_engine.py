@@ -211,8 +211,8 @@ class BridgeEngine:
         self.max_rtt_ms = 0.0
         self.adaptive_arq_enabled = bool(kwargs.get('adaptive_arq_enabled', True))
         self._srtt_s = 0.004
-        self._rttvar_s = 0.002
-        self._adaptive_base_rto_s = 0.013
+        self._rttvar_s = 0.0015
+        self._adaptive_base_rto_s = 0.010
         self.arq_retries = 0
         self.esp_arq_retries = 0
         self.dup_acks = 0
@@ -315,8 +315,8 @@ class BridgeEngine:
             self.esp_mac_coll = 0
             self._esp_mac_last_raw = None
             self._srtt_s = 0.004
-            self._rttvar_s = 0.002
-            self._adaptive_base_rto_s = 0.013
+            self._rttvar_s = 0.0015
+            self._adaptive_base_rto_s = 0.010
             self._drain_serial_queue_locked()
             t = threading.Thread(target=self.run_bridge, name="BridgeMain", daemon=True)
             self._main_thread_ref = t
@@ -993,8 +993,8 @@ class BridgeEngine:
             self._uart_pending = None
             self._last_ack_progress = 0.0
             self._srtt_s = 0.004
-            self._rttvar_s = 0.002
-            self._adaptive_base_rto_s = 0.013
+            self._rttvar_s = 0.0015
+            self._adaptive_base_rto_s = 0.010
 
     @staticmethod
     def _pack_uart_cfg(settings: dict) -> bytes:
@@ -1196,7 +1196,7 @@ class BridgeEngine:
         else:
             self.avg_rtt_ms = (0.85 * self.avg_rtt_ms) + (0.15 * rtt_ms)
         if not had_retry and rtt_ms < 60.0:
-            # RFC 6298 Jacobson/Karels EWMA for adaptive PC ARQ floor [13..28 ms]:
+            # RFC 6298 Jacobson/Karels EWMA for adaptive PC ARQ floor [10..28 ms]:
             # Ignore isolated >=60ms RF/NIC dwell outliers and clamp single-sample err
             # to +-8ms so one post-dwell tail never slams the next 15 packets to 28ms,
             # while sustained congestion (Ch 11) still adapts smoothly to 20..28ms.
@@ -1205,7 +1205,7 @@ class BridgeEngine:
             err = max(-0.008, min(0.008, raw_err))
             self._srtt_s = max(0.001, self._srtt_s + 0.125 * err)
             self._rttvar_s = max(0.001, self._rttvar_s + 0.25 * (abs(err) - self._rttvar_s))
-            self._adaptive_base_rto_s = max(0.013, min(0.028, self._srtt_s + 4.5 * self._rttvar_s))
+            self._adaptive_base_rto_s = max(0.010, min(0.028, self._srtt_s + 4.5 * self._rttvar_s))
         if rtt_ms > self.max_rtt_ms:
             self.max_rtt_ms = rtt_ms
         if self.on_telemetry and (now_m - self._last_telem_cb_t) >= 0.25:
@@ -1216,15 +1216,15 @@ class BridgeEngine:
                 pass
 
     def _compute_live_arq_rto(self, retries: int) -> float:
-        """Return live ARQ timeout: adaptive [13..28 ms] base or static 12 ms.
+        """Return live ARQ timeout: adaptive [10..28 ms] base or static 12 ms.
 
-        Retry #1 and Retry #2 both use 1.0x base (e.g. 13 ms -> 26 ms cumulative)
-        so brief 15-25 ms 2-drop RF bursts recover ~6-10 ms faster without adding
-        false duplicate retries on normal packets.
+        Retry #1 and Retry #2 both use 1.0x base (e.g. 10 ms -> 20 ms -> 34 ms cumulative)
+        so 1-drop and 2-drop RF bursts recover faster on clean links while still adapting
+        smoothly up to 28 ms under 2.4 GHz congestion.
         """
         if not self.adaptive_arq_enabled:
             return compute_arq_rto(retries)
-        mults = (1.0, 1.0, 1.5, 2.2, 3.2)
+        mults = (1.0, 1.0, 1.4, 2.0, 3.0)
         base = self._adaptive_base_rto_s
         if retries <= 0:
             return min(base, ARQ_RTO_MAX_S)
