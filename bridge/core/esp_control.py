@@ -51,6 +51,14 @@ def format_esp_status_report(raw_line: str, app_version: str = BRIDGE_VERSION, d
     uptime = cfg.get('UPTIME', 'N/A')
     reset_reason = cfg.get('RESET', 'N/A')
     heap = cfg.get('HEAP', 'N/A')
+    heap_min = cfg.get('HEAP_MIN')
+    heap_blk = cfg.get('HEAP_BLK')
+    heap_details = []
+    if heap_min:
+        heap_details.append(f"Min: {heap_min}")
+    if heap_blk:
+        heap_details.append(f"MaxBlock: {heap_blk}")
+    heap_str = f"{heap} ({', '.join(heap_details)})" if heap_details else heap
     proto = cfg.get('PROTO', 'UDP')
     data_conn = f"Active ({proto} Port 23 Session)" if cfg.get('DATA_CONN') == '1' else f"Ready ({proto} Port 23)"
     active_mode = cfg.get('MODE', 'AP')
@@ -82,6 +90,8 @@ def format_esp_status_report(raw_line: str, app_version: str = BRIDGE_VERSION, d
     mac_ackto = cfg.get('MAC_ACKTO')
     mac_coll = cfg.get('MAC_COLL')
     mac_err = cfg.get('MAC_ERR')
+    rx_ovr = cfg.get('RX_OVR')
+    strict_flag = cfg.get('STRICT')
 
     try:
         rssi_int = int(rssi)
@@ -148,11 +158,13 @@ def format_esp_status_report(raw_line: str, app_version: str = BRIDGE_VERSION, d
         except ValueError:
             pass
 
+    strict_tag = " [STRICT]" if strict_flag == '1' else ""
+    ovr_tag = f" | RX Overruns: {rx_ovr}" if (rx_ovr is not None and str(rx_ovr) != '0') else ""
     report = (
         f"  • Software Version: Bridge: v{app_version} (ULL-RUDP) | ESP Firmware: v{esp_ver} (MAC: {esp_mac})\n"
         f"  • Operating Mode  : {active_mode} (IP: {active_ip}, RF Channel: {rf_ch}, RSSI: {rssi_str})\n"
-        f"  • System Health   : Uptime: {uptime} | Free Heap: {heap} | Last Reset: {reset_reason}{power_line}\n"
-        f"  • Serial Tunnel   : {baud} baud, {config} | Transport: {data_conn}\n"
+        f"  • System Health   : Uptime: {uptime} | Free Heap: {heap_str} | Last Reset: {reset_reason}{power_line}\n"
+        f"  • Serial Tunnel   : {baud} baud, {config} | Transport: {data_conn}{strict_tag}{ovr_tag}\n"
         f"  • RF Settings     : PHY: {phy} | Data Rate: {rate} | TX Power: {power}{rf_diag_line}{pll_line}\n"
         f"  • SoftAP Config   : SSID: \"{ap_ssid}\" | Pass: \"{ap_pass}\" | Channel: {ap_ch}\n"
         f"  • Station Config  : SSID: \"{sta_ssid}\" | IP Config: {sta_ip}"

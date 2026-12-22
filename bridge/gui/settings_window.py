@@ -490,6 +490,30 @@ class SettingsWindow:
         self.whitelist_default_baud_entry.bind("<Return>", lambda e: app._sync_live_engine_settings())
         self.whitelist_default_baud_entry.bind("<FocusOut>", lambda e: app._sync_live_engine_settings())
 
+        strict_frame = self._make_card(parent, "Strict Lossless Mode (ECU / MCU Flashing)", padx=10, pady=6)
+        strict_frame.pack(fill=tk.X, pady=(0, 4))
+        ttk.Checkbutton(
+            strict_frame,
+            text="Enable Strict Lossless Mode (abort & halt bridge on any unrecoverable byte loss)",
+            variable=app.strict_mode_var,
+            style="Card.TCheckbutton",
+            command=app.on_strict_mode_toggled,
+        ).pack(anchor='w')
+        tk.Label(
+            strict_frame,
+            text=(
+                "Disables 350 ms gap skipping, gross desync fast-forward, ESP TX tombstoning, and silent "
+                "auto-reconnect. Any unrecoverable gap, ESP UART0 RX overflow, or link drop immediately "
+                "halts the bridge so flashing software aborts cleanly instead of writing shifted bytes."
+            ),
+            font=FONT_SMALL_ITALIC,
+            fg=FG_SECONDARY,
+            bg=BG_CARD,
+            anchor='w',
+            justify='left',
+            wraplength=scale_px(580, self._dpi_scale()),
+        ).pack(fill=tk.X, pady=(3, 0))
+
     def _build_logging_settings(self, parent):
         app = self.app
         log_frame = self._make_card(parent, "Logging & Diagnostics", padx=10, pady=6)

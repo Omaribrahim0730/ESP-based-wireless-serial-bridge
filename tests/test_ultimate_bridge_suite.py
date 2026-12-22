@@ -2471,6 +2471,8 @@ class TestUltimateBridgeSuite(unittest.TestCase):
                     "Flush Buffers",
                     "Reset ESP",
                     "Query ESP",
+                    "---",
+                    "Strict Lossless Mode (ECU Flashing)",
                 ],
             )
             with patch.object(app1.settings_dialog, "query_esp_settings") as mock_q:
@@ -3699,7 +3701,8 @@ class TestUltimateBridgeSuite(unittest.TestCase):
         from unittest.mock import MagicMock
         from core.protocol import (
             ULL_MAGIC, PKT_SYN, PKT_PING, PKT_PONG, FLAG_NONE,
-            ULL_HEADER_STRUCT, UART_CFG_STRUCT, PING_PAYLOAD_STRUCT, PONG_RF_TELEM_STRUCT,
+            ULL_HEADER_STRUCT, UART_CFG_STRUCT, PING_PAYLOAD_STRUCT,
+            PONG_RF_TELEM_STRUCT, PONG_FULL_TELEM_STRUCT,
         )
         from core.esp_control import format_esp_status_report
         from gui.theme import ACCENT_RED
@@ -3737,8 +3740,8 @@ class TestUltimateBridgeSuite(unittest.TestCase):
         pongs = [raw for _, _, raw in self.fw.pop_all_udp_tx() if len(raw) >= 8 and raw[1] == PKT_PONG]
         self.assertEqual(len(pongs), 1)
         body1 = pongs[0][8:]
-        self.assertEqual(len(body1), PONG_RF_TELEM_STRUCT.size)
-        tok, v_now, v_min, e_rssi, e_nf, ackto16, coll16, txok16 = PONG_RF_TELEM_STRUCT.unpack(body1)
+        self.assertEqual(len(body1), PONG_FULL_TELEM_STRUCT.size)
+        tok, v_now, v_min, e_rssi, e_nf, ackto16, coll16, txok16 = PONG_RF_TELEM_STRUCT.unpack_from(body1)
         self.assertEqual(tok, 0x12345678)
         self.assertEqual(e_rssi, -68)
         self.assertEqual(e_nf, -94)
@@ -4562,6 +4565,416 @@ class TestUltimateBridgeSuite(unittest.TestCase):
             f"Expected 1 deduplicated handshake error log across 5 failures, got {len(err_logs)}: {err_logs}",
         )
         self.assertIn("~2s", err_logs[0])
+
+    def test_b38_esp_rx_4kb_30ms_blackout_coalesce_and_low_ram_warning(self):
+        """Verify 4 KB ESP UART RX buffer, 30 ms blackout coalescing at activeSlots >= 3
+        with immediate flush when activeSlots drops to <= 2, and live 22-byte PKT_PONG
+        low-RAM / fragmentation alerts with hysteresis & legacy 16-byte backwards compatibility."""
+        import ctypes
+        from core.protocol import (
+            ULL_MAGIC, PKT_ACK, PKT_DATA, PKT_PING, PKT_PONG, FLAG_NONE,
+            ULL_HEADER_STRUCT, PING_PAYLOAD_STRUCT, PONG_RF_TELEM_STRUCT, PONG_FULL_TELEM_STRUCT,
+        )
+        from core.esp_control import format_esp_status_report
+
+        dll = self.fw.lib
+        dll.fw_get_uart_rx_buf_size.restype = ctypes.c_uint32
+        dll.fw_set_mock_heap.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+
+        # 1. ESP setup() configures 4096-byte UART0 RX ring buffer
+        self.assertEqual(dll.fw_get_uart_rx_buf_size(), 4096)
+
+        # 2. Normal low-latency flush up to activeSlots == 2; 30 ms blackout coalescing at
+        #    activeSlots >= 3, and IMMEDIATE flush once ACKs drain activeSlots to <= 2
+        self.link.establish_syn_session(baud=115200)
+        self.fw.pop_all_udp_tx()
+
+        # Put 3 unacked packets into ESP txWindow (verifying the 3rd flushes normally while activeSlots == 2)
+        self.fw.push_uart_rx(b"PKT1_12345")
+        self.fw.advance_time_ms(3.0)
+        self.fw.step()
+        self.fw.push_uart_rx(b"PKT2_67890")
+        self.fw.advance_time_ms(3.0)
+        self.fw.step()
+        self.fw.push_uart_rx(b"PKT3_ABCDE")
+        self.fw.advance_time_ms(3.0)
+        self.fw.step()
+        tx_first_three = [raw for _, _, raw in self.fw.pop_all_udp_tx() if len(raw) >= 8 and raw[1] == PKT_DATA]
+        self.assertEqual(len(tx_first_three), 3, "3rd packet must flush normally while activeSlots == 2")
+        self.assertEqual(self.fw.active_tx_window_count, 3)
+        seq1 = ULL_HEADER_STRUCT.unpack_from(tx_first_three[0])[2]
+
+        # Push 10 bytes while activeSlots == 3 -> must NOT flush at 12 ms (< 30 ms)
+        self.fw.push_uart_rx(b"HELD_BYTES")
+        self.fw.advance_time_ms(12.0)
+        self.fw.step()
+        tx_at_12 = [raw for _, _, raw in self.fw.pop_all_udp_tx() if len(raw) >= 8 and raw[1] == PKT_DATA and ULL_HEADER_STRUCT.unpack_from(raw)[2] > seq1 + 2]
+        self.assertEqual(len(tx_at_12), 0, "Should stay coalesced at 12 ms while activeSlots >= 3")
+
+        # Now PC ACKs seq1 -> activeSlots drops from 3 to 2 -> HELD_BYTES MUST flush immediately!
+        self.fw.push_udp_rx(
+            pack_ull(PKT_ACK, seq=0, ack=seq1, flags=FLAG_NONE),
+            ip=self.link.pc_ip,
+            port=self.link.pc_port,
+        )
+        self.fw.advance_time_ms(0.5)
+        self.fw.step()
+        tx_after_ack = [
+            unpack_ull(raw) for _, _, raw in self.fw.pop_all_udp_tx()
+            if len(raw) >= 8 and raw[1] == PKT_DATA and ULL_HEADER_STRUCT.unpack_from(raw)[2] == seq1 + 3
+        ]
+        self.assertEqual(len(tx_after_ack), 1, "Held bytes must flush immediately once activeSlots drops to <= 2!")
+        self.assertEqual(tx_after_ack[0][7], b"HELD_BYTES")
+
+        # Verify 30 ms timer flushes if activeSlots stays >= 3 (now seq1+1, seq1+2, seq1+3 unacked -> 3 slots)
+        self.assertEqual(self.fw.active_tx_window_count, 3)
+        self.fw.push_uart_rx(b"WAIT_30MS!")
+        self.fw.advance_time_ms(20.0)
+        self.fw.step()
+        tx_at_20 = [raw for _, _, raw in self.fw.pop_all_udp_tx() if len(raw) >= 8 and raw[1] == PKT_DATA and ULL_HEADER_STRUCT.unpack_from(raw)[2] == seq1 + 4]
+        self.assertEqual(len(tx_at_20), 0, "Should still hold at 20 ms while activeSlots >= 3")
+        self.fw.advance_time_ms(11.0)  # 31 ms total >= 30 ms
+        self.fw.step()
+        tx_at_31 = [unpack_ull(raw) for _, _, raw in self.fw.pop_all_udp_tx() if len(raw) >= 8 and raw[1] == PKT_DATA and ULL_HEADER_STRUCT.unpack_from(raw)[2] == seq1 + 4]
+        self.assertEqual(len(tx_at_31), 1, "Should flush after 30 ms blackout coalesce timeout")
+        self.assertEqual(tx_at_31[0][7], b"WAIT_30MS!")
+
+        # 3. Live 22-byte PKT_PONG heap telemetry, +STATUS reporting, and PC warn/crit/recovery alerts
+        def _send_ping_get_pong(tok_val):
+            self.fw.pop_all_udp_tx()
+            self.fw.push_udp_rx(
+                pack_ull(PKT_PING, seq=0, ack=0, payload=PING_PAYLOAD_STRUCT.pack(tok_val)),
+                ip=self.link.pc_ip,
+                port=self.link.pc_port,
+            )
+            self.fw.step()
+            pongs = [raw for _, _, raw in self.fw.pop_all_udp_tx() if len(raw) >= 8 and raw[1] == PKT_PONG]
+            self.assertEqual(len(pongs), 1)
+            return pongs[0]
+
+        eng = BridgeEngine(serial_port="COM99", use_com0com=False, esp_host="127.0.0.1")
+        warns, errs, infos = [], [], []
+
+        def _feed_pong_to_engine(target_eng, pong_raw, tok_val):
+            target_eng._session_down.clear()
+            target_eng._ping_send_times[tok_val] = time.perf_counter() - 0.003
+            stop_ev = threading.Event()
+            pkts_iter = iter([(pong_raw, ("127.0.0.1", 23))])
+
+            def _fake_recv(_sz):
+                try:
+                    return next(pkts_iter)
+                except StopIteration:
+                    stop_ev.set()
+                    raise socket.timeout()
+
+            fake_sock = MagicMock()
+            fake_sock.recvfrom.side_effect = _fake_recv
+            target_eng.sock = fake_sock
+            target_eng.rx_thread(session_sock=fake_sock, session_stop=stop_ev)
+
+        with patch.object(eng.logger, "warning", side_effect=lambda msg, *a, **kw: warns.append(str(msg))), \
+             patch.object(eng.logger, "error", side_effect=lambda msg, *a, **kw: errs.append(str(msg))), \
+             patch.object(eng.logger, "info", side_effect=lambda msg, *a, **kw: infos.append(str(msg))):
+            # Healthy RAM (24 KB free, 20 KB max block) -> no warning
+            dll.fw_set_mock_heap(24576, 20480)
+            p_ok = _send_ping_get_pong(101)
+            self.assertEqual(len(p_ok[8:]), PONG_FULL_TELEM_STRUCT.size)
+            _feed_pong_to_engine(eng, p_ok, 101)
+            self.assertEqual(eng.esp_free_heap, 24576)
+            self.assertEqual(eng.esp_max_free_block, 20480)
+            self.assertEqual(len(warns), 0)
+            self.assertEqual(len(errs), 0)
+
+            # Check +STATUS includes HEAP_MIN and HEAP_BLK
+            st = self.fw.send_ctrl_command("STATUS")
+            self.assertIn("HEAP_MIN=24576B", st)
+            self.assertIn("HEAP_BLK=20480B", st)
+            rep, _ = format_esp_status_report(st)
+            self.assertIn("Min: 24576B", rep)
+            self.assertIn("MaxBlock: 20480B", rep)
+
+            # Drop to WARN level (10 KB free) -> exactly 1 WARN, no duplicate spam on repeat ping
+            dll.fw_set_mock_heap(10240, 8192)
+            p_warn1 = _send_ping_get_pong(102)
+            p_warn2 = _send_ping_get_pong(103)
+            _feed_pong_to_engine(eng, p_warn1, 102)
+            _feed_pong_to_engine(eng, p_warn2, 103)
+            self.assertEqual(len(warns), 1, f"Expected 1 debounced low-RAM warning, got: {warns}")
+            self.assertIn("low free RAM", warns[0])
+            self.assertEqual(len(errs), 0)
+
+            # Escalate to CRIT level (6 KB free, 3 KB max block) -> exactly 1 ERR
+            dll.fw_set_mock_heap(6144, 3072)
+            p_crit = _send_ping_get_pong(104)
+            _feed_pong_to_engine(eng, p_crit, 104)
+            self.assertEqual(len(errs), 1, f"Expected 1 critical low-RAM error, got: {errs}")
+            self.assertIn("critically low RAM", errs[0])
+
+            # Recover above hysteresis threshold (18 KB free, 14 KB max block) -> recovery SYS log
+            dll.fw_set_mock_heap(18432, 14336)
+            p_rec = _send_ping_get_pong(105)
+            _feed_pong_to_engine(eng, p_rec, 105)
+            self.assertTrue(any("free RAM recovered" in m for m in infos), f"Expected RAM recovery log, got: {infos}")
+            self.assertEqual(eng.health_low_ram_alerts, 2)
+
+        # 4. Backwards compatibility: legacy 16-byte PKT_PONG must decode cleanly with zero false RAM warnings
+        eng_old = BridgeEngine(serial_port="COM99", use_com0com=False, esp_host="127.0.0.1")
+        old_warns = []
+        legacy_body = PONG_RF_TELEM_STRUCT.pack(201, 3300, 3290, -55, -94, 1, 0, 50)
+        legacy_pong = ULL_HEADER_STRUCT.pack(ULL_MAGIC, PKT_PONG, 0, 0, 0, FLAG_NONE) + legacy_body
+        with patch.object(eng_old.logger, "warning", side_effect=lambda msg, *a, **kw: old_warns.append(str(msg))):
+            _feed_pong_to_engine(eng_old, legacy_pong, 201)
+        self.assertEqual(eng_old.esp_free_heap, 0)
+        self.assertEqual(len(old_warns), 0)
+
+    def test_b39_strict_lossless_mode_and_uart_rx_overrun_abort(self):
+        """Verify end-to-end Strict Lossless Mode (ECU Flashing) and ESP UART0 RX overflow detection:
+        1. PKT_SYN | FLAG_STRICT_MODE negotiates Strict Mode with ESP (echoed on PKT_SYN_ACK & +STATUS).
+        2. ESP aborts immediately with PKT_RST | FLAG_STRICT_ABORT (never skipping/tombstoning) on:
+           - 350 ms RX reorder gap (STRICT_ABORT_RX_GAP)
+           - Gross desync > 40 (STRICT_ABORT_GROSS_DESYNC)
+           - TX window slot expiration >= 1.0 s (STRICT_ABORT_TX_EXPIRE)
+           - UART0 RX buffer overrun via Serial.hasOverrun() (STRICT_ABORT_UART_OVERRUN)
+        3. Normal mode reports UART0 RX overruns via 24-byte PKT_PONG + +STATUS without dropping session.
+        4. PC BridgeEngine(strict_mode=True) halts completely (shutdown_event + on_strict_abort, NO silent
+           reconnect) and delivers ZERO post-hole bytes on RX gap timeout, gross desync, or ESP abort RST.
+        """
+        import ctypes
+        from core.protocol import (
+            ULL_MAGIC, PKT_SYN, PKT_SYN_ACK, PKT_DATA, PKT_PING, PKT_PONG, PKT_RST,
+            FLAG_NONE, FLAG_STRICT_MODE, FLAG_STRICT_ABORT,
+            STRICT_ABORT_RX_GAP, STRICT_ABORT_GROSS_DESYNC, STRICT_ABORT_TX_EXPIRE,
+            STRICT_ABORT_UART_OVERRUN,
+            ULL_HEADER_STRUCT, UART_CFG_STRUCT, PING_PAYLOAD_STRUCT, PONG_FULL_TELEM_STRUCT,
+        )
+        from core.esp_control import format_esp_status_report
+
+        dll = self.fw.lib
+        dll.fw_is_strict_mode_active.restype = ctypes.c_int
+        dll.fw_get_uart_rx_overruns.restype = ctypes.c_uint32
+
+        def _start_esp_strict_session(baud=115200):
+            self.fw.reset()
+            cfg = UART_CFG_STRUCT.pack(baud, 8, ord('N'), 1)
+            syn = ULL_HEADER_STRUCT.pack(ULL_MAGIC, PKT_SYN, 0, 0, 0, FLAG_STRICT_MODE) + cfg
+            self.fw.push_udp_rx(syn, ip=self.link.pc_ip, port=self.link.pc_port)
+            self.fw.step()
+            tx = self.fw.pop_all_udp_tx()
+            syn_acks = [unpack_ull(r) for _, _, r in tx if len(r) >= 8 and r[1] == PKT_SYN_ACK]
+            self.assertEqual(len(syn_acks), 1)
+            self.assertTrue(syn_acks[0][5] & FLAG_STRICT_MODE, "ESP must echo FLAG_STRICT_MODE in PKT_SYN_ACK")
+            self.assertEqual(dll.fw_is_strict_mode_active(), 1)
+            self.fw.pop_uart_wire_tx()
+
+        # 1. Verify Strict Mode negotiation & +STATUS STRICT=1
+        _start_esp_strict_session()
+        st_strict = self.fw.send_ctrl_command("STATUS")
+        self.assertIn("STRICT=1", st_strict)
+        rep_s, _ = format_esp_status_report(st_strict)
+        self.assertIn("[STRICT]", rep_s)
+
+        # 2a. ESP Strict Mode: 350 ms RX gap MUST abort (zero bytes written to UART0!)
+        self.fw.push_udp_rx(
+            pack_ull(PKT_DATA, seq=2, ack=0, payload=b"POST_HOLE"),
+            ip=self.link.pc_ip,
+            port=self.link.pc_port,
+        )
+        self.fw.step()
+        self.fw.pop_all_udp_tx()
+        self.fw.advance_time_ms(360.0)
+        self.fw.step()
+        rsts = [unpack_ull(r) for _, _, r in self.fw.pop_all_udp_tx() if len(r) >= 8 and r[1] == PKT_RST]
+        self.assertGreaterEqual(len(rsts), 1, "ESP must emit PKT_RST | FLAG_STRICT_ABORT on 350ms gap")
+        self.assertTrue(rsts[0][5] & FLAG_STRICT_ABORT)
+        self.assertEqual(rsts[0][7], bytes([STRICT_ABORT_RX_GAP]))
+        self.assertEqual(self.fw.pop_uart_wire_tx(), b"", "ESP must NOT write post-hole bytes to UART0 in Strict Mode")
+        self.assertEqual(dll.fw_is_session_active(), 0)
+
+        # 2b. ESP Strict Mode: Gross desync (diff > 40) MUST abort
+        _start_esp_strict_session()
+        self.fw.push_udp_rx(
+            pack_ull(PKT_DATA, seq=50, ack=0, payload=b"FAR_FUTURE"),
+            ip=self.link.pc_ip,
+            port=self.link.pc_port,
+        )
+        self.fw.step()
+        rsts_gd = [unpack_ull(r) for _, _, r in self.fw.pop_all_udp_tx() if len(r) >= 8 and r[1] == PKT_RST]
+        self.assertGreaterEqual(len(rsts_gd), 1)
+        self.assertTrue(rsts_gd[0][5] & FLAG_STRICT_ABORT)
+        self.assertEqual(rsts_gd[0][7], bytes([STRICT_ABORT_GROSS_DESYNC]))
+        self.assertEqual(self.fw.pop_uart_wire_tx(), b"")
+        self.assertEqual(dll.fw_is_session_active(), 0)
+
+        # 2c. ESP Strict Mode: TX window expiration (>= 1.0 s) MUST abort instead of tombstoning
+        _start_esp_strict_session()
+        self.fw.push_uart_rx(b"ECU_FLASH_REPLY")
+        self.fw.advance_time_ms(3.0)
+        self.fw.step()
+        self.fw.pop_all_udp_tx()
+        self.fw.advance_time_ms(1050.0)
+        self.fw.step()
+        rsts_tx = [unpack_ull(r) for _, _, r in self.fw.pop_all_udp_tx() if len(r) >= 8 and r[1] == PKT_RST]
+        self.assertGreaterEqual(len(rsts_tx), 1)
+        self.assertTrue(rsts_tx[0][5] & FLAG_STRICT_ABORT)
+        self.assertEqual(rsts_tx[0][7], bytes([STRICT_ABORT_TX_EXPIRE]))
+        self.assertEqual(dll.fw_is_session_active(), 0)
+
+        # 2d. ESP Strict Mode: UART0 RX overflow immediately emits PKT_RST | FLAG_STRICT_ABORT
+        _start_esp_strict_session()
+        dll.fw_trigger_uart_rx_overrun()
+        self.fw.step()
+        rst_ovr_raw = [r for _, _, r in self.fw.pop_all_udp_tx() if len(r) >= 8 and r[1] == PKT_RST]
+        self.assertGreaterEqual(len(rst_ovr_raw), 1)
+        parsed_ovr = unpack_ull(rst_ovr_raw[0])
+        self.assertTrue(parsed_ovr[5] & FLAG_STRICT_ABORT)
+        self.assertEqual(parsed_ovr[7], bytes([STRICT_ABORT_UART_OVERRUN]))
+        self.assertEqual(dll.fw_is_session_active(), 0)
+        self.assertEqual(dll.fw_get_uart_rx_overruns(), 1)
+
+        # 3. Normal mode: UART0 RX overrun stays connected, reports via 24-byte PKT_PONG & +STATUS, and logs PC [ERR]
+        self.fw.reset()
+        self.link.establish_syn_session(baud=115200)
+        self.assertEqual(dll.fw_is_strict_mode_active(), 0)
+        dll.fw_trigger_uart_rx_overrun()
+        self.fw.step()
+        self.assertEqual(dll.fw_is_session_active(), 1, "Normal mode should stay connected on UART RX overrun")
+        st_ovr = self.fw.send_ctrl_command("STATUS")
+        self.assertIn("RX_OVR=1", st_ovr)
+        rep_ovr, _ = format_esp_status_report(st_ovr)
+        self.assertIn("RX Overruns: 1", rep_ovr)
+
+        self.fw.pop_all_udp_tx()
+        self.fw.push_udp_rx(
+            pack_ull(PKT_PING, seq=0, ack=0, payload=PING_PAYLOAD_STRUCT.pack(777)),
+            ip=self.link.pc_ip,
+            port=self.link.pc_port,
+        )
+        self.fw.step()
+        pongs_ovr = [r for _, _, r in self.fw.pop_all_udp_tx() if len(r) >= 8 and r[1] == PKT_PONG]
+        self.assertEqual(len(pongs_ovr), 1)
+        self.assertEqual(PONG_FULL_TELEM_STRUCT.unpack_from(pongs_ovr[0], 8)[11], 1)
+
+        eng_norm = BridgeEngine(serial_port="COM99", use_com0com=False, esp_host="127.0.0.1", strict_mode=False)
+        norm_errs = []
+        stop_n = threading.Event()
+        it_n = iter([(pongs_ovr[0], ("127.0.0.1", 23))])
+
+        def _recv_n(_sz):
+            try:
+                return next(it_n)
+            except StopIteration:
+                stop_n.set()
+                raise socket.timeout()
+
+        fs_n = MagicMock()
+        fs_n.recvfrom.side_effect = _recv_n
+        eng_norm.sock = fs_n
+        eng_norm._ping_send_times[777] = time.perf_counter() - 0.002
+        with patch.object(eng_norm.logger, "error", side_effect=lambda m, *a, **kw: norm_errs.append(str(m))):
+            eng_norm.rx_thread(session_sock=fs_n, session_stop=stop_n)
+        self.assertEqual(eng_norm.esp_rx_overruns, 1)
+        self.assertEqual(eng_norm.health_rx_overruns, 1)
+        self.assertTrue(any("RX buffer overflow" in m for m in norm_errs), f"Expected RX overflow error, got: {norm_errs}")
+
+        # 4a. PC Strict Mode receiving ESP's PKT_RST | FLAG_STRICT_ABORT halts bridge & invokes callback
+        aborts = []
+        eng_s1 = BridgeEngine(
+            serial_port="COM99", use_com0com=False, esp_host="127.0.0.1",
+            strict_mode=True, on_strict_abort=lambda reason: aborts.append(reason),
+        )
+        stop_s1 = threading.Event()
+        it_s1 = iter([(rst_ovr_raw[0], ("127.0.0.1", 23))])
+
+        def _recv_s1(_sz):
+            try:
+                return next(it_s1)
+            except StopIteration:
+                stop_s1.set()
+                raise socket.timeout()
+
+        fs_s1 = MagicMock()
+        fs_s1.recvfrom.side_effect = _recv_s1
+        eng_s1.sock = fs_s1
+        eng_s1.rx_thread(session_sock=fs_s1, session_stop=stop_s1)
+        self.assertTrue(eng_s1.strict_aborted)
+        self.assertTrue(eng_s1.shutdown_event.is_set(), "Strict abort must set shutdown_event (no silent reconnect)")
+        self.assertEqual(len(aborts), 1)
+        self.assertIn("UART0 RX buffer overflow", aborts[0])
+
+        # 4b. PC Strict Mode: 350 ms RX gap MUST abort (zero bytes delivered) & send PKT_RST to ESP
+        aborts_gap = []
+        eng_s2 = BridgeEngine(
+            serial_port="COM99", use_com0com=False, esp_host="127.0.0.1",
+            strict_mode=True, on_strict_abort=lambda reason: aborts_gap.append(reason),
+        )
+        sent_to_esp = []
+        fs_s2 = MagicMock()
+        fs_s2.sendto.side_effect = lambda data, addr: sent_to_esp.append(data)
+        eng_s2.sock = fs_s2
+        eng_s2._target_addr = ("127.0.0.1", 23)
+        eng_s2._last_alive_time = time.time()
+        eng_s2._rx_expected_seq = 1
+        eng_s2._rx_reorder_buf[2] = b"MUST_NOT_DELIVER"
+        eng_s2._rx_reorder_gap_start = time.perf_counter() - 0.400
+        eng_s2._rx_reorder_gap_seq = 1
+        stop_s2 = threading.Event()
+        eng_s2.heartbeat_thread(session_sock=fs_s2, session_stop=stop_s2)
+        self.assertTrue(eng_s2.strict_aborted)
+        self.assertTrue(eng_s2.shutdown_event.is_set())
+        self.assertEqual(eng_s2._serial_tx_queue.qsize(), 0, "Must deliver ZERO post-hole bytes in Strict Mode")
+        self.assertEqual(len(aborts_gap), 1)
+        rst_from_pc = [r for r in sent_to_esp if len(r) >= 8 and r[1] == PKT_RST and (r[7] & FLAG_STRICT_ABORT)]
+        self.assertGreaterEqual(len(rst_from_pc), 1, "PC must send PKT_RST | FLAG_STRICT_ABORT to ESP")
+
+        # Verify ESP cleanly terminates session upon receiving PC's PKT_RST | FLAG_STRICT_ABORT
+        _start_esp_strict_session()
+        self.fw.push_udp_rx(rst_from_pc[0], ip=self.link.pc_ip, port=self.link.pc_port)
+        self.fw.step()
+        self.assertEqual(dll.fw_is_session_active(), 0, "ESP must immediately close session on PC PKT_RST")
+
+        # 5a. Regression (Audit Bug #2): Pre-session idle UART overrun MUST NOT carry into a fresh Strict session
+        self.fw.reset()
+        dll.fw_trigger_uart_rx_overrun()
+        self.fw.step()
+        self.assertEqual(dll.fw_get_uart_rx_overruns(), 0, "Idle pre-session overrun must not increment counter")
+        _start_esp_strict_session()
+        self.fw.pop_all_udp_tx()
+        self.fw.push_udp_rx(
+            pack_ull(PKT_PING, seq=0, ack=0, payload=PING_PAYLOAD_STRUCT.pack(888)),
+            ip=self.link.pc_ip,
+            port=self.link.pc_port,
+        )
+        self.fw.step()
+        pongs_clean = [r for _, _, r in self.fw.pop_all_udp_tx() if len(r) >= 8 and r[1] == PKT_PONG]
+        self.assertEqual(len(pongs_clean), 1)
+        self.assertEqual(PONG_FULL_TELEM_STRUCT.unpack_from(pongs_clean[0], 8)[11], 0)
+
+        # 5b. Regression (Audit Bug #1): TX window stall watchdog in Strict Mode MUST NOT deadlock on _udp_lock
+        aborts_stall = []
+        eng_s3 = BridgeEngine(
+            serial_port="COM99", use_com0com=False, esp_host="127.0.0.1",
+            strict_mode=True, on_strict_abort=lambda reason: aborts_stall.append(reason),
+        )
+        fs_s3 = MagicMock()
+        eng_s3.sock = fs_s3
+        eng_s3._target_addr = ("127.0.0.1", 23)
+        eng_s3._last_alive_time = time.time()
+        eng_s3._confirmed_settings = {"baudrate": 115200}
+        eng_s3._tx_window[1] = {
+            "pkt_type": PKT_DATA, "seq": 1, "payload": b"FLASH_BLK", "prev_data": b"",
+            "sent_time": time.perf_counter(), "first_sent_perf": time.perf_counter() - 10.0,
+            "idle_before_ms": 0.0, "retries": 0,
+        }
+        eng_s3._last_ack_progress = time.perf_counter() - 10.0
+        stop_s3 = threading.Event()
+        t_hb_stall = threading.Thread(target=eng_s3.heartbeat_thread, args=(fs_s3, stop_s3), daemon=True)
+        t_hb_stall.start()
+        t_hb_stall.join(timeout=1.0)
+        self.assertFalse(t_hb_stall.is_alive(), "heartbeat_thread deadlocked on _udp_lock during Strict TX stall abort!")
+        self.assertTrue(eng_s3.strict_aborted)
+        self.assertEqual(len(aborts_stall), 1)
+        self.assertIn("stall watchdog", aborts_stall[0])
 
 
 if __name__ == "__main__":

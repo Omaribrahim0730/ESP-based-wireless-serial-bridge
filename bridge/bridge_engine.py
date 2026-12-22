@@ -32,9 +32,18 @@ from core.protocol import (
     PKT_RST,
     FLAG_NONE,
     FLAG_NACK,
+    FLAG_STRICT_MODE,
+    FLAG_STRICT_ABORT,
     FLAG_FAST_UART,
     FLAG_RETRY_MASK,
     FLAG_DUP_ACK,
+    STRICT_ABORT_RX_GAP,
+    STRICT_ABORT_GROSS_DESYNC,
+    STRICT_ABORT_TX_EXPIRE,
+    STRICT_ABORT_UART_OVERRUN,
+    STRICT_ABORT_SERIAL_DROP,
+    STRICT_ABORT_LINK_DEAD,
+    STRICT_ABORT_REASONS,
     ULL_HEADER_STRUCT,
     UART_CFG_STRUCT,
     UART_CFG_V2_STRUCT,
@@ -42,6 +51,8 @@ from core.protocol import (
     PING_PAYLOAD_STRUCT,
     PONG_TELEM_STRUCT,
     PONG_RF_TELEM_STRUCT,
+    PONG_HEALTH_TELEM_STRUCT,
+    PONG_FULL_TELEM_STRUCT,
     DUP_ACK_TELEM_STRUCT,
     MAX_UDP_PAYLOAD,
     MAX_REDUNDANT_LEN,
@@ -70,6 +81,12 @@ from config import (
     HEARTBEAT_STEP_S,
     PING_FORCE_INTERVAL_S,
     PING_TELEM_REFRESH_S,
+    ESP_HEAP_WARN_BYTES,
+    ESP_HEAP_CRIT_BYTES,
+    ESP_HEAP_RECOVER_BYTES,
+    ESP_HEAP_BLK_WARN_BYTES,
+    ESP_HEAP_BLK_CRIT_BYTES,
+    ESP_HEAP_BLK_RECOVER_BYTES,
     SERIAL_PORT_TIMEOUT_S,
     SERIAL_READ_TIMEOUT_MS,
     SERIAL_WRITE_TIMEOUT_MS,
@@ -222,6 +239,17 @@ class BridgeEngine:
         self.rx_packets_total = 0
         self.esp_vcc_mv = 0
         self.esp_vcc_min_mv = 0
+        self.esp_free_heap = 0
+        self.esp_min_heap = 0
+        self.esp_max_free_block = 0
+        self.esp_rx_overruns = 0
+        self._esp_rx_overruns_last_raw = None
+        self.strict_mode = bool(kwargs.get('strict_mode', False))
+        self.strict_mode_confirmed = False
+        self.strict_aborted = False
+        self.strict_abort_reason = None
+        self.on_strict_abort = kwargs.get('on_strict_abort')
+        self._strict_abort_lock = threading.Lock()
         self.esp_rssi_dbm = None
         self.esp_noise_dbm = None
         self.esp_mac_tx_ok = 0
@@ -229,6 +257,8 @@ class BridgeEngine:
         self.esp_mac_coll = 0
         self._esp_mac_last_raw = None
         self._vcc_sag_warned = False
+        self._heap_warn_level = 0
+        self._heap_min_warned = False
         self.last_dup_esp_delta_ms = None
         self._last_forensic_log_t = 0.0
         self._session_connected_mono = 0.0
@@ -250,6 +280,9 @@ class BridgeEngine:
         self.health_scan_bursts = 0
         self.health_rx_freezes = 0
         self.health_pm_stalls = 0
+        self.health_low_ram_alerts = 0
+        self.health_rx_overruns = 0
+        self.health_strict_aborts = 0
 
         # Real-time RF/NIC Anomaly Detectors (off-channel scan, RX freeze, power-save wakeup)
         self._last_tx_data_perf = 0.0
@@ -323,12 +356,25 @@ class BridgeEngine:
             self.health_scan_bursts = 0
             self.health_rx_freezes = 0
             self.health_pm_stalls = 0
+            self.health_low_ram_alerts = 0
+            self.health_rx_overruns = 0
+            self.health_strict_aborts = 0
             self._last_tx_data_perf = 0.0
             self._last_big_stall = None
             self._recent_outbound_stalls.clear()
             self._last_scan_warn_t = 0.0
             self._last_rx_freeze_warn_t = 0.0
             self._last_pm_warn_t = 0.0
+            self.esp_free_heap = 0
+            self.esp_min_heap = 0
+            self.esp_max_free_block = 0
+            self.esp_rx_overruns = 0
+            self._esp_rx_overruns_last_raw = None
+            self.strict_mode_confirmed = False
+            self.strict_aborted = False
+            self.strict_abort_reason = None
+            self._heap_warn_level = 0
+            self._heap_min_warned = False
             self.esp_rssi_dbm = None
             self.esp_noise_dbm = None
             self.esp_mac_tx_ok = 0
@@ -414,6 +460,9 @@ class BridgeEngine:
             + self.health_scan_bursts
             + self.health_rx_freezes
             + self.health_pm_stalls
+            + self.health_low_ram_alerts
+            + self.health_rx_overruns
+            + self.health_strict_aborts
         )
         metrics = (
             f"1%Worst={t['p99_rtt_ms']:.1f}ms, PC-ARQ={t['arq_retries']}, "
@@ -442,6 +491,12 @@ class BridgeEngine:
                 parts.append(f"RxFreezes={self.health_rx_freezes}")
             if self.health_pm_stalls:
                 parts.append(f"PmStalls={self.health_pm_stalls}")
+            if self.health_low_ram_alerts:
+                parts.append(f"LowRAM={self.health_low_ram_alerts}")
+            if self.health_rx_overruns:
+                parts.append(f"RxOvr={self.health_rx_overruns}")
+            if self.health_strict_aborts:
+                parts.append(f"StrictAborts={self.health_strict_aborts}")
             self.logger.warning(
                 f"Session ({mins}m {secs:02d}s): {total_anomalies} issues ({', '.join(parts)}) | {metrics}",
                 extra={"category": log_helpers.WARN},
@@ -831,6 +886,14 @@ class BridgeEngine:
             'rx_packets': self.rx_packets_total,
             'esp_vcc_mv': self.esp_vcc_mv,
             'esp_vcc_min_mv': self.esp_vcc_min_mv,
+            'esp_free_heap': self.esp_free_heap,
+            'esp_min_heap': self.esp_min_heap,
+            'esp_max_free_block': self.esp_max_free_block,
+            'esp_rx_overruns': self.esp_rx_overruns,
+            'strict_mode': self.strict_mode,
+            'strict_mode_confirmed': self.strict_mode_confirmed,
+            'strict_aborted': self.strict_aborted,
+            'strict_abort_reason': self.strict_abort_reason,
             'esp_rssi_dbm': self.esp_rssi_dbm,
             'esp_noise_dbm': self.esp_noise_dbm,
             'esp_mac_tx_ok': self.esp_mac_tx_ok,
@@ -848,6 +911,9 @@ class BridgeEngine:
                 'scan_bursts': self.health_scan_bursts,
                 'rx_freezes': self.health_rx_freezes,
                 'pm_stalls': self.health_pm_stalls,
+                'low_ram_alerts': self.health_low_ram_alerts,
+                'rx_overruns': self.health_rx_overruns,
+                'strict_aborts': self.health_strict_aborts,
             },
         }
 
@@ -985,6 +1051,13 @@ class BridgeEngine:
             rx.join(timeout=0.5)
             hb.join(timeout=0.5)
             if not self.shutdown_event.is_set():
+                if self.strict_mode:
+                    self._trigger_strict_abort(
+                        STRICT_ABORT_LINK_DEAD,
+                        "UDP session interrupted mid-stream",
+                        send_rst=False,
+                    )
+                    break
                 if self._fast_reconnect:
                     self.logger.info("Re-handshaking immediately after ESP PKT_RST...",
                                      extra={"category": log_helpers.SYS})
@@ -1167,12 +1240,15 @@ class BridgeEngine:
         self.sock = udp_sock
 
         self._reset_ull_state()
+        self.strict_mode_confirmed = False
         cfg_payload = self._pack_uart_cfg(self.parser.current_settings)
-        syn_pkt = ULL_HEADER_STRUCT.pack(ULL_MAGIC, PKT_SYN, 0, 0, 0, FLAG_NONE) + cfg_payload
+        syn_flags = FLAG_STRICT_MODE if self.strict_mode else FLAG_NONE
+        syn_pkt = ULL_HEADER_STRUCT.pack(ULL_MAGIC, PKT_SYN, 0, 0, 0, syn_flags) + cfg_payload
 
         # Perform fast PKT_SYN -> PKT_SYN_ACK handshake (up to SYN_MAX_RETRIES x SYN_RETRY_INTERVAL_S)
         t0 = time.perf_counter()
         handshake_ok = False
+        syn_ack_flags = FLAG_NONE
         discovery_attempted = False
         for attempt in range(SYN_MAX_RETRIES):
             if self.shutdown_event.is_set():
@@ -1192,6 +1268,7 @@ class BridgeEngine:
                         magic, pkt_type, seq, ack, prev_len, flags = ULL_HEADER_STRUCT.unpack_from(data, 0)
                         if magic == ULL_MAGIC and pkt_type == PKT_SYN_ACK:
                             handshake_ok = True
+                            syn_ack_flags = flags
                             break
                 except (socket.timeout, TimeoutError):
                     break
@@ -1226,12 +1303,19 @@ class BridgeEngine:
 
         handshake_ms = (time.perf_counter() - t0) * 1000.0
         self._confirmed_settings = dict(self.parser.current_settings)
+        self.strict_mode_confirmed = bool(self.strict_mode and (syn_ack_flags & FLAG_STRICT_MODE))
         s = self._confirmed_settings
         fmt_str = f"{s['baudrate']} {s['bytesize']}{s['parity']}{int(s['stopbits'])}"
+        strict_tag = " [STRICT LOSSLESS]" if self.strict_mode else ""
         self.logger.info(
-            f"Connected: ESP {self.esp_host} ({fmt_str}, {handshake_ms:.1f}ms)",
+            f"Connected: ESP {self.esp_host} ({fmt_str}, {handshake_ms:.1f}ms){strict_tag}",
             extra={"category": log_helpers.SYS}
         )
+        if self.strict_mode and not self.strict_mode_confirmed:
+            self.logger.warning(
+                "ESP firmware did not confirm Strict Mode (older firmware) — OTA update ESP to enforce ESP-side lossless abort",
+                extra={"category": log_helpers.WARN},
+            )
         self.logger.info(f"UART {fmt_str}", extra={"category": log_helpers.DATA_UART})
 
         udp_sock.settimeout(0.25)
@@ -1239,6 +1323,7 @@ class BridgeEngine:
         now_perf = time.perf_counter()
         self._session_connected_mono = time.monotonic()
         self._esp_mac_last_raw = None
+        self._esp_rx_overruns_last_raw = None
         self._last_alive_time = now
         self._last_traffic_time = now
         with self._udp_lock:
@@ -1247,6 +1332,48 @@ class BridgeEngine:
 
     def is_connected(self):
         return self._connected.is_set()
+
+    def _trigger_strict_abort(self, reason_code: int, detail: str, send_rst: bool = True):
+        """Immediately halt the bridge session in Strict Mode to prevent silent byte loss.
+
+        Caller MUST NOT hold `self._udp_lock` (non-reentrant Lock).
+        """
+        with self._strict_abort_lock:
+            if self.strict_aborted:
+                return
+            self.strict_aborted = True
+            self.strict_abort_reason = detail
+            self.health_strict_aborts += 1
+
+        with self._udp_lock:
+            if send_rst:
+                reason_byte = bytes([reason_code & 0xFF])
+                try:
+                    self._send_raw_ull_packet(PKT_RST, seq=0, flags=FLAG_STRICT_ABORT, payload=reason_byte)
+                    self._send_raw_ull_packet(PKT_RST, seq=0, flags=FLAG_STRICT_ABORT, payload=reason_byte)
+                except Exception:
+                    pass
+            self._rx_reorder_buf.clear()
+            self._rx_reorder_gap_start = 0.0
+            self._rx_reorder_gap_seq = self._rx_expected_seq
+        self._drain_serial_queue_locked()
+        self._connected.clear()
+        self._session_down.set()
+        self.shutdown_event.set()
+        self._serial_stop_event.set()
+
+        self.logger.error(
+            f"STRICT MODE ABORT ({detail}) — bridge halted (no silent reconnect) to prevent byte loss!",
+            extra={"category": log_helpers.ERR},
+        )
+        self._record_timeline('STRICT_ABORT', reason_code=reason_code, detail=detail)
+
+        cb = self.on_strict_abort
+        if cb is not None:
+            try:
+                cb(detail)
+            except Exception:
+                pass
 
     def _current_ack_seq(self) -> int:
         return (self._rx_expected_seq - 1) & 0xFFFF
@@ -1739,6 +1866,13 @@ class BridgeEngine:
 
                     if (time.perf_counter() - t_enq) > SERIAL_WRITE_STALE_S:
                         self.health_serial_drops += 1
+                        if self.strict_mode:
+                            self._trigger_strict_abort(
+                                STRICT_ABORT_SERIAL_DROP,
+                                f"PC serial delivery stalled > {SERIAL_WRITE_STALE_S:.1f}s (refusing to discard bytes)",
+                                send_rst=True,
+                            )
+                            break
                         now = time.time()
                         if not self._ser_tx_stalled or (now - self._last_ser_stall_log) >= SERIAL_STALL_LOG_INTERVAL_S:
                             self._last_ser_stall_log = now
@@ -1904,6 +2038,19 @@ class BridgeEngine:
                     continue
 
                 if pkt_type == PKT_RST:
+                    if flags & FLAG_STRICT_ABORT:
+                        body_off = hdr_size + prev_len
+                        reason_code = datagram[body_off] if len(datagram) > body_off else STRICT_ABORT_LINK_DEAD
+                        reason_txt = STRICT_ABORT_REASONS.get(reason_code, f"ESP strict abort code {reason_code}")
+                        self._trigger_strict_abort(reason_code, f"ESP reported: {reason_txt}", send_rst=False)
+                        break
+                    if self.strict_mode:
+                        self._trigger_strict_abort(
+                            STRICT_ABORT_LINK_DEAD,
+                            "ESP reset or lost UDP session mid-stream",
+                            send_rst=False,
+                        )
+                        break
                     self.logger.warning(
                         "ESP reports no session (restart/timeout); re-handshaking",
                         extra={"category": log_helpers.WARN}
@@ -1955,12 +2102,32 @@ class BridgeEngine:
                     cur_len = body_len - prev_len
                     if cur_len >= PING_PAYLOAD_STRUCT.size:
                         if cur_len >= PONG_TELEM_STRUCT.size:
+                            heap_now = 0
+                            heap_min = 0
+                            heap_max_blk = 0
+                            rx_ovr_raw = None
                             if cur_len >= PONG_RF_TELEM_STRUCT.size:
-                                (
-                                    token, vcc_now, vcc_min,
-                                    esp_rssi, esp_noise,
-                                    mac_ackto16, mac_coll16, mac_txok16,
-                                ) = PONG_RF_TELEM_STRUCT.unpack_from(datagram, hdr_size + prev_len)
+                                if cur_len >= PONG_FULL_TELEM_STRUCT.size:
+                                    (
+                                        token, vcc_now, vcc_min,
+                                        esp_rssi, esp_noise,
+                                        mac_ackto16, mac_coll16, mac_txok16,
+                                        heap_now, heap_min, heap_max_blk,
+                                        rx_ovr_raw,
+                                    ) = PONG_FULL_TELEM_STRUCT.unpack_from(datagram, hdr_size + prev_len)
+                                elif cur_len >= PONG_HEALTH_TELEM_STRUCT.size:
+                                    (
+                                        token, vcc_now, vcc_min,
+                                        esp_rssi, esp_noise,
+                                        mac_ackto16, mac_coll16, mac_txok16,
+                                        heap_now, heap_min, heap_max_blk,
+                                    ) = PONG_HEALTH_TELEM_STRUCT.unpack_from(datagram, hdr_size + prev_len)
+                                else:
+                                    (
+                                        token, vcc_now, vcc_min,
+                                        esp_rssi, esp_noise,
+                                        mac_ackto16, mac_coll16, mac_txok16,
+                                    ) = PONG_RF_TELEM_STRUCT.unpack_from(datagram, hdr_size + prev_len)
                                 if -120 <= esp_rssi <= -5:
                                     self.esp_rssi_dbm = int(esp_rssi)
                                 elif esp_rssi == 0:
@@ -1979,6 +2146,96 @@ class BridgeEngine:
                                     self._esp_mac_last_raw = (mac_ackto16, mac_coll16, mac_txok16)
                             else:
                                 token, vcc_now, vcc_min = PONG_TELEM_STRUCT.unpack_from(datagram, hdr_size + prev_len)
+                            if rx_ovr_raw is not None:
+                                if self._esp_rx_overruns_last_raw is None:
+                                    self._esp_rx_overruns_last_raw = rx_ovr_raw
+                                    if rx_ovr_raw > 0:
+                                        self.esp_rx_overruns += rx_ovr_raw
+                                        self.health_rx_overruns += rx_ovr_raw
+                                        self.logger.error(
+                                            f"ESP UART0 RX buffer overflow detected ({rx_ovr_raw} overrun event(s)) — bytes lost on ESP RX!",
+                                            extra={"category": log_helpers.ERR},
+                                        )
+                                        if self.strict_mode:
+                                            self._trigger_strict_abort(
+                                                STRICT_ABORT_UART_OVERRUN,
+                                                f"ESP UART0 RX buffer overflow ({rx_ovr_raw} event(s))",
+                                                send_rst=True,
+                                            )
+                                            break
+                                else:
+                                    delta_ovr = (rx_ovr_raw - self._esp_rx_overruns_last_raw) & 0xFFFF
+                                    self._esp_rx_overruns_last_raw = rx_ovr_raw
+                                    if delta_ovr > 0:
+                                        self.esp_rx_overruns += delta_ovr
+                                        self.health_rx_overruns += delta_ovr
+                                        self.logger.error(
+                                            f"ESP UART0 RX buffer overflow! +{delta_ovr} overrun event(s) (total={self.esp_rx_overruns}) — target streamed faster than Wi-Fi drained",
+                                            extra={"category": log_helpers.ERR},
+                                        )
+                                        if self.strict_mode:
+                                            self._trigger_strict_abort(
+                                                STRICT_ABORT_UART_OVERRUN,
+                                                f"ESP UART0 RX buffer overflow (+{delta_ovr} event(s))",
+                                                send_rst=True,
+                                            )
+                                            break
+                            if heap_now > 0:
+                                self.esp_free_heap = int(heap_now)
+                                self.esp_min_heap = int(heap_min) if heap_min > 0 else int(heap_now)
+                                self.esp_max_free_block = int(heap_max_blk)
+                                is_crit = (
+                                    self.esp_free_heap < ESP_HEAP_CRIT_BYTES
+                                    or (0 < self.esp_max_free_block < ESP_HEAP_BLK_CRIT_BYTES)
+                                )
+                                is_warn = (
+                                    self.esp_free_heap < ESP_HEAP_WARN_BYTES
+                                    or (0 < self.esp_max_free_block < ESP_HEAP_BLK_WARN_BYTES)
+                                )
+                                is_recovered = (
+                                    self.esp_free_heap >= ESP_HEAP_RECOVER_BYTES
+                                    and (self.esp_max_free_block == 0 or self.esp_max_free_block >= ESP_HEAP_BLK_RECOVER_BYTES)
+                                )
+                                if is_crit and self._heap_warn_level < 2:
+                                    self._heap_warn_level = 2
+                                    self._heap_min_warned = True
+                                    self.health_low_ram_alerts += 1
+                                    self.logger.error(
+                                        f"ESP critically low RAM! Free={self.esp_free_heap / 1024.0:.1f} KB, "
+                                        f"Min={self.esp_min_heap / 1024.0:.1f} KB, "
+                                        f"MaxBlock={self.esp_max_free_block / 1024.0:.1f} KB (OOM/OTA failure risk)",
+                                        extra={"category": log_helpers.ERR},
+                                    )
+                                elif is_warn and self._heap_warn_level == 0:
+                                    self._heap_warn_level = 1
+                                    self._heap_min_warned = True
+                                    self.health_low_ram_alerts += 1
+                                    self.logger.warning(
+                                        f"ESP low free RAM detected! Free={self.esp_free_heap / 1024.0:.1f} KB, "
+                                        f"Min={self.esp_min_heap / 1024.0:.1f} KB, "
+                                        f"MaxBlock={self.esp_max_free_block / 1024.0:.1f} KB",
+                                        extra={"category": log_helpers.WARN},
+                                    )
+                                elif is_recovered and self._heap_warn_level > 0:
+                                    self._heap_warn_level = 0
+                                    self.logger.info(
+                                        f"ESP free RAM recovered: Free={self.esp_free_heap / 1024.0:.1f} KB, "
+                                        f"MaxBlock={self.esp_max_free_block / 1024.0:.1f} KB",
+                                        extra={"category": log_helpers.SYS},
+                                    )
+                                elif (
+                                    0 < self.esp_min_heap < ESP_HEAP_WARN_BYTES
+                                    and not self._heap_min_warned
+                                    and self._heap_warn_level == 0
+                                ):
+                                    self._heap_min_warned = True
+                                    self.health_low_ram_alerts += 1
+                                    self.logger.warning(
+                                        f"ESP transient low RAM dip recorded! Min={self.esp_min_heap / 1024.0:.1f} KB "
+                                        f"(Now={self.esp_free_heap / 1024.0:.1f} KB, "
+                                        f"MaxBlock={self.esp_max_free_block / 1024.0:.1f} KB)",
+                                        extra={"category": log_helpers.WARN},
+                                    )
                             if vcc_now == 0:
                                 self.esp_vcc_mv = 0
                                 self.esp_vcc_min_mv = 0
@@ -2063,18 +2320,21 @@ class BridgeEngine:
                             if to_deliver:
                                 self._deliver_rx_bytes(bytes(to_deliver))
                         elif diff > GROSS_DESYNC_DIFF:
-                            if esp_retries > 0:
-                                self.esp_arq_retries += esp_retries
-                            old_expected = self._rx_expected_seq
-                            new_expected = (seq + 1) & 0xFFFF
-                            self._rx_reorder_buf.clear()
-                            self._rx_reorder_gap_start = 0.0
-                            self._rx_expected_seq = new_expected
-                            self._rx_reorder_gap_seq = new_expected
-                            self._send_raw_ull_packet(PKT_ACK, flags=FLAG_NONE)
-                            if cur_data:
-                                self._deliver_rx_bytes(cur_data)
-                            gross_desync_info = (old_expected, new_expected)
+                            if self.strict_mode:
+                                gross_desync_info = (self._rx_expected_seq, (seq + 1) & 0xFFFF)
+                            else:
+                                if esp_retries > 0:
+                                    self.esp_arq_retries += esp_retries
+                                old_expected = self._rx_expected_seq
+                                new_expected = (seq + 1) & 0xFFFF
+                                self._rx_reorder_buf.clear()
+                                self._rx_reorder_gap_start = 0.0
+                                self._rx_expected_seq = new_expected
+                                self._rx_reorder_gap_seq = new_expected
+                                self._send_raw_ull_packet(PKT_ACK, flags=FLAG_NONE)
+                                if cur_data:
+                                    self._deliver_rx_bytes(cur_data)
+                                gross_desync_info = (old_expected, new_expected)
                         else:
                             if esp_retries > 0:
                                 if seq not in self._rx_reorder_buf:
@@ -2098,8 +2358,15 @@ class BridgeEngine:
                         diff=diff,
                     )
                     if gross_desync_info is not None:
-                        self.health_seq_skips += 1
                         old_exp, new_exp = gross_desync_info
+                        if self.strict_mode:
+                            self._trigger_strict_abort(
+                                STRICT_ABORT_GROSS_DESYNC,
+                                f"Gross RX sequence desync (seq={seq}, expected={old_exp}, diff={diff} > {GROSS_DESYNC_DIFF})",
+                                send_rst=True,
+                            )
+                            break
+                        self.health_seq_skips += 1
                         self.logger.warning(
                             f"Gross sequence desynchronization: seq={seq}, expected={old_exp}, "
                             f"diff={diff} > {GROSS_DESYNC_DIFF}; resetting reorder buffer and fast-forwarding to {new_exp}",
@@ -2174,55 +2441,79 @@ class BridgeEngine:
                 else:
                     if (now_wall - self._last_alive_time) >= LINK_DEAD_TIMEOUT:
                         if not self.shutdown_event.is_set() and not stop_ev.is_set() and self.sock is sock:
-                            self.logger.error(
-                                f"No UDP response from ESP for {LINK_DEAD_TIMEOUT:.1f}s; triggering fast re-sync",
-                                extra={"category": log_helpers.ERR}
-                            )
-                            self._session_down.set()
+                            if self.strict_mode:
+                                self._trigger_strict_abort(
+                                    STRICT_ABORT_LINK_DEAD,
+                                    f"No UDP response from ESP for {LINK_DEAD_TIMEOUT:.1f}s",
+                                    send_rst=True,
+                                )
+                            else:
+                                self.logger.error(
+                                    f"No UDP response from ESP for {LINK_DEAD_TIMEOUT:.1f}s; triggering fast re-sync",
+                                    extra={"category": log_helpers.ERR}
+                                )
+                                self._session_down.set()
                         stop_ev.set()
                         break
 
+                tx_stall_abort = None
                 with self._udp_lock:
                     if self._tx_window:
                         baud = self._confirmed_settings.get('baudrate', 9600) if self._confirmed_settings else 9600
                         unacked_payload_bytes = sum(len(e['payload']) for e in self._tx_window.values())
                         stall_limit = config.STALL_WATCHDOG_BASE_S + (unacked_payload_bytes * 10.0 / max(ESP_BAUD_MIN, baud))
                         if (now_perf - self._last_ack_progress) > stall_limit:
-                            self.logger.error(
-                                f"TX window stall watchdog expired ({now_perf - self._last_ack_progress:.2f}s > {stall_limit:.2f}s); resetting session",
-                                extra={"category": log_helpers.ERR}
-                            )
-                            self._session_down.set()
-                            stop_ev.set()
-                            break
+                            if self.strict_mode:
+                                tx_stall_abort = (
+                                    f"TX window stall watchdog expired "
+                                    f"({now_perf - self._last_ack_progress:.2f}s > {stall_limit:.2f}s)"
+                                )
+                            else:
+                                self.logger.error(
+                                    f"TX window stall watchdog expired ({now_perf - self._last_ack_progress:.2f}s > {stall_limit:.2f}s); resetting session",
+                                    extra={"category": log_helpers.ERR}
+                                )
+                                self._session_down.set()
+                                stop_ev.set()
+                                break
 
-                        for seq, entry in list(self._tx_window.items()):
-                            r = entry['retries']
-                            rto = self._compute_live_arq_rto(r)
-                            if (now_perf - entry['sent_time']) >= rto:
-                                entry['retries'] += 1
-                                entry['sent_time'] = now_perf
-                                self.arq_retries += 1
-                                try:
-                                    retry_flags = min(entry['retries'], 7) << 4
-                                    self._send_raw_ull_packet(
-                                        entry['pkt_type'],
-                                        seq=entry['seq'],
-                                        flags=retry_flags,
-                                        prev_data=entry['prev_data'],
-                                        payload=entry['payload'],
-                                    )
-                                    age_ms = (now_perf - entry.get('first_sent_perf', now_perf)) * 1000.0
-                                    self._record_timeline(
-                                        'UDP_RETRY',
-                                        t_perf=now_perf,
-                                        seq=entry['seq'],
-                                        retry=entry['retries'],
-                                        reason=f'RTO_{int(rto*1000)}MS',
-                                        age_ms=age_ms,
-                                    )
-                                except Exception:
-                                    pass
+                        if tx_stall_abort is None:
+                            for seq, entry in list(self._tx_window.items()):
+                                r = entry['retries']
+                                rto = self._compute_live_arq_rto(r)
+                                if (now_perf - entry['sent_time']) >= rto:
+                                    entry['retries'] += 1
+                                    entry['sent_time'] = now_perf
+                                    self.arq_retries += 1
+                                    try:
+                                        retry_flags = min(entry['retries'], 7) << 4
+                                        self._send_raw_ull_packet(
+                                            entry['pkt_type'],
+                                            seq=entry['seq'],
+                                            flags=retry_flags,
+                                            prev_data=entry['prev_data'],
+                                            payload=entry['payload'],
+                                        )
+                                        age_ms = (now_perf - entry.get('first_sent_perf', now_perf)) * 1000.0
+                                        self._record_timeline(
+                                            'UDP_RETRY',
+                                            t_perf=now_perf,
+                                            seq=entry['seq'],
+                                            retry=entry['retries'],
+                                            reason=f'RTO_{int(rto*1000)}MS',
+                                            age_ms=age_ms,
+                                        )
+                                    except Exception:
+                                        pass
+
+                if tx_stall_abort is not None:
+                    self._trigger_strict_abort(
+                        STRICT_ABORT_LINK_DEAD,
+                        tx_stall_abort,
+                        send_rst=True,
+                    )
+                    stop_ev.set()
+                    break
 
                 # UART_SET resend safety net (P6.4) — atomic check+send under _udp_lock
                 uart_resend_attempt = None
@@ -2249,6 +2540,7 @@ class BridgeEngine:
 
                 # Reorder buffer aging and sequence hole skipping (atomic delivery under _udp_lock)
                 gap_skip_log = None
+                strict_gap_abort = None
                 with self._udp_lock:
                     if self._rx_reorder_buf:
                         stale_keys = [k for k in self._rx_reorder_buf if seq_diff(k, self._rx_expected_seq) < 0]
@@ -2269,27 +2561,41 @@ class BridgeEngine:
                             )
                             skipped_count = seq_diff(lowest_seq, old_expected)
                             if skipped_count > 0:
-                                self._rx_expected_seq = lowest_seq
-                                drain_buf = bytearray()
-                                self._drain_rx_reorder_buf(drain_buf)
-                                if self._rx_reorder_buf:
-                                    self._rx_reorder_gap_start = now_perf
-                                    self._rx_reorder_gap_seq = self._rx_expected_seq
-                                    skip_flags = FLAG_NACK
+                                if self.strict_mode:
+                                    strict_gap_abort = (old_expected, lowest_seq, skipped_count, gap_age)
                                 else:
-                                    self._rx_reorder_gap_start = 0.0
-                                    self._rx_reorder_gap_seq = self._rx_expected_seq
-                                    skip_flags = FLAG_NONE
-                                try:
-                                    self._send_raw_ull_packet(PKT_ACK, flags=skip_flags)
-                                except OSError:
-                                    if not self.shutdown_event.is_set():
-                                        self._session_down.set()
-                                    stop_ev.set()
-                                    break
-                                if drain_buf:
-                                    self._deliver_rx_bytes(bytes(drain_buf))
-                                gap_skip_log = (old_expected, lowest_seq, skipped_count, gap_age)
+                                    self._rx_expected_seq = lowest_seq
+                                    drain_buf = bytearray()
+                                    self._drain_rx_reorder_buf(drain_buf)
+                                    if self._rx_reorder_buf:
+                                        self._rx_reorder_gap_start = now_perf
+                                        self._rx_reorder_gap_seq = self._rx_expected_seq
+                                        skip_flags = FLAG_NACK
+                                    else:
+                                        self._rx_reorder_gap_start = 0.0
+                                        self._rx_reorder_gap_seq = self._rx_expected_seq
+                                        skip_flags = FLAG_NONE
+                                    try:
+                                        self._send_raw_ull_packet(PKT_ACK, flags=skip_flags)
+                                    except OSError:
+                                        if not self.shutdown_event.is_set():
+                                            self._session_down.set()
+                                        stop_ev.set()
+                                        break
+                                    if drain_buf:
+                                        self._deliver_rx_bytes(bytes(drain_buf))
+                                    gap_skip_log = (old_expected, lowest_seq, skipped_count, gap_age)
+
+                if strict_gap_abort is not None:
+                    old_exp, low_seq, skipped_cnt, g_age = strict_gap_abort
+                    self._trigger_strict_abort(
+                        STRICT_ABORT_RX_GAP,
+                        f"RX reorder gap timeout ({g_age * 1000.0:.1f}ms >= {self.desync_gap_timeout_s * 1000.0:.1f}ms; "
+                        f"missing seq [{old_exp}..{(low_seq - 1) & 0xFFFF}], {skipped_cnt} pkts)",
+                        send_rst=True,
+                    )
+                    stop_ev.set()
+                    break
 
                 if gap_skip_log is not None:
                     self.health_seq_skips += 1

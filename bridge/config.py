@@ -75,10 +75,16 @@ NACK_MIN_INTERVAL_S: float = 0.0015   # 1.5 ms debounce between NACK-triggered r
 HEARTBEAT_STEP_S: float = 0.001       # 1.0 ms supervisor & ARQ timer loop step (paired with 1 ms Win32 timer)
 KEEPALIVE_IDLE_S: float = 0.100       # 100 ms idle UDP keep-alive ping interval
 PING_FORCE_INTERVAL_S: float = 0.250  # 250 ms forced ping interval under 1-way TX load
-PING_TELEM_REFRESH_S: float = 1.0     # 1.0 s RF/MAC/VCC telemetry ping cadence under continuous traffic
+PING_TELEM_REFRESH_S: float = 1.0     # 1.0 s RF/MAC/VCC/Heap telemetry ping cadence under continuous traffic
 LINK_DEAD_TIMEOUT: float = 1.0        # 1.0 s silence declares UDP session dead (< 1.5s ESP timeout)
 RECONNECT_DELAY: float = 0.5          # 500 ms backoff after failed handshake or dead-link drop
 RTT_SPIKE_LOG_MS: float = 40.0        # Log keep-alive RTT spikes >= 40 ms
+ESP_HEAP_WARN_BYTES: int = 12288      # 12 KB free heap warning threshold (headroom for SCAN/OTA)
+ESP_HEAP_CRIT_BYTES: int = 8192       # 8 KB free heap critical threshold (OOM reset risk)
+ESP_HEAP_RECOVER_BYTES: int = 14336   # 14 KB free heap hysteresis recovery threshold
+ESP_HEAP_BLK_WARN_BYTES: int = 6144   # 6 KB max contiguous block warning (4 KB OTA sector headroom)
+ESP_HEAP_BLK_CRIT_BYTES: int = 4096   # 4 KB max contiguous block critical (OTA allocation will fail)
+ESP_HEAP_BLK_RECOVER_BYTES: int = 7168  # 7 KB max contiguous block hysteresis recovery threshold
 SYN_RETRY_INTERVAL_S: float = 0.15    # 150 ms per PKT_SYN handshake attempt
 SYN_MAX_RETRIES: int = 10             # Up to 10 SYN attempts (1.5 s total)
 UART_SET_RESEND_DELAY_S: float = 0.100
@@ -153,9 +159,16 @@ __all__ = [
     "HEARTBEAT_STEP_S",
     "KEEPALIVE_IDLE_S",
     "PING_FORCE_INTERVAL_S",
+    "PING_TELEM_REFRESH_S",
     "LINK_DEAD_TIMEOUT",
     "RECONNECT_DELAY",
     "RTT_SPIKE_LOG_MS",
+    "ESP_HEAP_WARN_BYTES",
+    "ESP_HEAP_CRIT_BYTES",
+    "ESP_HEAP_RECOVER_BYTES",
+    "ESP_HEAP_BLK_WARN_BYTES",
+    "ESP_HEAP_BLK_CRIT_BYTES",
+    "ESP_HEAP_BLK_RECOVER_BYTES",
     "SYN_RETRY_INTERVAL_S",
     "SYN_MAX_RETRIES",
     "UART_SET_RESEND_DELAY_S",

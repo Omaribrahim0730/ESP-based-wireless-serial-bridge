@@ -141,7 +141,7 @@ RF_PRE_INIT() {
 #define DISCOVERY_PORT 2424 // Broadcast Device Discovery Port (UDP)
 
 #ifndef FIRMWARE_VERSION
-#define FIRMWARE_VERSION "7.0.5"
+#define FIRMWARE_VERSION "7.0.6"
 #endif
 
 // Default Serial Configuration on Boot
@@ -162,9 +162,12 @@ RF_PRE_INIT() {
 #define TX_WINDOW_SIZE 16
 #define RX_REORDER_SLOTS 8
 #define UART_TX_RING_SIZE 2048
+#define UART_RX_BUF_SIZE 4096
 
 // ULL-RUDP Timing Constants
 #define FAST_ARQ_RTO_US 11000 // 11.0 ms initial blind fast retransmission timeout
+#define BLACKOUT_COALESCE_US                                                   \
+  30000UL // 30.0 ms max coalescing per slot when >=3 unacked TX slots are in flight
 #define ARQ_RTO_MAX_US                                                         \
   80000 // 80.0 ms max backoff (cumulative 224 ms < 250 ms gap timeout)
 #define NACK_MIN_INTERVAL_US                                                   \
@@ -194,10 +197,20 @@ RF_PRE_INIT() {
 
 #define FLAG_NONE 0x00
 #define FLAG_NACK 0x01
+#define FLAG_STRICT_MODE                                                       \
+  0x02 // Bit 1: negotiated on PKT_SYN / PKT_SYN_ACK for strict lossless mode
+#define FLAG_STRICT_ABORT                                                      \
+  0x04 // Bit 2: set on PKT_RST when Strict Mode aborts on unrecoverable loss
 #define FLAG_FAST_UART                                                         \
   0x08 // Bit 3: set on PKT_DATA when ESP read UART & queued UDP in <=3.5ms
 #define FLAG_DUP_ACK                                                           \
   0x80 // Bit 7: set on PKT_ACK when ACKing an already-received duplicate seq
+
+// Strict Mode abort reason codes (1-byte payload carried on PKT_RST | FLAG_STRICT_ABORT)
+#define STRICT_ABORT_RX_GAP 1
+#define STRICT_ABORT_GROSS_DESYNC 2
+#define STRICT_ABORT_TX_EXPIRE 3
+#define STRICT_ABORT_UART_OVERRUN 4
 
 struct __attribute__((packed)) UllHeader {
   uint8_t magic;
@@ -279,7 +292,9 @@ WiFiClient controlClient;
 IPAddress udpRemoteIP;
 uint16_t udpRemotePort = 0;
 bool udpSessionActive = false;
+bool strictModeActive = false;
 unsigned long lastUdpActivityMs = 0;
+uint32_t espUartRxOverruns = 0;
 
 uint16_t txNextSeq = 1;
 uint16_t rxExpectedSeq = 1;
@@ -435,6 +450,22 @@ uint16_t lastTpwCalMv = 0;
 unsigned long lastVccSampleMs = 0;
 unsigned long loopMaxUs = 0;
 unsigned long espArqRetries = 0;
+
+// Free-heap & fragmentation health tracking (zero-jitter O(1) RAM reads)
+uint32_t heapMinBytes = 0xFFFFFFFFUL;
+unsigned long lastHeapSampleMs = 0;
+
+static inline uint16_t clampU16(uint32_t v) {
+  return (v > 65535UL) ? 65535U : (uint16_t)v;
+}
+
+static inline uint32_t sampleEspFreeHeap() {
+  uint32_t freeNow = ESP.getFreeHeap();
+  if (freeNow < heapMinBytes) {
+    heapMinBytes = freeNow;
+  }
+  return freeNow;
+}
 
 void sampleVccRail(bool isBoot = false) {
 #ifdef DISABLE_ADC_VCC
@@ -1484,6 +1515,7 @@ void invalidatePeerMacCache();
 void rebindNetworkServers() {
   abortOtaIfActive();
   udpSessionActive = false;
+  strictModeActive = false;
   invalidatePeerMacCache();
   dataUDP.stop();
   dataUDP.begin(DATA_PORT);
@@ -1798,6 +1830,33 @@ void sendUdpRawHeader(uint8_t pktType, uint16_t seq, uint16_t ack,
   dataUDP.beginPacket(udpRemoteIP, udpRemotePort);
   dataUDP.write(udpTxPacketBuf, sizeof(UllHeader) + payloadLen);
   dataUDP.endPacket();
+}
+
+void abortStrictSession(uint8_t reason) {
+  if (udpSessionActive && udpRemotePort != 0) {
+    // Send two back-to-back PKT_RST | FLAG_STRICT_ABORT datagrams so a single
+    // dropped UDP frame still notifies the PC immediately.
+    sendUdpRawHeader(PKT_RST, 0, currentAckSeq(), FLAG_STRICT_ABORT, &reason,
+                     1);
+    sendUdpRawHeader(PKT_RST, 0, currentAckSeq(), FLAG_STRICT_ABORT, &reason,
+                     1);
+  }
+  udpSessionActive = false;
+  strictModeActive = false;
+  resetUdpSessionState();
+}
+
+void pollUartRxOverrun() {
+  if (Serial.hasOverrun()) {
+    // Only count overruns during an active UDP session so idle pre-session
+    // UART chatter never triggers a false alarm or false Strict Mode abort.
+    if (udpSessionActive) {
+      espUartRxOverruns++;
+      if (strictModeActive) {
+        abortStrictSession(STRICT_ABORT_UART_OVERRUN);
+      }
+    }
+  }
 }
 
 static inline void readEspMacSnapshot(uint32_t &ok, uint32_t &ackTo,
@@ -2132,6 +2191,7 @@ void handleUdpData() {
 
   // 1. Drain any pending software UART TX ring bytes into hardware FIFO
   serviceUartTxRing();
+  pollUartRxOverrun();
 
   // 1b. If out-of-order packets in rxReorderBuf were deferred waiting for
   // uartTxRing space or drain (e.g. PKT_UART_SET waiting for uartTxCount == 0),
@@ -2205,6 +2265,10 @@ void handleUdpData() {
     if (hdr.pkt_type == PKT_SYN) {
       udpSessionActive = true;
       resetUdpSessionState();
+      strictModeActive = (hdr.flags & FLAG_STRICT_MODE) != 0;
+      // Clear any pre-session boot/idle overrun flag and reset session counter
+      (void)Serial.hasOverrun();
+      espUartRxOverruns = 0;
       invalidatePeerMacCache();
       if (curLen >= sizeof(UartConfigPayload)) {
         UartConfigPayload cfg;
@@ -2217,9 +2281,18 @@ void handleUdpData() {
       replyCfg.bits = currentDataBits;
       replyCfg.parity = (uint8_t)currentParity;
       replyCfg.stops = currentStopBits;
-      sendUdpRawHeader(PKT_SYN_ACK, 0, currentAckSeq(), FLAG_NONE,
+      sendUdpRawHeader(PKT_SYN_ACK, 0, currentAckSeq(),
+                       strictModeActive ? FLAG_STRICT_MODE : FLAG_NONE,
                        (const uint8_t *)&replyCfg, sizeof(replyCfg));
       continue;
+    }
+
+    // Handle explicit PKT_RST from PC (e.g. PC-side Strict Mode abort)
+    if (hdr.pkt_type == PKT_RST) {
+      udpSessionActive = false;
+      strictModeActive = false;
+      resetUdpSessionState();
+      return;
     }
 
     // Process cumulative ACK carried in this packet
@@ -2231,11 +2304,11 @@ void handleUdpData() {
 
     if (hdr.pkt_type == PKT_PING) {
       // Echo payload back in PKT_PONG with our latest cumulative ACK (clamped
-      // to max 16B). For standard 4B keep-alive pings, append live VCC
-      // telemetry [vccNowMv, vccMinMv] (u16 LE each) for zero-overhead GUI
-      // monitoring.
+      // to max 16B for non-standard payloads). For standard 4B keep-alive
+      // pings, append live VCC, RF/MAC, and heap health telemetry (22B total;
+      // backwards-compatible prefix layout for older 8B/16B PC parsers).
       if (curLen == 4) {
-        uint8_t pongBuf[16];
+        uint8_t pongBuf[24];
         uint16_t vNow = vccMonitorEnabled ? vccNowMv : 0;
         uint16_t vMin = vccMonitorEnabled
                             ? ((vccMinMv == 0xFFFF) ? vccNowMv : vccMinMv)
@@ -2245,6 +2318,12 @@ void handleUdpData() {
         uint16_t ackTo16 = (uint16_t)(espMacAckTimeouts & 0xFFFFu);
         uint16_t coll16 = (uint16_t)(espMacCollisions & 0xFFFFu);
         uint16_t txOk16 = (uint16_t)(espMacTxSuccess & 0xFFFFu);
+        uint32_t freeHeapNow = sampleEspFreeHeap();
+        uint16_t heapNow16 = clampU16(freeHeapNow);
+        uint16_t heapMin16 =
+            clampU16((heapMinBytes == 0xFFFFFFFFUL) ? freeHeapNow : heapMinBytes);
+        uint16_t heapMaxBlk16 = clampU16(ESP.getMaxFreeBlockSize());
+        uint16_t rxOvr16 = (uint16_t)(espUartRxOverruns & 0xFFFFu);
         memcpy(pongBuf, curData, 4);
         memcpy(pongBuf + 4, &vNow, 2);
         memcpy(pongBuf + 6, &vMin, 2);
@@ -2253,7 +2332,11 @@ void handleUdpData() {
         memcpy(pongBuf + 10, &ackTo16, 2);
         memcpy(pongBuf + 12, &coll16, 2);
         memcpy(pongBuf + 14, &txOk16, 2);
-        sendUdpRawHeader(PKT_PONG, 0, currentAckSeq(), FLAG_NONE, pongBuf, 16);
+        memcpy(pongBuf + 16, &heapNow16, 2);
+        memcpy(pongBuf + 18, &heapMin16, 2);
+        memcpy(pongBuf + 20, &heapMaxBlk16, 2);
+        memcpy(pongBuf + 22, &rxOvr16, 2);
+        sendUdpRawHeader(PKT_PONG, 0, currentAckSeq(), FLAG_NONE, pongBuf, 24);
       } else {
         uint16_t echoLen = (curLen > 16) ? 16 : curLen;
         sendUdpRawHeader(PKT_PONG, 0, currentAckSeq(), FLAG_NONE, curData,
@@ -2394,8 +2477,12 @@ void handleUdpData() {
             lastWideNackMs = nowMs;
           }
         } else {
-          // Gross desynchronization (d > 40): only fast-forward if packet can
-          // actually be applied (BUG-63-03)
+          // Gross desynchronization (d > 40): Strict Mode aborts immediately;
+          // Normal mode only fast-forwards if packet can be applied (BUG-63-03)
+          if (strictModeActive) {
+            abortStrictSession(STRICT_ABORT_GROSS_DESYNC);
+            return;
+          }
           if (!canApplyInOrderPacket(hdr.pkt_type, curLen)) {
             unsigned long nowMs = millis();
             if (!hasSentBpAck || (nowMs - lastBpAckMs >= 5)) {
@@ -2438,6 +2525,10 @@ void handleUdpData() {
         rxReorderGapSeq = rxExpectedSeq;
       } else if ((unsigned long)(nowMs - rxReorderGapStartMs) >=
                  REORDER_GAP_TIMEOUT_MS) {
+        if (strictModeActive) {
+          abortStrictSession(STRICT_ABORT_RX_GAP);
+          return;
+        }
         int minIdx = -1;
         for (int i = 0; i < RX_REORDER_SLOTS; i++) {
           if (rxReorderBuf[i].active) {
@@ -2475,6 +2566,7 @@ void handleUdpData() {
   if (udpSessionActive &&
       (millis() - lastUdpActivityMs > UDP_SESSION_TIMEOUT_MS)) {
     udpSessionActive = false;
+    strictModeActive = false;
     ackPending = false;
   }
 
@@ -2486,11 +2578,16 @@ void handleUdpData() {
     // Only reclaim an expired TX slot (>1.0s unacked) if all 16 slots are full
     // and new UART RX bytes are waiting, otherwise convert to 0-byte tombstone
     // so sequence continuity is preserved without 250ms gap stalls.
+    // In Strict Mode, never evict or tombstone — abort immediately instead.
     bool windowSaturated =
         (countActiveTxSlots() >= TX_WINDOW_SIZE) && (Serial.available() > 0);
     for (int i = 0; i < TX_WINDOW_SIZE; i++) {
       if (txWindow[i].active &&
           (nowMs - txWindow[i].firstSentMs >= TX_EXPIRE_TIMEOUT_MS)) {
+        if (strictModeActive) {
+          abortStrictSession(STRICT_ABORT_TX_EXPIRE);
+          return;
+        }
         if (windowSaturated) {
           txWindow[i].active = false;
           windowSaturated = false;
@@ -2556,6 +2653,9 @@ void handleUdpData() {
     // in Serial RX FIFO when all 16 slots are active, and coalesce larger
     // frames when multiple unacked packets are in flight during a Wi-Fi
     // blackout.
+    pollUartRxOverrun();
+    if (!udpSessionActive)
+      return;
     int avail = Serial.available();
     int activeSlots = countActiveTxSlots();
     nowUs = micros();
@@ -2606,7 +2706,7 @@ void handleUdpData() {
       }
 
       bool shouldFlush = false;
-      if (activeSlots < 2) {
+      if (activeSlots < 3) {
         bool lineIdleAfterFrame =
             ((unsigned long)(nowUs - rxLastNewByteUs) >= idleGapUs);
         bool maxWaitReached =
@@ -2614,13 +2714,16 @@ void handleUdpData() {
         shouldFlush = (avail >= COALESCE_BURST_BYTES) || lineIdleAfterFrame ||
                       maxWaitReached;
       } else {
-        // Unacknowledged packets are already in flight (15ms RTT or 50-120ms
-        // blackout): Coalesce up to MAX_UDP_PAYLOAD (256B) or 12ms per slot so
-        // 16 slots span >200ms
+        // 3+ unacked packets already in flight (Wi-Fi stall/blackout):
+        // Coalesce up to MAX_UDP_PAYLOAD (256B) or BLACKOUT_COALESCE_US (30ms)
+        // per slot so remaining TX slots pack full 256B frames at 115200+ baud,
+        // without delaying normal 2-3 packet bursts (e.g. 64B @ 115200 baud).
+        // As soon as ACKs drain activeSlots back to <=2, the activeSlots < 3
+        // branch immediately resumes low-latency flushing on the next loop().
         bool lineIdleLong =
-            ((unsigned long)(nowUs - rxLastNewByteUs) >= 12000UL);
+            ((unsigned long)(nowUs - rxLastNewByteUs) >= BLACKOUT_COALESCE_US);
         bool maxBlackoutWait =
-            ((unsigned long)(nowUs - rxFirstByteUs) >= 12000UL);
+            ((unsigned long)(nowUs - rxFirstByteUs) >= BLACKOUT_COALESCE_US);
         shouldFlush =
             (avail >= (int)MAX_UDP_PAYLOAD) || lineIdleLong || maxBlackoutWait;
       }
@@ -2758,17 +2861,25 @@ void sendStatus(WiFiClient &client) {
                            ? avg_freqoffset_sta_freqcal
                            : AvgFreqOffsetInOneChk;
 
+  uint32_t freeHeapNow = sampleEspFreeHeap();
+  uint32_t minHeapOut =
+      (heapMinBytes == 0xFFFFFFFFUL) ? freeHeapNow : heapMinBytes;
+  uint32_t maxBlkNow = ESP.getMaxFreeBlockSize();
+
   client.printf(
-      "+STATUS:VER=\"%s\",MAC=\"%s\",UPTIME=%lus,RESET=\"%s\",HEAP=%uB,DATA_"
+      "+STATUS:VER=\"%s\",MAC=\"%s\",UPTIME=%lus,RESET=\"%s\",HEAP=%uB,"
+      "HEAP_MIN=%uB,HEAP_BLK=%uB,DATA_"
       "CONN=%d,MODE=%s,PHY=%s,POWER=%u,RATE=%s,CH=%u,IP=\"%s\",RSSI=%d,"
       "FALLBACK=%d,"
       "BAUD=%u,CONFIG=%u%c%u,AP_SSID=\"%s\",AP_PASS=\"%s\",AP_CH=%u,STA_SSID="
       "\"%s\",STA_PASS=\"%s\",STA_IP=\"%s\",PROTO=\"UDP\",VCC=%u,VCC_BOOT=%u,"
       "VCC_MIN=%u,VCC_RIPPLE=%u,VCC_MON=%d,LOOP_MAX=%lu,ESP_ARQ=%lu,"
       "PLL_OFF=%d,FREQ_FILT=%d,FREQ_RAW=%d,NOISE=%d,"
-      "MAC_OK=%lu,MAC_ACKTO=%lu,MAC_COLL=%lu,MAC_ERR=%lu\r\n",
+      "MAC_OK=%lu,MAC_ACKTO=%lu,MAC_COLL=%lu,MAC_ERR=%lu,"
+      "RX_OVR=%lu,STRICT=%d\r\n",
       FIRMWARE_VERSION, WiFi.macAddress().c_str(), millis() / 1000,
-      resetReason.c_str(), ESP.getFreeHeap(), udpSessionActive ? 1 : 0,
+      resetReason.c_str(), freeHeapNow, minHeapOut, maxBlkNow,
+      udpSessionActive ? 1 : 0,
       isFallbackAP ? "FALLBACK_AP"
                    : (bridgeCfg.wifi_mode == MODE_STA ? "STA" : "AP"),
       getActualPhyModeStr(), bridgeCfg.tx_power, getDataRateStr(), activeCh,
@@ -2779,7 +2890,8 @@ void sendStatus(WiFiClient &client) {
       vccBootMv, vccMinOut, vccRipple, vccMonitorEnabled ? 1 : 0, loopMaxUs,
       espArqRetries, (int)pllOffKhz, (int)freqFiltKhz, (int)freqRawKhz,
       noiseDbm, (unsigned long)macTxOk, (unsigned long)macAckTo,
-      (unsigned long)macColl, (unsigned long)macTxErr);
+      (unsigned long)macColl, (unsigned long)macTxErr,
+      (unsigned long)espUartRxOverruns, strictModeActive ? 1 : 0);
 }
 
 void processControlCommand(const char *line) {
@@ -3248,6 +3360,7 @@ void processControlCommand(const char *line) {
 
     // Pause UDP session during OTA flash writes
     udpSessionActive = false;
+    strictModeActive = false;
     resetUdpSessionState();
 
     if (!Update.begin(fsize, U_FLASH)) {
@@ -3456,7 +3569,7 @@ void handleDiscoveryUDP() {
 // 9. SETUP & MAIN LOOP
 // ============================================================================
 void setup() {
-  Serial.setRxBufferSize(1024);
+  Serial.setRxBufferSize(UART_RX_BUF_SIZE);
   applySerialConfig();
 
   if (USE_LED_INDICATOR) {
@@ -3480,9 +3593,12 @@ void setup() {
   // Apply tuned UDP IP_TOS (default 0x00 / AC_BE with tuned EDCA)
   applyUdpVoiceQoS();
 
-  // Sample baseline 3.3V power rail voltage at boot
+  // Sample baseline 3.3V power rail voltage and free heap watermark at boot
   sampleVccRail(true);
   lastVccSampleMs = millis();
+  heapMinBytes = 0xFFFFFFFFUL;
+  sampleEspFreeHeap();
+  lastHeapSampleMs = lastVccSampleMs;
 }
 
 void loop() {
@@ -3509,6 +3625,16 @@ void loop() {
     if (lastVccSampleMs == 0 || (nowMs - lastVccSampleMs >= 500)) {
       lastVccSampleMs = nowMs;
       sampleVccRail(false);
+    }
+  }
+
+  // 3c. Periodic free-heap low-watermark sampling (10 Hz, O(1) RAM read,
+  // zero RF/ADC pause — captures brief RAM dips between PKT_PING intervals)
+  {
+    unsigned long nowMs = millis();
+    if (lastHeapSampleMs == 0 || (nowMs - lastHeapSampleMs >= 100)) {
+      lastHeapSampleMs = nowMs;
+      sampleEspFreeHeap();
     }
   }
 

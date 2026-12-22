@@ -83,6 +83,7 @@ __declspec(dllexport) void fw_init() {
     Serial.wire_tx_history.clear();
     Serial.hw_tx_fifo_cap = 128;
     Serial.baud_rate = DEFAULT_BAUDRATE;
+    Serial.rx_overrun = false;
     Serial.flush_calls = 0;
     dataUDP.rx_queue.clear();
     dataUDP.tx_queue.clear();
@@ -114,6 +115,8 @@ __declspec(dllexport) void fw_init() {
     activeCoalesceMode = 1;
     activeBeaconIntMs = 100;
     ESP.mock_vcc_mv = 3384;
+    ESP.mock_free_heap = 40000;
+    ESP.mock_max_free_block = 36000;
     vccMonitorEnabled = false;
     vccBootMv = 0;
     vccNowMv = 0;
@@ -121,6 +124,8 @@ __declspec(dllexport) void fw_init() {
     vccMaxMv = 0;
     lastTpwCalMv = 0;
     lastVccSampleMs = 0;
+    heapMinBytes = 0xFFFFFFFFUL;
+    lastHeapSampleMs = 0;
     phy_freq_offset = 0;
     TestStaFreqCalValFilter = 0;
     avg_freqoffset_sta_freqcal = 0;
@@ -134,6 +139,8 @@ __declspec(dllexport) void fw_init() {
     espMacCollisions = 0;
     invalidatePeerMacCache();
     udpSessionActive = false;
+    strictModeActive = false;
+    espUartRxOverruns = 0;
     udpRemotePort = 0;
     serialInitialized = false;
     currentBaudRate = DEFAULT_BAUDRATE;
@@ -397,6 +404,14 @@ __declspec(dllexport) uint32_t fw_get_ac_param_packed() {
 __declspec(dllexport) int fw_get_softap_beacon_ms() { return WiFi.last_softap_beacon_ms; }
 __declspec(dllexport) int fw_is_ota_mode() { return isOtaMode ? 1 : 0; }
 __declspec(dllexport) void fw_disconnect_ctrl_client() { controlClient.is_connected = false; }
+__declspec(dllexport) void fw_set_mock_heap(uint32_t free_heap, uint32_t max_block) {
+    ESP.mock_free_heap = free_heap;
+    ESP.mock_max_free_block = max_block;
+}
+__declspec(dllexport) uint32_t fw_get_uart_rx_buf_size() { return (uint32_t)Serial.rx_buf_size; }
+__declspec(dllexport) void fw_trigger_uart_rx_overrun() { Serial.rx_overrun = true; }
+__declspec(dllexport) int fw_is_strict_mode_active() { return strictModeActive ? 1 : 0; }
+__declspec(dllexport) uint32_t fw_get_uart_rx_overruns() { return espUartRxOverruns; }
 
 __declspec(dllexport) void fw_loop() {
     loop();

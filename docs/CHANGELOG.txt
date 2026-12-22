@@ -5,7 +5,43 @@ Format: Newest changes at the top. EVERY code, firmware, script, or config
 change MUST be logged here briefly — even when VERSION is not bumped.
 ================================================================================
 
-[Unreleased / v7.0.5+] - 2026-12-21
+[v7.0.6] - 2026-12-22
+- Strict Lossless Mode (ECU / MCU Flashing) & ESP UART0 RX Overflow Detection (`esp_firmware/src/main.cpp`,
+  `bridge/core/protocol.py`, `bridge/bridge_engine.py`, `bridge/core/esp_control.py`, `bridge/main_gui.py`,
+  `bridge/gui/settings_window.py`, `tests/mock_sdk/*`, `tests/test_ultimate_bridge_suite.py`):
+  - **End-to-End Strict Lossless Mode (`FLAG_STRICT_MODE` / `FLAG_STRICT_ABORT`):** Negotiated on
+    `PKT_SYN` / `PKT_SYN_ACK` (opt-in toggle in Settings -> Serial Framing and Quick Actions, saved in
+    `gui_settings.json`). Disables 350 ms gap skipping, gross desync fast-forward, ESP TX slot
+    eviction/tombstoning, PC stale-serial drops, and silent auto-reconnect. Any unrecoverable loss or
+    mid-stream link drop sends `PKT_RST | FLAG_STRICT_ABORT` (with 1-byte reason code) and immediately
+    halts the bridge with a red `STRICT ABORT` status banner so flashing software aborts cleanly.
+  - **ESP UART0 RX Overflow Detection (`Serial.hasOverrun()`):** Polls hardware/SW RX overrun in `loop()`,
+    reports cumulative `rx_overruns` in `PKT_PONG` (24-byte `PONG_FULL_TELEM_STRUCT`, backwards-compatible)
+    and `+STATUS` (`RX_OVR`), logs `[ERR]` + `RxOvr` scorecard / status indicator in Normal mode, and
+    immediately triggers Strict Abort (`STRICT_ABORT_UART_OVERRUN`) in Strict Mode.
+  - Added native C++ + Python regression test `test_b39_strict_lossless_mode_and_uart_rx_overrun_abort`
+    (also covering audit fixes: non-deadlocking TX stall watchdog abort outside `_udp_lock`, per-session
+    `espUartRxOverruns` reset on `PKT_SYN` so idle pre-session UART chatter never false-aborts, strict
+    catch-all halt in `_supervise_esp_sessions`, `strictModeActive` reset on OTA/rebind, factory reset
+    of `strict_mode_var`, and stale-engine guard in `_on_bridge_strict_abort`).
+- ESP 4 KB UART RX Buffer, 30 ms Blackout Coalescing & Live Low-RAM Warning (`esp_firmware/src/main.cpp`,
+  `bridge/config.py`, `bridge/core/protocol.py`, `bridge/bridge_engine.py`, `bridge/core/esp_control.py`,
+  `bridge/main_gui.py`, `tests/mock_sdk/*`, `tests/test_ultimate_bridge_suite.py`):
+  - **Enlarged ESP UART0 RX Ring Buffer (`UART_RX_BUF_SIZE = 4096`):** Raised `Serial.setRxBufferSize`
+    from `1024 B` to `4096 B` (+3 KB allocated once in `setup()` with zero runtime fragmentation),
+    expanding continuous 115200-baud blackout survival well past the 350 ms gap-skip window.
+  - **30 ms Blackout Coalescing (`BLACKOUT_COALESCE_US = 30000UL`, `activeSlots >= 3`):** Increased
+    per-slot blackout coalescing from `12 ms` to `30 ms` and raised the entry threshold from `>= 2`
+    to `>= 3` unacked slots (so healthy 2-3 packet bursts like 64 B @ 115200 baud never stall, while
+    true blackouts pack full 256 B slots), immediately reverting to normal low-latency flushing on
+    the first `loop()` tick once ACKs drain `activeSlots` back to `<= 2`.
+  - **Live ESP Free-Heap & Fragmentation Telemetry + Low-RAM Alerts:** Extended `PKT_PONG` from
+    `16 B` to `22 B` (`PONG_HEALTH_TELEM_STRUCT`, backwards-compatible with legacy 8 B/16 B PONGs)
+    carrying `free_heap`, 10 Hz lowest-watermark `min_heap`, and `max_free_block` (plus `HEAP_MIN` /
+    `HEAP_BLK` in `+STATUS`). `BridgeEngine` warns at `< 12 KB` free / `< 6 KB` max block, escalates
+    to `[ERR]` at `< 8 KB` / `< 4 KB` (OTA/OOM risk), logs recovery with hysteresis (`>= 14 KB` / `>= 7 KB`),
+    tracks `LowRAM` in session health, and highlights `RAM LOW`/`RAM CRIT` in the GUI status bar.
+  - Added native C++ + Python regression test `test_b38_esp_rx_4kb_30ms_blackout_coalesce_and_low_ram_warning`.
 - PlatformIO SDK Pin & Honest Engineering README Polish (`esp_firmware/platformio.ini`, `README.md`):
   - **Pinned Espressif SDK (`esp_firmware/platformio.ini`):** Pinned `platform = espressif8266@4.2.1`
     (Arduino Core 3.1.2 / NONOSDK 2.2.x) so internal `libpp.a` linker wraps (`--wrap=lmacProcess*`,

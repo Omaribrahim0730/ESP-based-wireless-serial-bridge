@@ -109,9 +109,15 @@ public:
     uint32_t baud_rate = 9600;
     SerialConfig config = SERIAL_8N1;
     size_t rx_buf_size = 1024;
+    bool rx_overrun = false;
     int flush_calls = 0;
 
     void setRxBufferSize(size_t sz) { rx_buf_size = sz; }
+    bool hasOverrun() {
+        if (!rx_overrun) return false;
+        rx_overrun = false;
+        return true;
+    }
     void begin(uint32_t baud, SerialConfig cfg = SERIAL_8N1) {
         baud_rate = baud;
         config = cfg;

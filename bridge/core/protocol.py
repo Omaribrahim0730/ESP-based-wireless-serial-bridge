@@ -71,9 +71,27 @@ PKT_RST = 0x09
 
 FLAG_NONE = 0x00
 FLAG_NACK = 0x01
-FLAG_FAST_UART = 0x08   # Bit 3: ESP read UART & queued UDP packet within <=3.5ms of receiving PC packet
-FLAG_RETRY_MASK = 0x70  # Bits 4..6: sender retry count (0..7) on PKT_DATA
-FLAG_DUP_ACK = 0x80     # Bit 7: ACK triggered by duplicate packet reception
+FLAG_STRICT_MODE = 0x02   # Bit 1: negotiated on PKT_SYN / PKT_SYN_ACK for strict lossless mode
+FLAG_STRICT_ABORT = 0x04  # Bit 2: set on PKT_RST when Strict Mode aborts on unrecoverable loss
+FLAG_FAST_UART = 0x08     # Bit 3: ESP read UART & queued UDP packet within <=3.5ms of receiving PC packet
+FLAG_RETRY_MASK = 0x70    # Bits 4..6: sender retry count (0..7) on PKT_DATA
+FLAG_DUP_ACK = 0x80       # Bit 7: ACK triggered by duplicate packet reception
+
+STRICT_ABORT_RX_GAP = 1
+STRICT_ABORT_GROSS_DESYNC = 2
+STRICT_ABORT_TX_EXPIRE = 3
+STRICT_ABORT_UART_OVERRUN = 4
+STRICT_ABORT_SERIAL_DROP = 5
+STRICT_ABORT_LINK_DEAD = 6
+
+STRICT_ABORT_REASONS = {
+    STRICT_ABORT_RX_GAP: "Unrecoverable RX sequence gap (>=350ms)",
+    STRICT_ABORT_GROSS_DESYNC: "Gross sequence desynchronization (>40 packets)",
+    STRICT_ABORT_TX_EXPIRE: "ESP TX window slot expired (>1.0s unacknowledged)",
+    STRICT_ABORT_UART_OVERRUN: "ESP UART0 RX buffer overflow",
+    STRICT_ABORT_SERIAL_DROP: "PC serial delivery stalled (>2.0s)",
+    STRICT_ABORT_LINK_DEAD: "Wi-Fi link lost / ESP session reset mid-stream",
+}
 
 ULL_HEADER_STRUCT = struct.Struct('<BBHHBB')  # magic, pkt_type, seq, ack, prev_len, flags (8 bytes)
 UART_CFG_STRUCT = struct.Struct('<IBBB')      # baud(u32), bits(u8), parity_ascii(u8), stops(u8) (7 bytes)
@@ -83,6 +101,8 @@ UART_CTL_PURGE_RX = 0x01                      # Bit 0 of ctl: purge ESP UART RX 
 PING_PAYLOAD_STRUCT = struct.Struct('<I')         # timestamp_us_low32 (4 bytes)
 PONG_TELEM_STRUCT = struct.Struct('<IHH')         # token(u32), vcc_now_mv(u16), vcc_min_mv(u16) (8 bytes)
 PONG_RF_TELEM_STRUCT = struct.Struct('<IHHbbHHH') # + esp_rssi_dbm(i8), esp_noise_dbm(i8), mac_ackto(u16), mac_coll(u16), mac_txok(u16) (16 bytes)
+PONG_HEALTH_TELEM_STRUCT = struct.Struct('<IHHbbHHHHHH')   # + free_heap(u16), min_heap(u16), max_free_block(u16) (22 bytes)
+PONG_FULL_TELEM_STRUCT = struct.Struct('<IHHbbHHHHHHH')    # + rx_overruns(u16) (24 bytes)
 DUP_ACK_TELEM_STRUCT = struct.Struct('<H')        # esp_dup_delta_0p1ms(u16): 0.1 ms units between original & dup RX on ESP
 
 # ESP-supported UART parameter limits
@@ -140,9 +160,18 @@ __all__ = [
     "PKT_RST",
     "FLAG_NONE",
     "FLAG_NACK",
+    "FLAG_STRICT_MODE",
+    "FLAG_STRICT_ABORT",
     "FLAG_FAST_UART",
     "FLAG_RETRY_MASK",
     "FLAG_DUP_ACK",
+    "STRICT_ABORT_RX_GAP",
+    "STRICT_ABORT_GROSS_DESYNC",
+    "STRICT_ABORT_TX_EXPIRE",
+    "STRICT_ABORT_UART_OVERRUN",
+    "STRICT_ABORT_SERIAL_DROP",
+    "STRICT_ABORT_LINK_DEAD",
+    "STRICT_ABORT_REASONS",
     "ULL_HEADER_STRUCT",
     "UART_CFG_STRUCT",
     "UART_CFG_V2_STRUCT",
@@ -150,6 +179,8 @@ __all__ = [
     "PING_PAYLOAD_STRUCT",
     "PONG_TELEM_STRUCT",
     "PONG_RF_TELEM_STRUCT",
+    "PONG_HEALTH_TELEM_STRUCT",
+    "PONG_FULL_TELEM_STRUCT",
     "DUP_ACK_TELEM_STRUCT",
     "MAX_UDP_PAYLOAD",
     "MAX_REDUNDANT_LEN",

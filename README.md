@@ -151,6 +151,7 @@ Every setting is organized into 5 tabs inside **Settings** plus a **Quick Action
 
 - **Whitelist (Dynamic Framing)** *(Default — labeled `Dynamic RFC2217` in the UI)*: Lets your serial software change baud rate, parity, data bits, and stop bits automatically mid-session (via `com0com`'s local `LSRMST` stream + UDP `PKT_UART_SET`) — constrained to your allowed parity (`None`/`Even`/`Odd`), stop bits (`1`/`2`), data bits (`5`–`8`), baud range (`100`–`2,000,000`), and startup default baud (`9600`).
 - **Force Fixed Framing:** Locks the ESP UART to one fixed baud rate, parity, data bits, and stop bits regardless of what the PC serial software requests.
+- **Strict Lossless Mode (ECU / MCU Flashing):** Opt-in toggle (`FLAG_STRICT_MODE`, saved in `gui_settings.json`) that disables 350 ms gap skipping, gross desync fast-forward, ESP TX slot eviction/tombstoning, PC stale-serial drops, and silent auto-reconnect. On any unrecoverable loss, mid-stream link drop, or ESP UART0 RX overflow (`Serial.hasOverrun()`), the bridge sends `PKT_RST | FLAG_STRICT_ABORT` and immediately halts with a red `STRICT ABORT` banner so flashing software stops cleanly instead of silently skipping bytes.
 
 ### Tab 3 — ESP Wi-Fi & RF
 
@@ -192,6 +193,7 @@ Every setting is organized into 5 tabs inside **Settings** plus a **Quick Action
 - **Live Data Rate:** Switches ESP fixed data rate in RAM on the fly without reconnecting.
 - **Reconnect Wi-Fi / Unlock Wi-Fi Scan (20s):** Fast Wi-Fi recovery or temporary 20-second network scan window while Low-Latency Mode stays ON.
 - **Flush Buffers / Reset ESP / Query ESP:** Clear serial/bridge queues, reboot ESP remotely (triggers fresh thermal `RF_CAL`), or print full live ESP status & crystal drift telemetry.
+- **Strict Lossless Mode & Live Health Alerts:** Toggle **Strict Lossless Mode** directly from Quick Actions as well as Settings → Serial Framing. The status bar and log continuously surface live ESP free-RAM/fragmentation warnings (`RAM LOW` at `< 12 KB` free / `< 6 KB` max contiguous block, `RAM CRIT` at `< 8 KB` free / `< 4 KB` max block) and ESP UART0 RX overflow alerts (`Serial.hasOverrun()` → `RxOvr` counter in Normal mode, immediate `STRICT ABORT` in Strict Mode).
 
 ---
 
@@ -221,7 +223,7 @@ At **9600 baud** (`16 B` frames where raw UART wire + idle gap alone takes `17.9
 Read these engineering boundaries before deploying on critical hardware or shared networks:
 
 - **Control Lines Not Forwarded (`TX`/`RX`/`GND` + `DSR` Only):** Hardware **`DTR`**, **`RTS`**, **`CTS`** flow control, and Win32 **`SetCommBreak`** are **not** forwarded. Microcontroller flashers that rely on `DTR`/`RTS` auto-reset require pressing the target's reset/boot button manually, and K-line wake-up works via `360 baud 0x00` emulation (not hardware BREAK).
-- **350 ms Gap-Skip Behavior (Loss Recovery Boundary):** All RF fades under `350 ms` recover in-order with zero dropped bytes. If a sequence gap persists **`≥ 350 ms`**, the reorder buffer advances past the missing hole so live streams do not permanently deadlock, logging `[WARN] Reorder gap timeout` and incrementing `SeqSkips` in the session health scorecard. It does **not** synthesize a Win32 serial framing error on the virtual `COM#` port — ECU/MCU flashers rely on their own frame checksums/CRCs to detect and retry or abort.
+- **350 ms Gap-Skip Behavior & Strict Lossless Mode (Loss Recovery Boundary):** All RF fades under `350 ms` recover in-order with zero dropped bytes. In Normal mode, if a sequence gap persists **`≥ 350 ms`**, the reorder buffer advances past the missing hole so live streams do not permanently deadlock, logging `[WARN] Reorder gap timeout` and incrementing `SeqSkips` in the session health scorecard. It does **not** synthesize a Win32 serial framing error on the virtual `COM#` port — ECU/MCU flashers rely on their own frame checksums/CRCs to detect and retry or abort. When flashing critical targets, enable **Strict Lossless Mode (ECU / MCU Flashing)** to disable 350 ms gap skipping, gross desync fast-forward, ESP TX tombstoning, PC stale-serial drops, and silent auto-reconnect — immediately aborting and halting the bridge (`PKT_RST | FLAG_STRICT_ABORT`) on any unrecoverable loss, link drop, or ESP UART0 RX overflow.
 - **No Application-Layer Authentication (Use Private WPA2 Links):** Neither UDP Port 23 (data) nor TCP Port 24 (admin commands & wireless OTA) requires an app-level password or token. Security relies on **Wi-Fi WPA2 isolation**: change the default `12345678` SoftAP password in **Settings → ESP Wi-Fi & RF**, and avoid exposing the ESP on untrusted shared LANs. *(In `STA` mode, if the target AP is absent for `20 s` at boot or `25 s` at runtime, Fallback SoftAP broadcasts using your **saved custom SoftAP SSID/password** from EEPROM — only `12345678` if you left the default unchanged.)*
 - **Aggressive Point-to-Point Wi-Fi Tuning:** ESP8266 `AC_BE` EDCA (`AIFS=1, cwMin=3`) grabs airtime more aggressively than standard Wi-Fi defaults — intentional for dedicated point-to-point bench/vehicle links, not polite for shared office Wi-Fi.
 - **SDK Coupling & Hardware Coverage:** The firmware wraps internal Espressif `libpp.a` symbols (`lmacProcess*` / `wDev_ProcessCollision`), so `esp_firmware/platformio.ini` pins `platform = espressif8266@4.2.1` for reproducible builds. Live silicon latency benchmarks are verified on **ESP-01S + Intel AC 8260**; Windows tuning includes multi-vendor driver registry keys (`Intel`, `Realtek`, `Qualcomm`, `MediaTek`, `Broadcom`) for other laptops.
@@ -299,8 +301,10 @@ flowchart LR
 - **802.11 Medium Access & PHY Tuning:**
   - Tunes `AC_BE` EDCA (`AIFS=1, cwMin=3, cwMax=63`), forces `6 Mbps` OFDM hardware ACKs, and sets the hardware retry ceiling to `MAC_RETRY = 15` (exact 4-bit ceiling of `rcReachRetryLimit()`).
   - Supports live RAM-only **Data Rate** and **RF TX Power** switching within the active PHY mode without resetting Wi-Fi or dropping UDP Port 23 *(switching the PHY standard `11B` ↔ `11G` ↔ `11N` resets the MAC and uses EEPROM + reboot)*.
-- **UART Framing, Coalescer & Low-Baud Safety:**
-  - Baud-aware single-frame UART coalescer (`140..2400 µs` idle gap) packs contiguous request/response bytes into a single UDP frame without adding artificial delay.
+- **UART Framing, 4 KB RX Buffer, 30 ms Blackout Coalescing & Low-Baud Safety:**
+  - Enlarged `UART_RX_BUF_SIZE = 4096` (4 KB UART0 RX ring buffer allocated once in `setup()` with zero runtime fragmentation) extends continuous 115200-baud blackout survival past the 350 ms gap-skip window.
+  - Baud-aware single-frame UART coalescer (`140..2400 µs` idle gap) packs contiguous request/response bytes into a single UDP frame without adding artificial delay; during sustained outages (`activeSlots >= 3`), blackout coalescing extends per-slot packing to `30 ms` (`BLACKOUT_COALESCE_US = 30000UL`) and immediately resumes low-latency flushing on the first tick once ACKs drain `activeSlots` back to `<= 2`.
+  - Polls `Serial.hasOverrun()` in `loop()`, reporting cumulative `rx_overruns` in the 24-byte `PKT_PONG` (`PONG_FULL_TELEM_STRUCT`) and `+STATUS` (`RX_OVR`), alongside live heap/fragmentation telemetry (`free_heap`, 10 Hz `min_heap`, `max_free_block`) that drives PC-side warnings at `< 12 KB` / `< 8 KB` free and `< 6 KB` / `< 4 KB` max contiguous block.
   - Non-blocking TSR drain safely supports `100` to `2,000,000` baud (including slow KWP2000 300/360 baud init sequences) without tripping the ESP8266 watchdog.
 - **Thermal RF Calibration, STA Recovery & OTA Deadlock Safety:**
   - `RF_PRE_INIT()` runs full boot `RF_CAL` (`system_phy_set_powerup_option(3)`) + `freq_trace_enable` for 160 MHz active crystal PLL drift tracking (`phy_freq_offset` telemetry in `+QUERY`) + boot-time `VDD33` PA compensation (disable via `-D DISABLE_ADC_VCC` on boards with an `A0` divider).
@@ -335,7 +339,7 @@ flowchart LR
 
 | Port | Protocol | Purpose |
 | :---: | :---: | :--- |
-| **`23`** | UDP | Real-time ULL-RUDP data, in-sequence `PKT_UART_SET`/`ACK`, `PKT_PING`/`PONG` (16 B RF/MAC/VCC telemetry), `DUP_ACK` (`0.1 ms` `Δt_esp`) |
+| **`23`** | UDP | Real-time ULL-RUDP data, in-sequence `PKT_UART_SET`/`ACK`, `PKT_PING`/`PONG` (24 B `PONG_FULL_TELEM_STRUCT`: RF/MAC/VCC/RAM/`rx_overruns` telemetry, backwards-compatible with 8 B/16 B/22 B), `DUP_ACK` (`0.1 ms` `Δt_esp`), `PKT_RST \| FLAG_STRICT_ABORT` |
 | **`24`** | TCP | Out-of-band ASCII admin channel, live RF changes, async Wi-Fi scans, and wireless binary OTA flashing |
 | **`2424`** | UDP | Broadcast device discovery (`DISCOVER_ESP_BRIDGE` → `+ESP_BRIDGE:IP=...,MAC=...,VER=...,MODE=...,PHY=...,POWER=...,PROTO=UDP`) |
 
@@ -351,10 +355,10 @@ flowchart LR
 
 ## Building & Automated Verification
 
-The repository includes a 4-gate automated verifier (Python AST checks, PowerShell AST checks, PlatformIO ESP8266 build + `VERSION` parity, and **55 automated Python + native-C++ tests** compiling the real `esp_firmware/src/main.cpp` via MinGW `g++` against a mock SDK in `tests/mock_sdk/`). *Note: the automated tests verify protocol state machines, ARQ, reorder buffers, OTA recovery, and parsers deterministically; real RF/Wi-Fi latency is verified separately on live ESP-01S hardware.*
+The repository includes a 4-gate automated verifier (Python AST checks, PowerShell AST checks, PlatformIO ESP8266 build + `VERSION` parity, and **57 automated Python + native-C++ tests** compiling the real `esp_firmware/src/main.cpp` via MinGW `g++` against a mock SDK in `tests/mock_sdk/`). *Note: the automated tests verify protocol state machines, ARQ, reorder buffers, strict lossless abort, OTA recovery, and parsers deterministically; real RF/Wi-Fi latency is verified separately on live ESP-01S hardware.*
 
 ```powershell
-# Run all 4 pre-ship gates (compiles firmware, syncs esp_firmware/firmware.bin, runs all 55 tests)
+# Run all 4 pre-ship gates (compiles firmware, syncs esp_firmware/firmware.bin, runs all 57 tests)
 python tools/verify_release.py --sync-fw
 
 # Package standalone Windows executable -> dist\Wireless serial bridge v7.exe
@@ -397,7 +401,7 @@ python tools/verify_release.py --sync-fw
 │   ├── bump_version.py                      # Single-source SemVer bumper for VERSION & firmware
 │   ├── latency_test.py                      # COM loopback RTT & endurance benchmark
 │   └── udp_timeline_monitor.py              # Microsecond 6-stage packet spike forensic monitor
-├── tests/                                   # 55 automated tests + native C++ ESP mock SDK harness
+├── tests/                                   # 57 automated tests + native C++ ESP mock SDK harness
 ├── docs/                                    # Engineering documentation, screenshots & history
 │   ├── images/                              # GUI screenshots embedded in README
 │   ├── USER_AND_TUNING_GUIDE.md             # Field tuning, RF thermal & channel guide

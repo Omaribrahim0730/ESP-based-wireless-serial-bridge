@@ -530,6 +530,8 @@ class TuningBridgeApp:
         self.vcc_monitor_busy = False
         self._ncsi_responder = None
         self.vcc_monitor_var = tk.BooleanVar(value=False)
+        self.strict_mode_var = tk.BooleanVar(value=False)
+        self._strict_abort_banner = None
         self.wifi_tuning_opt_vars = {
             k: tk.BooleanVar(value=True) for k, _, _ in LOW_LATENCY_WIFI_OPTIONS
         }
@@ -663,6 +665,8 @@ class TuningBridgeApp:
                 vcc_val = bool(data["vcc_monitor_enabled"])
                 self.vcc_monitor_enabled = vcc_val
                 self.vcc_monitor_var.set(vcc_val)
+            if "strict_mode" in data:
+                self.strict_mode_var.set(bool(data["strict_mode"]))
             opts_data = data.get("low_latency_wifi_options")
             if not isinstance(opts_data, dict):
                 opts_data = data.get("wifi_tuning_options")
@@ -706,6 +710,7 @@ class TuningBridgeApp:
                 "pc_hotspot_ssid": self.pc_hotspot_ssid_var.get().strip() if self._pc_hotspot_custom_saved else "",
                 "pc_hotspot_pass": self.pc_hotspot_pass_var.get().strip() if self._pc_hotspot_custom_saved else "",
                 "vcc_monitor_enabled": bool(self.vcc_monitor_var.get()),
+                "strict_mode": bool(self.strict_mode_var.get()),
                 "low_latency_wifi_options": {
                     k: bool(v.get()) for k, v in self.wifi_tuning_opt_vars.items()
                 },
@@ -876,6 +881,12 @@ class TuningBridgeApp:
         self.quick_actions_menu.add_command(label="Flush Buffers", command=self.flush_com_fifo)
         self.quick_actions_menu.add_command(label="Reset ESP", command=self.reset_esp)
         self.quick_actions_menu.add_command(label="Query ESP", command=self.query_esp_settings)
+        self.quick_actions_menu.add_separator()
+        self.quick_actions_menu.add_checkbutton(
+            label="Strict Lossless Mode (ECU Flashing)",
+            variable=self.strict_mode_var,
+            command=self.on_strict_mode_toggled,
+        )
         self._rebuild_live_rate_submenu()
 
         self.quick_actions_btn = self._make_btn(
@@ -2232,6 +2243,8 @@ class TuningBridgeApp:
 
                 self.vcc_monitor_var.set(False)
                 self.vcc_monitor_enabled = False
+                self.strict_mode_var.set(False)
+                self._strict_abort_banner = None
                 for v in self.wifi_tuning_opt_vars.values():
                     v.set(True)
                 self.wifi_tuning_opt_results = {k: "" for k, _, _ in LOW_LATENCY_WIFI_OPTIONS}
@@ -2721,6 +2734,10 @@ class TuningBridgeApp:
                         dups = t.get('dup_acks', 0)
                         vcc_now = t.get('esp_vcc_mv', 0)
                         vcc_min = t.get('esp_vcc_min_mv', 0)
+                        heap_now = t.get('esp_free_heap', 0)
+                        heap_blk = t.get('esp_max_free_block', 0)
+                        rx_ovr = t.get('esp_rx_overruns', 0)
+                        strict_on = bool(t.get('strict_mode', False))
                         if not self.vcc_monitor_enabled:
                             vcc_part = " | VCC: Off"
                         elif vcc_now > 0:
@@ -2729,21 +2746,46 @@ class TuningBridgeApp:
                             vcc_part = f" | {self._esp_vcc_summary}"
                         else:
                             vcc_part = ""
+                        ram_part = ""
+                        ram_crit = (
+                            (0 < heap_now < config.ESP_HEAP_CRIT_BYTES)
+                            or (0 < heap_blk < config.ESP_HEAP_BLK_CRIT_BYTES)
+                        )
+                        ram_warn = (
+                            (0 < heap_now < config.ESP_HEAP_WARN_BYTES)
+                            or (0 < heap_blk < config.ESP_HEAP_BLK_WARN_BYTES)
+                        )
+                        if ram_crit:
+                            ram_part = f" | RAM CRIT: {heap_now / 1024.0:.1f}KB"
+                        elif ram_warn:
+                            ram_part = f" | RAM LOW: {heap_now / 1024.0:.1f}KB"
+                        ovr_part = f" | RX OVR: {rx_ovr}" if rx_ovr > 0 else ""
                         if avg_ms < 20.0 and p99_ms < 40.0:
                             color = ACCENT_GREEN
                         elif avg_ms < 40.0 and p99_ms < 80.0:
                             color = ACCENT_AMBER
                         else:
                             color = ACCENT_RED
+                        if ram_crit or rx_ovr > 0:
+                            color = ACCENT_RED
+                        elif ram_warn and color == ACCENT_GREEN:
+                            color = ACCENT_AMBER
+                        strict_part = " [STRICT]" if strict_on else ""
                         new_text = (
-                            f"UDP Active | RTT: {last_ms:4.1f} ms "
+                            f"UDP Active{strict_part} | RTT: {last_ms:4.1f} ms "
                             f"(1% Worst: {p99_ms:4.1f}, Avg: {avg_ms:4.1f}) | "
-                            f"FEC: {fec} | PC-ARQ: {pc_arq} | ESP-ARQ: {esp_arq} | Dup: {dups}{vcc_part}"
+                            f"FEC: {fec} | PC-ARQ: {pc_arq} | ESP-ARQ: {esp_arq} | Dup: {dups}{vcc_part}{ram_part}{ovr_part}"
                         )
                         new_state = (new_text, color)
                         if new_state != self._last_telem_ui_state:
                             self._last_telem_ui_state = new_state
                             self.telemetry_label.config(text=new_text, fg=color)
+                    elif eng is not None and getattr(eng, 'strict_aborted', False):
+                        reason_s = getattr(eng, 'strict_abort_reason', None) or 'Unrecoverable byte loss'
+                        new_state = (f"STRICT ABORT: {reason_s} — Bridge halted", ACCENT_RED)
+                        if new_state != self._last_telem_ui_state:
+                            self._last_telem_ui_state = new_state
+                            self.telemetry_label.config(text=new_state[0], fg=new_state[1])
                     elif eng is not None:
                         new_state = ("UDP Telemetry: Handshaking with ESP...", ACCENT_AMBER)
                         if new_state != self._last_telem_ui_state:
@@ -2765,7 +2807,10 @@ class TuningBridgeApp:
                             self.reconnect_low_latency_wifi(auto=True)
                     else:
                         self._udp_disconnected_since = 0.0
-                        new_state = ("UDP Telemetry: Standby", FG_SECONDARY)
+                        if self._strict_abort_banner:
+                            new_state = (self._strict_abort_banner, ACCENT_RED)
+                        else:
+                            new_state = ("UDP Telemetry: Standby", FG_SECONDARY)
                         if new_state != self._last_telem_ui_state:
                             self._last_telem_ui_state = new_state
                             self.telemetry_label.config(text=new_state[0], fg=new_state[1])
@@ -2973,8 +3018,10 @@ class TuningBridgeApp:
             'stopbits': self._get_whitelist_stopbits(),
         }
         target_esp_host = self.esp_host_var.get().strip() or '192.168.4.1'
+        self._strict_abort_banner = None
         self.save_gui_settings()
-        self.engine = BridgeEngine(
+        engine_ref = []
+        new_engine = BridgeEngine(
             serial_port=self.mapped_port,
             use_com0com=self.use_com0com,
             com_setting_policy=policy,
@@ -2987,10 +3034,14 @@ class TuningBridgeApp:
             logger=self.logger,
             esp_host=target_esp_host,
             auto_discover=self.esp_auto_discover_var.get(),
+            strict_mode=bool(self.strict_mode_var.get()),
             on_esp_discovered=lambda ip: self.root.after(0, lambda: self.esp_host_var.set(ip)),
             on_esp_status=self._handle_esp_status,
             on_session_connected=self._on_bridge_session_connected,
+            on_strict_abort=lambda reason: self._on_bridge_strict_abort(reason, engine_ref[0] if engine_ref else None),
         )
+        engine_ref.append(new_engine)
+        self.engine = new_engine
         if hasattr(self.engine, 'desync_gap_timeout_s'):
             self.engine.desync_gap_timeout_s = config.DESYNC_GAP_TIMEOUT_S_DEFAULT
         self.engine.log_hex_traffic = not bool(self.data_paused_var.get())
@@ -3000,12 +3051,48 @@ class TuningBridgeApp:
         self.logger.debug(f"Bridge started (Target ESP: {target_esp_host}, Transport: ULL-RUDP)", extra={"category": log_helpers.SYS})
 
     def _stop_bridge(self):
+        self._strict_abort_banner = None
         if self.engine:
             eng = self.engine
             self.engine = None
             eng.stop()
             self.btn.config(text="START BRIDGE", bg=ACCENT_GREEN, activebackground=ACCENT_GREEN_ACTIVE)
             self.logger.info("Bridge stopped", extra={"category": log_helpers.SYS})
+
+    def on_strict_mode_toggled(self):
+        """Handle Strict Lossless Mode checkbox change from Settings or Quick Actions."""
+        enabled = bool(self.strict_mode_var.get())
+        self.save_gui_settings()
+        state_str = "ENABLED" if enabled else "DISABLED"
+        if self.engine is not None:
+            self.logger.info(
+                f"Strict Lossless Mode {state_str} — stop and restart bridge to negotiate with ESP",
+                extra={"category": log_helpers.SYS},
+            )
+        else:
+            self.logger.info(
+                f"Strict Lossless Mode {state_str} (will apply on next START BRIDGE)",
+                extra={"category": log_helpers.SYS},
+            )
+
+    def _on_bridge_strict_abort(self, reason: str, aborted_eng=None):
+        """Worker callback invoked when Strict Mode halts the bridge on unrecoverable data loss."""
+        def _finish_ui():
+            if aborted_eng is not None and self.engine is not aborted_eng:
+                return
+            eng = self.engine
+            self.engine = None
+            if eng is not None:
+                threading.Thread(target=eng.stop, daemon=True).start()
+            self._strict_abort_banner = f"STRICT ABORT: {reason} — Bridge halted"
+            self._last_telem_ui_state = None
+            try:
+                self.btn.config(text="START BRIDGE", bg=ACCENT_GREEN, activebackground=ACCENT_GREEN_ACTIVE)
+                self.telemetry_label.config(text=self._strict_abort_banner, fg=ACCENT_RED)
+            except Exception:
+                pass
+
+        self._safe_ui(_finish_ui)
 
     def reset_esp(self):
         target_esp_host = self.esp_host_var.get().strip() or '192.168.4.1'

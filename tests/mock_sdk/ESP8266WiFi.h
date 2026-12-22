@@ -172,8 +172,11 @@ class EspClass {
 public:
     bool was_reset = false;
     uint16_t mock_vcc_mv = 3384; // 1/1024 V raw (~3305 mV)
+    uint32_t mock_free_heap = 40000;
+    uint32_t mock_max_free_block = 36000;
     String getResetReason() const { return String("Power On"); }
-    uint32_t getFreeHeap() const { return 40000; }
+    uint32_t getFreeHeap() const { return mock_free_heap; }
+    uint32_t getMaxFreeBlockSize() const { return mock_max_free_block; }
     uint32_t getFreeSketchSpace() const { return 500000; }
     uint16_t getVcc() const { return mock_vcc_mv; }
     void wdtFeed() {}
