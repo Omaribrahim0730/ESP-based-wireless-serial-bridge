@@ -134,8 +134,19 @@ if ($Mode -eq 'Status') {
         }
     }
     if (-not $iface) {
-        Write-Host '[ERROR] No physical Wi-Fi adapter found on this system.' -ForegroundColor Red
-        exit 1
+        $isActiveNoNic = $false
+        if (Test-Path $BackupFile) {
+            try {
+                $b = Get-Content $BackupFile -Raw | ConvertFrom-Json
+                if ($b.Active -eq $true) { $isActiveNoNic = $true }
+            } catch {}
+        }
+        if ($isActiveNoNic) {
+            Write-Host "STATUS: ACTIVE (No Wi-Fi adapter detected | Backup active)"
+        } else {
+            Write-Host "STATUS: INACTIVE (No Wi-Fi adapter detected)"
+        }
+        exit 0
     }
     if (-not $driverDesc) { $driverDesc = 'Generic Wi-Fi Adapter' }
 

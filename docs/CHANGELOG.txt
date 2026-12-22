@@ -21,6 +21,9 @@ change MUST be logged here briefly — even when VERSION is not bumped.
   - **Modular Docs & Repo Hygiene:** Renamed `docs/PROJECT_ARCHITECTURE_AND_AI_GUIDE.md` ->
     `docs/ARCHITECTURE.md`, split bulky reference sections into `docs/SETTINGS_REFERENCE.md` and
     `docs/WIFI_AND_RF_BASICS.md`, and added `SECURITY.md`, `CONTRIBUTING.md`, and issue templates.
+  - **Ethernet-Only / CI `-Status` Fix (`scripts/wifi_tuning_mode.ps1`):** `wifi_tuning_mode.ps1 -Status`
+    now exits `0` with `STATUS: INACTIVE (No Wi-Fi adapter detected)` instead of `exit 1` when no
+    physical 802.11 NIC is present (matching `pc_hotspot_mode.ps1 -Status` on desktop/CI hosts).
 
 [v7.0.6] - 2026-12-22
 - Strict Lossless Mode (ECU / MCU Flashing) & ESP UART0 RX Overflow Detection (`esp_firmware/src/main.cpp`,
