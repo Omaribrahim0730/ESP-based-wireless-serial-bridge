@@ -2,7 +2,7 @@
 
 This guide explains **every configurable option** in the Wireless UART Bridge PC application and ESP-01S firmware, **when to use each option**, **recommended configurations for real-world field scenarios**, **how to read the live telemetry bar**, and the **verified ESP8266 SDK RF calibration internals** behind our thermal/stability design.
 
-> For software architecture, wire structs, and developer invariants, see [`PROJECT_ARCHITECTURE_AND_AI_GUIDE.md`](PROJECT_ARCHITECTURE_AND_AI_GUIDE.md).
+> For software architecture, wire structs, and developer invariants, see [`ARCHITECTURE.md`](ARCHITECTURE.md).
 
 ---
 

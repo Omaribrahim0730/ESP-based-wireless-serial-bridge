@@ -5,6 +5,23 @@ Format: Newest changes at the top. EVERY code, firmware, script, or config
 change MUST be logged here briefly — even when VERSION is not bumped.
 ================================================================================
 
+[Unreleased / v7.0.6+] - 2026-12-22
+- Portfolio & Open-Source Repository Upgrade (`README.md`, `.github/workflows/ci.yml`, `SECURITY.md`,
+  `CONTRIBUTING.md`, `.github/ISSUE_TEMPLATE/*`, `docs/ARCHITECTURE.md`, `docs/SETTINGS_REFERENCE.md`,
+  `docs/WIFI_AND_RF_BASICS.md`, `docs/images/benchmark_comparison.png`, `docs/images/wiring_esp01s.png`):
+  - **GitHub Actions CI (`.github/workflows/ci.yml`):** Added automated 4-gate Windows CI workflow
+    (Python AST, PowerShell AST, PlatformIO `espressif8266@4.2.1` compile + `VERSION` check, and
+    MinGW `g++` native C++ firmware + 57-test suite) on every push & PR to `main`.
+  - **Portfolio-Grade `README.md` Restructure:** Added live CI/Release/License/Test badges, moved
+    measured silicon benchmarks + dark-mode comparison chart (`benchmark_comparison.png`) near the
+    top, added plain-English glosses for `N−1 FEC`, `ARQ`, `P99`, `IRAM`, `EDCA`, `LSRMST`, and `TSR`,
+    documented exact ESP8266 `80 KB` DRAM / `1 MB` Flash budget, added the 4-revision custom PCB
+    hardware evolution (`HC-05` -> `7805` -> custom `ESP-01S` `4.5–25 V` polarity-free PCB -> planned
+    `ESP-12E` SMD Rev 3 roadmap), added `wiring_esp01s.png`, and added a `v1 -> v7` software timeline.
+  - **Modular Docs & Repo Hygiene:** Renamed `docs/PROJECT_ARCHITECTURE_AND_AI_GUIDE.md` ->
+    `docs/ARCHITECTURE.md`, split bulky reference sections into `docs/SETTINGS_REFERENCE.md` and
+    `docs/WIFI_AND_RF_BASICS.md`, and added `SECURITY.md`, `CONTRIBUTING.md`, and issue templates.
+
 [v7.0.6] - 2026-12-22
 - Strict Lossless Mode (ECU / MCU Flashing) & ESP UART0 RX Overflow Detection (`esp_firmware/src/main.cpp`,
   `bridge/core/protocol.py`, `bridge/bridge_engine.py`, `bridge/core/esp_control.py`, `bridge/main_gui.py`,

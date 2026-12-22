@@ -1,8 +1,8 @@
-# Wireless UART Bridge (FTDI-Grade Hardware Emulation & ULL-RUDP Edition) — System Architecture, Invariants & Developer Guide
+# Wireless Serial Bridge (ESP8266) — System Architecture, Wire Protocol & Hard Invariants
 
-> **Authoritative Single Source of Truth:**  
-> Before modifying any code in this repository, read both this guide (especially **Section 5: Hard Architectural Invariants**) and [`BUG_HISTORY.md`](BUG_HISTORY.md).  
-> For user-facing option explanations, recommended field presets, telemetry diagnostics, and ESP8266 SDK RF calibration internals, see [`USER_AND_TUNING_GUIDE.md`](USER_AND_TUNING_GUIDE.md).  
+> **Authoritative Engineering Reference:**  
+> Before modifying protocol, threading, or firmware timing code in this repository, review **Section 5: Hard Architectural Invariants** below and [`BUG_HISTORY.md`](BUG_HISTORY.md).  
+> For user-facing option explanations, recommended field presets, telemetry diagnostics, and ESP8266 SDK RF calibration internals, see [`USER_AND_TUNING_GUIDE.md`](USER_AND_TUNING_GUIDE.md) and [`SETTINGS_REFERENCE.md`](SETTINGS_REFERENCE.md).  
 > All runtime version identifiers (`APP_VERSION`, `BRIDGE_VERSION`, `FIRMWARE_VERSION`) originate exclusively from the root [`VERSION`](../VERSION) file.
 
 ---
@@ -138,10 +138,12 @@ ESP-based-wireless-serial-bridge/
 │   ├── bump_version.py                      # CLI version manager (--patch, --minor, --major, --set, --show)
 │   ├── latency_test.py                      # Automated serial loopback RTT & endurance benchmark
 │   └── udp_timeline_monitor.py              # 6-stage microsecond packet flight-recorder & spike classifier
-├── docs/                                    # Guides, architecture, history & README screenshots
-│   ├── images/                              # GUI screenshots embedded in README.md
+├── docs/                                    # Guides, architecture, history & README visuals
+│   ├── images/                              # GUI screenshots, latency chart & wiring diagram
+│   ├── ARCHITECTURE.md                      # System architecture, wire protocol & hard invariants
+│   ├── SETTINGS_REFERENCE.md                # Full 5-tab Settings & Quick Actions visual reference
+│   ├── WIFI_AND_RF_BASICS.md                # Plain-English protocol glossary, 11B/G/N speeds & RF guide
 │   ├── USER_AND_TUNING_GUIDE.md             # Option-by-option user guide, field presets, telemetry & RF SDK internals
-│   ├── PROJECT_ARCHITECTURE_AND_AI_GUIDE.md # This architecture & contributor invariants guide
 │   ├── BUG_HISTORY.md                       # Post-mortem registry of solved edge cases
 │   └── CHANGELOG.txt                        # Mandatory chronological log of every change
 └── tests/
@@ -178,13 +180,13 @@ Every UDP datagram on Port 23 begins with an **8-byte little-endian header** (`U
 | `2..3` | `seq` | `uint16 LE` | Sequence number (`DATA` and `UART_SET`; starts at `1`, wraps modulo `65536` **through `0`**) |
 | `4..5` | `ack` | `uint16 LE` | Cumulative sequence number of last contiguous in-order packet applied |
 | `6` | `prev_len` | `uint8` | Byte length (`0..128`) of piggybacked `seq - 1` payload immediately following header |
-| `7` | `flags` | `uint8` | `0x01` `FLAG_NACK`, `0x08` `FLAG_FAST_UART`, `0x70` `FLAG_RETRY_MASK` (retries `0..7` << 4), `0x80` `FLAG_DUP_ACK` |
+| `7` | `flags` | `uint8` | `0x01` `FLAG_NACK`, `0x02` `FLAG_STRICT_MODE`, `0x04` `FLAG_STRICT_ABORT`, `0x08` `FLAG_FAST_UART`, `0x70` `FLAG_RETRY_MASK` (retries `0..7` << 4), `0x80` `FLAG_DUP_ACK` |
 | `8 .. 8+prev_len` | `prev_data` | `bytes` | Redundant payload of `seq - 1` (`PKT_DATA` when unacked and $\le 128\text{ B}$) |
 | `8+prev_len .. end` | `payload` | `bytes` | Current packet payload (`0..256\text{ B}`) |
 
 - **`PKT_SYN` / `PKT_SYN_ACK` Payload:** `UART_CFG_STRUCT` (`<IBBB`, 7 bytes: `baud, bits, parity_ascii, stops`).
 - **`PKT_UART_SET` Payload:** `UART_CFG_V2_STRUCT` (`<IBBBB`, 8 bytes: `baud, bits, parity_ascii, stops, ctl`), where `ctl & 0x01` (`UART_CTL_PURGE_RX`) atomically purges the ESP hardware UART RX FIFO and converts active ESP TX slots into 0-byte tombstones at the exact moment the baud rate changes.
-- **`PKT_PONG` Telemetry Payload:** Standard 4-byte `PKT_PING` (`<I`, timestamp token) returns a 16-byte `PKT_PONG` (`PONG_RF_TELEM_STRUCT = '<IHHbbHHH'`: `token_u32, vcc_now_mv_u16, vcc_min_mv_u16, esp_rssi_dbm_i8, esp_noise_dbm_i8, mac_ackto_u16, mac_coll_u16, mac_txok_u16`; backward-compatible with legacy 8-byte `PONG_TELEM_STRUCT`), reporting `(0, 0)` for VCC when `VCC_MON` is disabled; non-4-byte pings echo up to 16 bytes verbatim.
+- **`PKT_PONG` Telemetry Payload:** Standard 4-byte `PKT_PING` (`<I`, timestamp token) returns a 24-byte `PKT_PONG` (`PONG_FULL_TELEM_STRUCT = '<IHHbbHHHHHHH'`: `token_u32, vcc_now_mv_u16, vcc_min_mv_u16, esp_rssi_dbm_i8, esp_noise_dbm_i8, mac_ackto_u16, mac_coll_u16, mac_txok_u16, free_heap_u16, min_heap_u16, max_free_block_u16, rx_overruns_u16`; backward-compatible with legacy 8 B / 16 B / 22 B parsers), reporting `(0, 0)` for VCC when `VCC_MON` is disabled; non-4-byte pings echo up to 16 bytes verbatim.
 - **`PKT_ACK` + `FLAG_DUP_ACK` Forensic `Δt_esp` Payload:** When ESP responds to a duplicate `PKT_DATA` (`diff < 0`), it attaches a 2-byte little-endian `uint16_t` (`DUP_ACK_TELEM_STRUCT = '<H'`) reporting elapsed time in `0.1 ms` units since that `seq` was first recorded in `rxSeqTimeRing[32]`, enabling the PC forensic logger to distinguish outbound PC TX stalls (`< 3.5 ms`) from return ESP→PC delays (`≥ 7.0 ms`). Normal ACKs and `PKT_UART_ACK` remain 8 bytes (0-byte payload).
 
 ### 4.2 TCP Port 24 Administrative Commands

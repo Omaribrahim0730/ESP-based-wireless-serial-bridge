@@ -1,0 +1,70 @@
+name: CI — Build & Verify
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  verify:
+    name: 4-Gate Verification (ESP8266 Firmware + 57 Native C++/Python Tests)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install Python dependencies & PlatformIO
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install platformio
+
+      - name: Cache PlatformIO packages & toolchain
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.platformio/packages
+            ~/.platformio/platforms
+          key: pio-${{ runner.os }}-${{ hashFiles('esp_firmware/platformio.ini') }}
+          restore-keys: |
+            pio-${{ runner.os }}-
+
+      - name: Verify MinGW g++ availability
+        shell: pwsh
+        run: |
+          $gpp = Get-Command g++ -ErrorAction SilentlyContinue
+          if (-not $gpp) {
+            if (Test-Path "C:\msys64\mingw64\bin\g++.exe") {
+              "C:\msys64\mingw64\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            } elseif (Test-Path "C:\msys64\ucrt64\bin\g++.exe") {
+              "C:\msys64\ucrt64\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            }
+          }
+          g++ --version
+
+      - name: Verify committed firmware.bin contains VERSION
+        shell: pwsh
+        run: |
+          $ver = (Get-Content -Raw VERSION).Trim()
+          $bytes = [System.IO.File]::ReadAllBytes("esp_firmware/firmware.bin")
+          $text = [System.Text.Encoding]::ASCII.GetString($bytes)
+          if (-not $text.Contains($ver)) {
+            Write-Error "Committed esp_firmware/firmware.bin does not contain VERSION '$ver'"
+            exit 1
+          }
+          Write-Host "Verified committed esp_firmware/firmware.bin matches VERSION=$ver ($($bytes.Length) bytes)"
+
+      - name: Run 4-Gate Pre-Ship Verification Suite
+        shell: pwsh
+        run: |
+          python tools/verify_release.py --sync-fw
