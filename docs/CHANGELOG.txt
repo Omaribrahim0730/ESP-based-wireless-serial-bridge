@@ -5,7 +5,72 @@ Format: Newest changes at the top. EVERY code, firmware, script, or config
 change MUST be logged here briefly — even when VERSION is not bumped.
 ================================================================================
 
-[Unreleased / v7.0.6+] - 2026-12-22
+[v7.0.7] - 2026-12-23
+- Live-Hardware QA Round 2 Bridge Engine & ESP Firmware Fixes (`bridge/config.py`,
+  `bridge/bridge_engine.py`, `esp_firmware/src/main.cpp`, `tests/test_ultimate_bridge_suite.py`):
+  - **Fixed Low-Baud TX Drain False Stall Watchdog Reset/Abort (`BUG-R2-01`, `bridge/config.py`,
+    `BridgeEngine.heartbeat_thread`):** The TX window stall watchdog previously budgeted only
+    unacked PC `_tx_window` bytes at 10 bits/byte, ignoring up to `2,176 B` (`UART_TX_RING_SIZE=2048`
+    + `128 B` UART0 HW FIFO) already ACKed into ESP's TX ring and actively draining at low baud
+    before `PKT_UART_SET` (or the next `PKT_DATA`) can be ACKed. Added `ESP_UART_TX_BUFFER_BYTES = 2176`
+    and worst-case 12-bit framing (`(unacked + 2176) * 12 / max(ESP_BAUD_MIN, baud)`) so low-baud
+    drains never falsely reset/truncate in Normal Mode or false-abort in Strict Mode. Added
+    regression test `test_b42_bug_r2_01_low_baud_tx_drain_stall_watchdog_budget`.
+  - **Fixed COM6 Baud/Framing Desync During `_connect_esp()` SYN Retry/RTT (`BUG-R2-02`,
+    `BridgeEngine._connect_esp` / `_unpack_uart_cfg`):** `_connect_esp()` previously packed `PKT_SYN`
+    once before the retry loop, ignored `PKT_SYN_ACK`'s 7-byte UART config payload, and overwrote
+    `_confirmed_settings` with `parser.current_settings`. Now snapshots `parser.current_settings`
+    under `_parser_lock` and rebuilds `PKT_SYN` on every retry, parses `PKT_SYN_ACK`'s confirmed
+    config (falling back to `sent_settings` for legacy empty replies), and immediately calls
+    `apply_uart_config(latest_settings)` after `_connected.set()` if COM settings changed during
+    the SYN -> SYN_ACK RTT. Added regression test
+    `test_b43_bug_r2_02_connect_esp_rebuilds_syn_and_reconciles_syn_ack`.
+  - **Hardened ESP TCP Port 24 `SET_PHY` & Integer Control Parsers (`BUG-R2-03`,
+    `esp_firmware/src/main.cpp`):** Replaced `sscanf(..., "%15s %d %15s")` in `SET_PHY` with strict
+    4-token string parsing (`parseStrictLong()`), rejecting non-numeric/out-of-range power tokens
+    with `ERR INVALID_POWER` and `>3` tokens with `ERR INVALID_PARAMS` before touching config or
+    EEPROM. Also hardened sibling handlers (`VCC_MON`, `ACK6M`, `MAC_RETRY`, `ESP_TOS`,
+    `COALESCE_MODE`) with exact command-boundary and trailing-garbage rejection. Added native C++
+    regression test `test_b44_bug_r2_03_esp_set_phy_and_ctrl_reject_invalid_tokens`.
+- Live-Hardware QA Round 1 Bridge Engine Fixes (`bridge/bridge_engine.py`, `tests/test_ultimate_bridge_suite.py`):
+  - **Fixed Rapid `A -> B -> A` UART Baud/Framing Desync (`BUG-R1-01`, `BridgeEngine.apply_uart_config`):**
+    Deduplication previously compared only against `_confirmed_settings` and ignored in-flight
+    `_uart_pending`, causing a rapid `A -> B -> A` toggle (or any toggle during a low-baud TX drain)
+    before `PKT_UART_ACK(B)` returned to return early and leave ESP UART0 stuck at `B` while COM6
+    was at `A`. Now compares atomically under `_udp_lock` against the effective target settings
+    (`_uart_pending['settings']` when pending, else `_confirmed_settings`) and eliminates the TOCTOU
+    window between deduplication, app-bound buffer purge (`_purge_app_bound_state_locked`), and
+    `_send_uart_set_locked`. Added regression test `test_b40_bug_r1_01_rapid_aba_uart_toggle_tracks_pending_settings`.
+  - **Fixed Silent Mid-Stream Data Loss on Dropped `PKT_UART_ACK` Resend (`BUG-R1-02`,
+    `BridgeEngine._send_uart_set_locked`, `rx_thread`, `_process_incoming_ack`):**
+    When a single `PKT_UART_ACK` was dropped while post-purge `PKT_DATA(ack >= S)` cleared
+    `_rx_discard_until_seq = None`, `_uart_pending['purge_active']` stayed `True`, causing the
+    100 ms P6.4 safety-net resend (`purge=False`) to re-arm `_rx_discard_until_seq = next_seq` and
+    silently discard live ESP->PC frames mid-stream (even in Strict Lossless Mode). Cleared
+    `_uart_pending['purge_active']` when `_rx_discard_until_seq` clears, stopped `_send_uart_set_locked`
+    from re-arming a cleared discard horizon on `purge=False` resends (and in Strict Mode never
+    advances the horizon past a cumulatively ACKed `PKT_UART_SET`, since Strict Mode never gap-skips),
+    and added a 16-bit wraparound guard for confirmed idle purge horizons while preserving `BUG-63-04`
+    Normal-mode gap-skip protection. Added regression test
+    `test_b41_bug_r1_02_dropped_uart_ack_resend_never_rearms_rx_discard`.
+- Randomized Chaos & Fuzz Test Suite + 2 Firmware Fixes Caught by Fuzzing (`tests/test_chaos_fuzz.py`,
+  `esp_firmware/src/main.cpp`, `tests/mock_sdk/esp_native_wrapper.cpp`):
+  - **Added Deterministic-Seed Chaos & Fuzz Suite (`tests/test_chaos_fuzz.py`, 6 test suites):**
+    Fuzzes 600 malformed UDP Port 23 datagrams (ESP + PC), 300 hostile TCP Port 24 commands (ESP),
+    30 random-split `InBandParser` binary/escape streams, multi-seed bidirectional Wi-Fi chaos
+    (22% drop, 10% dup, 30 ms reorder, 60–140 ms blackouts, UART HW FIFO backpressure), 16-bit
+    `65535 -> 0` sequence wraparound chaos, and Strict Lossless Mode recoverable + fatal-fault
+    exact-prefix invariants (`delivered == sent[:len(delivered)]`). Runs automatically in CI and
+    supports `CHAOS_ROUNDS=50` for heavy multi-seed stress fuzzing.
+  - **Bug #1 Caught by TCP Fuzzer (`esp_firmware/src/main.cpp:OTA_START`):** `strtoul()` previously
+    accepted trailing non-whitespace garbage after digits (e.g. `OTA_START 2*)abc`), killing the
+    active UDP session and entering `isOtaMode = true` on a bogus 2-byte size. Hardened parser to
+    require leading ASCII digits, whitespace/NUL immediately after `<size>`, and exact optional `WIPE`.
+  - **Bug #2 Caught by Strict Chaos Fuzzer (`esp_firmware/src/main.cpp:sendRstTo`):** If an ESP
+    Strict Mode abort (`TX_EXPIRE` / `UART_OVERRUN`) occurred during a Wi-Fi blackout that dropped
+    both immediate `PKT_RST | FLAG_STRICT_ABORT` packets, subsequent `sendRstTo()` replies sent
+    plain `PKT_RST` without the exact abort reason. Added `lastStrictAbortReason` (cleared on next
+    `PKT_SYN`) so `sendRstTo()` preserves `FLAG_STRICT_ABORT` + reason byte across blackouts.
 - Portfolio & Open-Source Repository Upgrade (`README.md`, `.github/workflows/ci.yml`, `SECURITY.md`,
   `CONTRIBUTING.md`, `.github/ISSUE_TEMPLATE/*`, `docs/ARCHITECTURE.md`, `docs/SETTINGS_REFERENCE.md`,
   `docs/WIFI_AND_RF_BASICS.md`, `docs/images/benchmark_comparison.png`, `docs/images/wiring_esp01s.png`):

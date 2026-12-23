@@ -5,7 +5,7 @@
   <a href="https://github.com/Omaribrahim0730/ESP-based-wireless-serial-bridge/releases/latest"><img src="https://img.shields.io/github/v/release/Omaribrahim0730/ESP-based-wireless-serial-bridge?color=2563eb" alt="Latest Release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-green.svg" alt="License: GPL-3.0"></a>
   <img src="https://img.shields.io/badge/Platform-ESP8266%20%2B%20Windows%2010%2F11-0f766e" alt="Platform: ESP8266 + Windows 10/11">
-  <img src="https://img.shields.io/badge/Tests-57%20Native%20C%2B%2B%20%26%20Python-1d4ed8" alt="57 Native C++ and Python Tests">
+  <img src="https://img.shields.io/badge/Tests-68%20Native%20C%2B%2B%20%26%20Python-1d4ed8" alt="68 Native C++ and Python Tests">
 </p>
 
 **Latency-prioritized ESP8266 wireless serial (`COM`) bridge for Windows** — an open-source wireless replacement for USB-to-UART / FTDI cables engineered for serial protocols with strict `50–100 ms` response timeouts (microcontroller & ECU flashing, embedded debugging, industrial PLCs, CNC/telemetry, and live automotive ECU tuning from `100` to `2,000,000` baud).
@@ -81,7 +81,7 @@ At **`9600` baud** (`16 B` frames where raw UART wire + idle gap alone takes `17
   - Parses `com0com`'s local `IOCTL_SERIAL_LSRMST_INSERT` framing events (live baud `100–2,000,000`, parity, data/stop bits, DSR open/close) even across 1-byte split reads, paired with thread-local `OVERLAPPED` `WriteFile`, `timeBeginPeriod(1)`, and an idle-aware ESP `TSR` (Transmitter Shift Register) drain state machine so slow `100–1200` baud switches never corrupt the final byte or trip the watchdog.
   - Direct `wlanapi.dll` bindings + real-time packet-signature detectors flag **Off-Channel Scans (`SCAN`)**, **NIC RX Freezes (`RX_FRZ`)**, **Power-Save Wakeups (`PM_SLP`)**, **Low ESP RAM / Fragmentation**, and **ESP UART0 RX Overflows (`Serial.hasOverrun()`)** live in the log and graph.
 - **Deterministic Native C++ Host Testing & Real Post-Mortem Discipline ([tests/](tests/), [BUG_HISTORY.md](docs/BUG_HISTORY.md)):**
-  - Compiles the **actual production `esp_firmware/src/main.cpp`** into a 64-bit Windows DLL via MinGW `g++` against a mock ESP8266 SDK (`tests/mock_sdk/`) to run **57 deterministic end-to-end tests** (covering 65535 sequence wraparound, 120 ms blackouts, mid-OTA TCP drop deadlocks, backpressure, and strict abort paths) automatically in GitHub Actions CI.
+  - Compiles the **actual production `esp_firmware/src/main.cpp`** into a 64-bit Windows DLL via MinGW `g++` against a mock ESP8266 SDK (`tests/mock_sdk/`) to run **68 deterministic & chaos/fuzz end-to-end tests** (covering 65535 sequence wraparound, 120 ms blackouts, mid-OTA TCP drop deadlocks, backpressure, strict abort paths, and 900+ randomized UDP/TCP fuzz inputs) automatically in GitHub Actions CI.
 
 ### ESP8266 Firmware Resource Budget (`v7.0.6`, `pio run -t size`)
 
@@ -257,16 +257,16 @@ flowchart LR
 | **Pre-v4 (`esp-link` / HC-05)** | Explored HC-05 Bluetooth SPP and `jeelabs/esp-link`; hit Bluetooth jitter and TCP `200–300 ms` retransmit stalls under strict ECU timeouts. |
 | **v4 – v5 (Custom TCP Bridge + GUI)** | Built dedicated Windows virtual COM bridge + ESP firmware (`com0com`, dynamic framing, OTA) — still bounded by TCP head-of-line blocking. |
 | **v6 (Custom Reliable UDP `RUDP`)** | Replaced Port 23 TCP with 8-byte RUDP, `N−1 FEC`, `FLAG_NACK`, `com0com` `LSRMST` framing, native C++ mock-SDK test suite, and Low-Latency Wi-Fi Mode. |
-| **v7.0.0 – v7.0.6 (MAC Forensics & Strict Mode)** | Added IRAM `libpp.a` MAC hooks & MAC-aware ARQ, post-Hotspot scan locking (`Max 18.92 ms` across `7,928` frames), mid-OTA deadlock fix, `4 KB` ESP RX + `30 ms` blackout coalescer, live RAM/fragmentation & `Serial.hasOverrun()` alerts, and **Strict Lossless Mode** for ECU flashing. |
+| **v7.0.0 – v7.0.7 (MAC Forensics, Strict Mode & Hardware QA)** | Added IRAM `libpp.a` MAC hooks & MAC-aware ARQ, post-Hotspot scan locking (`Max 18.92 ms` across `7,928` frames), mid-OTA deadlock fix, `4 KB` ESP RX + `30 ms` blackout coalescer, live RAM/fragmentation & `Serial.hasOverrun()` alerts, **Strict Lossless Mode** for ECU flashing, randomized chaos/fuzz suite, and 3-round live-hardware QA hardening. |
 
 ---
 
 ## Building & Automated Verification
 
-Every push to `main` runs the 4-gate verifier automatically in **[GitHub Actions CI](.github/workflows/ci.yml)** (Python AST, PowerShell AST, PlatformIO ESP8266 build + `VERSION` parity, and **57 deterministic Python + native-C++ tests** compiling `esp_firmware/src/main.cpp` via MinGW `g++` against `tests/mock_sdk/`). *Real RF/Wi-Fi latency is verified separately on live ESP-01S hardware.*
+Every push to `main` runs the 4-gate verifier automatically in **[GitHub Actions CI](.github/workflows/ci.yml)** (Python AST, PowerShell AST, PlatformIO ESP8266 build + `VERSION` parity, and **68 deterministic & chaos/fuzz Python + native-C++ tests** compiling `esp_firmware/src/main.cpp` via MinGW `g++` against `tests/mock_sdk/`). *Real RF/Wi-Fi latency and 500+ KB live-silicon chaos soaks are verified separately on live ESP-01S hardware.*
 
 ```powershell
-# Run all 4 pre-ship gates locally (compiles firmware, syncs firmware.bin, runs all 57 tests)
+# Run all 4 pre-ship gates locally (compiles firmware, syncs firmware.bin, runs all 68 tests)
 python tools/verify_release.py --sync-fw
 
 # Package standalone Windows executable -> dist\Wireless serial bridge v7.exe
@@ -285,7 +285,7 @@ python tools/verify_release.py --sync-fw
 ├── drivers/                 # Signed Windows com0com virtual COM drivers (v3.0.0.0 & v2.2.2.0)
 ├── scripts/                 # Reversible Windows Low-Latency Wi-Fi & offline PC Hotspot scripts
 ├── tools/                   # 4-gate verifier, SemVer bumper, loopback & timeline forensic CLIs
-├── tests/                   # 57 automated tests + MinGW native C++ ESP mock SDK harness
+├── tests/                   # 68 automated & chaos/fuzz tests + MinGW native C++ ESP mock SDK harness
 ├── docs/                    # Architecture, Settings/RF guides, bug post-mortems & visuals
 ├── .github/workflows/ci.yml # Automated 4-gate Windows CI workflow
 ├── build.bat                # One-command firmware build + PyInstaller packager

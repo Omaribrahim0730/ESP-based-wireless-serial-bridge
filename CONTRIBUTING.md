@@ -31,7 +31,7 @@ This runs:
 1. Python syntax & AST static checks across `bridge/`, `tools/`, and `tests/`.
 2. PowerShell AST syntax checks across `scripts/`.
 3. Real PlatformIO ESP8266 firmware compilation + `VERSION` parity check.
-4. All **57** automated Python + native C++ firmware tests (`tests/test_ultimate_bridge_suite.py`).
+4. All **68** automated Python + native C++ firmware & chaos/fuzz tests (`tests/test_ultimate_bridge_suite.py`, `tests/test_chaos_fuzz.py`).
 
 ### Testing Rules
 - **Functional verification over source-text matching:** Add tests that execute `BridgeEngine` and/or the compiled `NativeEspFirmware` DLL rather than grepping source files.

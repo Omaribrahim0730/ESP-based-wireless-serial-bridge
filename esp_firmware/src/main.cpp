@@ -141,7 +141,7 @@ RF_PRE_INIT() {
 #define DISCOVERY_PORT 2424 // Broadcast Device Discovery Port (UDP)
 
 #ifndef FIRMWARE_VERSION
-#define FIRMWARE_VERSION "7.0.6"
+#define FIRMWARE_VERSION "7.0.7"
 #endif
 
 // Default Serial Configuration on Boot
@@ -293,6 +293,7 @@ IPAddress udpRemoteIP;
 uint16_t udpRemotePort = 0;
 bool udpSessionActive = false;
 bool strictModeActive = false;
+uint8_t lastStrictAbortReason = 0;
 unsigned long lastUdpActivityMs = 0;
 uint32_t espUartRxOverruns = 0;
 
@@ -1516,6 +1517,7 @@ void rebindNetworkServers() {
   abortOtaIfActive();
   udpSessionActive = false;
   strictModeActive = false;
+  lastStrictAbortReason = 0;
   invalidatePeerMacCache();
   dataUDP.stop();
   dataUDP.begin(DATA_PORT);
@@ -1797,10 +1799,13 @@ void sendRstTo(IPAddress ip, uint16_t port) {
   hdr.seq = 0;
   hdr.ack = 0;
   hdr.prev_len = 0;
-  hdr.flags = 0;
+  hdr.flags = (lastStrictAbortReason != 0) ? FLAG_STRICT_ABORT : FLAG_NONE;
 
   dataUDP.beginPacket(ip, port);
   dataUDP.write((const uint8_t *)&hdr, sizeof(UllHeader));
+  if (lastStrictAbortReason != 0) {
+    dataUDP.write(&lastStrictAbortReason, 1);
+  }
   dataUDP.endPacket();
 }
 
@@ -1833,6 +1838,7 @@ void sendUdpRawHeader(uint8_t pktType, uint16_t seq, uint16_t ack,
 }
 
 void abortStrictSession(uint8_t reason) {
+  lastStrictAbortReason = reason;
   if (udpSessionActive && udpRemotePort != 0) {
     // Send two back-to-back PKT_RST | FLAG_STRICT_ABORT datagrams so a single
     // dropped UDP frame still notifies the PC immediately.
@@ -2266,6 +2272,7 @@ void handleUdpData() {
       udpSessionActive = true;
       resetUdpSessionState();
       strictModeActive = (hdr.flags & FLAG_STRICT_MODE) != 0;
+      lastStrictAbortReason = 0;
       // Clear any pre-session boot/idle overrun flag and reset session counter
       (void)Serial.hasOverrun();
       espUartRxOverruns = 0;
@@ -2894,6 +2901,17 @@ void sendStatus(WiFiClient &client) {
       (unsigned long)espUartRxOverruns, strictModeActive ? 1 : 0);
 }
 
+static bool parseStrictLong(const char *s, int base, long &out) {
+  if (!s || s[0] == '\0')
+    return false;
+  char *endp = nullptr;
+  long v = strtol(s, &endp, base);
+  if (!endp || endp == s || *endp != '\0')
+    return false;
+  out = v;
+  return true;
+}
+
 void processControlCommand(const char *line) {
   if (!controlClient || !controlClient.connected())
     return;
@@ -2918,9 +2936,11 @@ void processControlCommand(const char *line) {
     return;
   }
 
-  if (strncasecmp(line, "VCC_MON", 7) == 0) {
+  if (strncasecmp(line, "VCC_MON", 7) == 0 &&
+      (line[7] == '\0' || isspace((unsigned char)line[7]))) {
     char arg[16] = {0};
-    if (sscanf(line + 7, "%15s", arg) == 1) {
+    char extra[16] = {0};
+    if (sscanf(line + 7, "%15s %15s", arg, extra) == 1) {
       if (strcmp(arg, "0") == 0 || strcasecmp(arg, "OFF") == 0) {
         vccMonitorEnabled = false;
         controlClient.print("OK VCC_MON 0\r\n");
@@ -3015,70 +3035,78 @@ void processControlCommand(const char *line) {
     return;
   }
 
-  if (strncasecmp(line, "SET_PHY", 7) == 0) {
+  if (strncasecmp(line, "SET_PHY", 7) == 0 &&
+      (line[7] == '\0' || isspace((unsigned char)line[7]))) {
     char phyStr[16] = {0};
-    int pwr = -1;
+    char pwrStr[16] = {0};
     char rateStr[16] = {0};
-    int parsed = sscanf(line + 7, "%15s %d %15s", phyStr, &pwr, rateStr);
-    if (parsed >= 1) {
-      uint8_t newPhy = bridgeCfg.phy_mode;
-      if (strcasecmp(phyStr, "11B") == 0 || strcasecmp(phyStr, "B") == 0) {
-        newPhy = PHY_11B;
-      } else if (strcasecmp(phyStr, "11G") == 0 ||
-                 strcasecmp(phyStr, "G") == 0) {
-        newPhy = PHY_11G;
-      } else if (strcasecmp(phyStr, "11N") == 0 ||
-                 strcasecmp(phyStr, "N") == 0) {
-        newPhy = PHY_11N;
-      } else {
-        controlClient.print("ERR INVALID_PHY\r\n");
-        return;
-      }
-      uint8_t newPwr = bridgeCfg.tx_power;
-      if (parsed >= 2) {
-        if (pwr < 0 || pwr > 82) {
-          controlClient.print("ERR INVALID_POWER\r\n");
-          return;
-        }
-        newPwr = (uint8_t)pwr;
-      }
-      uint8_t targetEffPhy =
-          ((bridgeCfg.wifi_mode == MODE_AP || isFallbackAP) &&
-           newPhy == PHY_11N)
-              ? PHY_11G
-              : newPhy;
-      uint8_t newRate = bridgeCfg.data_rate;
-      if (parsed >= 3 && rateStr[0] != '\0') {
-        uint8_t rateCode = 0;
-        if (!parseDataRateStr(rateStr, rateCode)) {
-          controlClient.print("ERR INVALID_RATE\r\n");
-          return;
-        }
-        if (!isRateCompatibleWithPhy(targetEffPhy, rateCode)) {
-          controlClient.print("ERR RATE_MISMATCH_PHY\r\n");
-          return;
-        }
-        newRate = rateCode;
-      } else if (!isRateCompatibleWithPhy(targetEffPhy, newRate)) {
-        newRate = 0; // Reset incompatible legacy rate to AUTO
-      }
-      bridgeCfg.phy_mode = newPhy;
-      bridgeCfg.tx_power = newPwr;
-      bridgeCfg.data_rate = newRate;
-      applyPhySettings();
-      saveConfig();
-      controlClient.printf("OK PHY=%s,POWER=%u,RATE=%s\r\n",
-                           getActualPhyModeStr(), bridgeCfg.tx_power,
-                           getDataRateStr());
+    char extraStr[16] = {0};
+    int parsed = sscanf(line + 7, "%15s %15s %15s %15s", phyStr, pwrStr,
+                        rateStr, extraStr);
+    if (parsed < 1 || parsed > 3) {
+      controlClient.print("ERR INVALID_PARAMS\r\n");
       return;
     }
-    controlClient.print("ERR INVALID_PARAMS\r\n");
+    uint8_t newPhy = bridgeCfg.phy_mode;
+    if (strcasecmp(phyStr, "11B") == 0 || strcasecmp(phyStr, "B") == 0) {
+      newPhy = PHY_11B;
+    } else if (strcasecmp(phyStr, "11G") == 0 ||
+               strcasecmp(phyStr, "G") == 0) {
+      newPhy = PHY_11G;
+    } else if (strcasecmp(phyStr, "11N") == 0 ||
+               strcasecmp(phyStr, "N") == 0) {
+      newPhy = PHY_11N;
+    } else {
+      controlClient.print("ERR INVALID_PHY\r\n");
+      return;
+    }
+    uint8_t newPwr = bridgeCfg.tx_power;
+    if (parsed >= 2) {
+      long pwr = -1;
+      if (!parseStrictLong(pwrStr, 10, pwr) || pwr < 0 || pwr > 82) {
+        controlClient.print("ERR INVALID_POWER\r\n");
+        return;
+      }
+      newPwr = (uint8_t)pwr;
+    }
+    uint8_t targetEffPhy =
+        ((bridgeCfg.wifi_mode == MODE_AP || isFallbackAP) &&
+         newPhy == PHY_11N)
+            ? PHY_11G
+            : newPhy;
+    uint8_t newRate = bridgeCfg.data_rate;
+    if (parsed >= 3 && rateStr[0] != '\0') {
+      uint8_t rateCode = 0;
+      if (!parseDataRateStr(rateStr, rateCode)) {
+        controlClient.print("ERR INVALID_RATE\r\n");
+        return;
+      }
+      if (!isRateCompatibleWithPhy(targetEffPhy, rateCode)) {
+        controlClient.print("ERR RATE_MISMATCH_PHY\r\n");
+        return;
+      }
+      newRate = rateCode;
+    } else if (!isRateCompatibleWithPhy(targetEffPhy, newRate)) {
+      newRate = 0; // Reset incompatible legacy rate to AUTO
+    }
+    bridgeCfg.phy_mode = newPhy;
+    bridgeCfg.tx_power = newPwr;
+    bridgeCfg.data_rate = newRate;
+    applyPhySettings();
+    saveConfig();
+    controlClient.printf("OK PHY=%s,POWER=%u,RATE=%s\r\n",
+                         getActualPhyModeStr(), bridgeCfg.tx_power,
+                         getDataRateStr());
     return;
   }
 
-  if (strncasecmp(line, "ACK6M", 5) == 0) {
-    int en = -1;
-    if (sscanf(line + 5, "%d", &en) == 1 && (en == 0 || en == 1)) {
+  if (strncasecmp(line, "ACK6M", 5) == 0 &&
+      (line[5] == '\0' || isspace((unsigned char)line[5]))) {
+    char tok[16] = {0};
+    char extra[16] = {0};
+    long en = -1;
+    if (sscanf(line + 5, "%15s %15s", tok, extra) == 1 &&
+        parseStrictLong(tok, 10, en) && (en == 0 || en == 1)) {
       activeForceAck6M = (en != 0);
       applyEspMacTuning();
       controlClient.printf("OK ACK6M %d\r\n", activeForceAck6M ? 1 : 0);
@@ -3088,9 +3116,13 @@ void processControlCommand(const char *line) {
     return;
   }
 
-  if (strncasecmp(line, "MAC_RETRY", 9) == 0) {
-    int lim = -1;
-    if (sscanf(line + 9, "%d", &lim) == 1 && lim >= 5 && lim <= 20) {
+  if (strncasecmp(line, "MAC_RETRY", 9) == 0 &&
+      (line[9] == '\0' || isspace((unsigned char)line[9]))) {
+    char tok[16] = {0};
+    char extra[16] = {0};
+    long lim = -1;
+    if (sscanf(line + 9, "%15s %15s", tok, extra) == 1 &&
+        parseStrictLong(tok, 10, lim) && lim >= 5 && lim <= 20) {
       activeMacRetryLimit = (uint8_t)lim;
       lmacSetRetryLimit(activeMacRetryLimit);
       controlClient.printf("OK MAC_RETRY %u\r\n", activeMacRetryLimit);
@@ -3100,9 +3132,13 @@ void processControlCommand(const char *line) {
     return;
   }
 
-  if (strncasecmp(line, "ESP_TOS", 7) == 0) {
-    int tosVal = -1;
-    if (sscanf(line + 7, "%i", &tosVal) == 1 && tosVal >= 0 && tosVal <= 255) {
+  if (strncasecmp(line, "ESP_TOS", 7) == 0 &&
+      (line[7] == '\0' || isspace((unsigned char)line[7]))) {
+    char tok[16] = {0};
+    char extra[16] = {0};
+    long tosVal = -1;
+    if (sscanf(line + 7, "%15s %15s", tok, extra) == 1 &&
+        parseStrictLong(tok, 0, tosVal) && tosVal >= 0 && tosVal <= 255) {
       activeUdpTos = (uint8_t)tosVal;
       applyUdpVoiceQoS();
       controlClient.printf("OK ESP_TOS 0x%02X\r\n", activeUdpTos);
@@ -3112,9 +3148,13 @@ void processControlCommand(const char *line) {
     return;
   }
 
-  if (strncasecmp(line, "COALESCE_MODE", 13) == 0) {
-    int m = -1;
-    if (sscanf(line + 13, "%d", &m) == 1 && (m == 0 || m == 1)) {
+  if (strncasecmp(line, "COALESCE_MODE", 13) == 0 &&
+      (line[13] == '\0' || isspace((unsigned char)line[13]))) {
+    char tok[16] = {0};
+    char extra[16] = {0};
+    long m = -1;
+    if (sscanf(line + 13, "%15s %15s", tok, extra) == 1 &&
+        parseStrictLong(tok, 10, m) && (m == 0 || m == 1)) {
       activeCoalesceMode = (uint8_t)m;
       controlClient.printf("OK COALESCE_MODE %u\r\n", activeCoalesceMode);
       return;
@@ -3339,15 +3379,29 @@ void processControlCommand(const char *line) {
         (strncasecmp(line, "OTA_START", 9) == 0) ? (line + 9) : (line + 4);
     while (*p == ' ' || *p == '\t')
       p++;
+    if (*p < '0' || *p > '9') {
+      controlClient.print("ERR OTA_SIZE_INVALID\r\n");
+      return;
+    }
     char *endPtr = nullptr;
     unsigned long parsedSize = strtoul(p, &endPtr, 10);
-    uint32_t fsize = (endPtr != p) ? (uint32_t)parsedSize : 0;
+    // Reject trailing non-whitespace garbage immediately after digits (e.g. "OTA_START 2*)abc")
+    if (endPtr == p ||
+        (*endPtr != '\0' && *endPtr != ' ' && *endPtr != '\t')) {
+      controlClient.print("ERR OTA_SIZE_INVALID\r\n");
+      return;
+    }
+    uint32_t fsize = (uint32_t)parsedSize;
     bool wipeFlag = false;
-    if (endPtr != nullptr) {
-      while (*endPtr == ' ' || *endPtr == '\t')
-        endPtr++;
-      if (strncasecmp(endPtr, "WIPE", 4) == 0) {
+    while (*endPtr == ' ' || *endPtr == '\t')
+      endPtr++;
+    if (*endPtr != '\0') {
+      if (strncasecmp(endPtr, "WIPE", 4) == 0 &&
+          (endPtr[4] == '\0' || endPtr[4] == ' ' || endPtr[4] == '\t')) {
         wipeFlag = true;
+      } else {
+        controlClient.print("ERR OTA_ARGS_INVALID\r\n");
+        return;
       }
     }
     uint32_t maxSpace = (ESP.getFreeSketchSpace() > 0x1000)
@@ -3361,6 +3415,7 @@ void processControlCommand(const char *line) {
     // Pause UDP session during OTA flash writes
     udpSessionActive = false;
     strictModeActive = false;
+    lastStrictAbortReason = 0;
     resetUdpSessionState();
 
     if (!Update.begin(fsize, U_FLASH)) {

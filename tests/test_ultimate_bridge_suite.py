@@ -4976,6 +4976,412 @@ class TestUltimateBridgeSuite(unittest.TestCase):
         self.assertEqual(len(aborts_stall), 1)
         self.assertIn("stall watchdog", aborts_stall[0])
 
+    def test_b40_bug_r1_01_rapid_aba_uart_toggle_tracks_pending_settings(self):
+        """BUG-R1-01 (HIGH): Rapid A -> B -> A UART baud or framing toggles before PKT_UART_ACK(B)
+        returns MUST compare against in-flight `_uart_pending['settings']` (not only
+        `_confirmed_settings`), so `apply_uart_config(A)` is never skipped and ESP never desyncs.
+        """
+        self.link.establish_syn_session(baud=115200)
+        self.engine._app_open = True
+        self.link.pc_to_esp_wire.clear()
+
+        def _pump_link(rounds=6, step_ms=1.0):
+            for _ in range(rounds):
+                self.link.step_pc_to_esp()
+                self.fw.advance_time_ms(step_ms)
+                self.fw.step()
+                for _, _, resp in self.fw.pop_all_udp_tx():
+                    self.link.esp_to_pc_wire.append(resp)
+                self.link.step_esp_to_pc()
+
+        # 1. Rapid baud toggle: 115200 -> 9600 -> 115200 before any PKT_UART_ACK returns
+        cfg_115200 = {'baudrate': 115200, 'bytesize': 8, 'parity': 'N', 'stopbits': 1}
+        cfg_9600 = {'baudrate': 9600, 'bytesize': 8, 'parity': 'N', 'stopbits': 1}
+
+        info_logs = []
+        with patch.object(self.engine.logger, 'info', side_effect=lambda m, *a, **kw: info_logs.append(str(m))):
+            self.engine.apply_uart_config(cfg_9600)
+            # Duplicate call for the already-pending target MUST be deduplicated
+            self.engine.apply_uart_config(cfg_9600)
+            # Immediate revert back to confirmed 115200 MUST still send PKT_UART_SET(115200)
+            self.engine.apply_uart_config(cfg_115200)
+
+        uart_pkts = [
+            unpack_ull(raw) for raw in self.link.pc_to_esp_wire
+            if unpack_ull(raw)[1] == PKT_UART_SET
+        ]
+        self.assertEqual(len(uart_pkts), 2, f"Expected exactly 2 PKT_UART_SET packets (9600 then 115200), got {len(uart_pkts)}")
+        self.assertEqual(UART_CFG_V2_STRUCT.unpack(uart_pkts[0][7])[0], 9600)
+        self.assertEqual(UART_CFG_V2_STRUCT.unpack(uart_pkts[1][7])[0], 115200)
+        seq_b = uart_pkts[0][2]
+        seq_a = uart_pkts[1][2]
+        self.assertEqual(self.engine._uart_pending['seq'], seq_a)
+        self.assertEqual(self.engine._uart_pending['settings']['baudrate'], 115200)
+        self.assertTrue(any("115200 8N1 → 9600 8N1" in m for m in info_logs), f"Missing A->B log: {info_logs}")
+        self.assertTrue(any("9600 8N1 → 115200 8N1" in m for m in info_logs), f"Missing B->A log: {info_logs}")
+
+        # Early PKT_UART_ACK for seq_b (9600) MUST NOT clear pending seq_a (115200)
+        self.link.feed_pc_rx_datagram(pack_ull(PKT_UART_ACK, seq=0, ack=seq_b))
+        self.assertIsNotNone(self.engine._uart_pending)
+        self.assertEqual(self.engine._uart_pending['seq'], seq_a)
+
+        # Deliver both queued packets to the real C++ ESP firmware and pump replies back to PC
+        _pump_link(rounds=6, step_ms=2.0)
+        self.assertIsNone(self.engine._uart_pending)
+        self.assertEqual(self.engine._confirmed_settings['baudrate'], 115200)
+        self.assertEqual(self.fw.baud_rate, 115200, "ESP UART0 stayed stuck at 9600 after 115200->9600->115200!")
+
+        # 2. Rapid framing toggle: 8N1 -> 8E1 -> 8N1 before PKT_UART_ACK(8E1) returns
+        cfg_8e1 = {'baudrate': 115200, 'bytesize': 8, 'parity': 'E', 'stopbits': 1}
+        self.engine.apply_uart_config(cfg_8e1)
+        self.engine.apply_uart_config(cfg_115200)
+        _pump_link(rounds=6, step_ms=2.0)
+        self.assertIsNone(self.engine._uart_pending)
+        self.assertEqual(self.engine._confirmed_settings['parity'], 'N')
+        self.assertEqual(self.fw.parity, 'N', "ESP UART0 stayed stuck at 8E1 after 8N1->8E1->8N1!")
+
+        # 3. 9600 -> 115200 -> 9600 while ESP is draining low-baud TX bytes
+        self.engine.apply_uart_config(cfg_9600)
+        _pump_link(rounds=6, step_ms=2.0)
+        self.assertEqual(self.fw.baud_rate, 9600)
+        self.engine.send_data(b"DRAIN_PAYLOAD_AT_9600_BAUD" * 4)
+        self.engine.apply_uart_config(cfg_115200)
+        # Deliver data + 115200 switch without draining HW FIFO yet (simulating 9600-baud wire drain)
+        while self.link.pc_to_esp_wire:
+            self.fw.push_udp_rx(self.link.pc_to_esp_wire.popleft(), ip=self.link.pc_ip, port=self.link.pc_port)
+        self.fw.step()
+        self.engine.apply_uart_config(cfg_9600)
+        _pump_link(rounds=12, step_ms=5.0)
+        self.assertIsNone(self.engine._uart_pending)
+        self.assertEqual(self.engine._confirmed_settings['baudrate'], 9600)
+        self.assertEqual(self.fw.baud_rate, 9600, "ESP UART0 stayed stuck at 115200 after 9600->115200->9600 during drain!")
+
+    def test_b41_bug_r1_02_dropped_uart_ack_resend_never_rearms_rx_discard(self):
+        """BUG-R1-02 (CRITICAL): When a single PKT_UART_ACK is dropped while ESP->PC PKT_DATA
+        cumulatively ACKs PKT_UART_SET and clears `_rx_discard_until_seq`, the P6.4 safety-net
+        resend (`purge=False`) 100ms later MUST NOT re-arm `_rx_discard_until_seq` or silently
+        discard live post-purge frames in either Normal or Strict Mode.
+        """
+        def _make_fresh_engine(strict: bool):
+            self.fw.reset()
+            eng = BridgeEngine(
+                serial_port=None,
+                use_com0com=True,
+                com_setting_policy='whitelist',
+                whitelist_settings={
+                    'baud_range': (1200, 115200),
+                    'default_baud': 9600,
+                    'parity': {'N', 'E', 'O'},
+                    'bytesize': {5, 6, 7, 8},
+                    'stopbits': {1, 2},
+                },
+                auto_discover=False,
+                strict_mode=strict,
+            )
+            lnk = DirectBridgeEspLink(eng, self.fw)
+            lnk.establish_syn_session(baud=57600)
+            eng._app_open = True
+            lnk.pc_to_esp_wire.clear()
+            return eng, lnk
+
+        for strict in (False, True):
+            with self.subTest(strict_mode=strict):
+                self.engine.close()
+                self.engine, self.link = _make_fresh_engine(strict)
+
+                # 1. PC sends PKT_UART_SET(115200, purge=True) at seq=1
+                cfg_115200 = {'baudrate': 115200, 'bytesize': 8, 'parity': 'N', 'stopbits': 1}
+                self.engine.apply_uart_config(cfg_115200)
+                self.assertEqual(self.engine._rx_discard_until_seq, 1)
+                self.assertIsNotNone(self.engine._uart_pending)
+                self.assertEqual(self.engine._uart_pending['seq'], 1)
+
+                # 2. Simulate PKT_UART_ACK(ack=1) dropped on Wi-Fi, while live post-purge
+                #    PKT_DATA(seq=1, ack=1) arrives from ESP and clears the discard horizon
+                self.link.feed_pc_rx_datagram(
+                    pack_ull(PKT_DATA, seq=1, ack=1, payload=b"LIVE_FRAME_01")
+                )
+                self.assertEqual(self._drain_pc_serial_queue_bytes(), b"LIVE_FRAME_01")
+                self.assertIsNone(self.engine._rx_discard_until_seq)
+                self.assertIsNotNone(self.engine._uart_pending)
+                self.assertFalse(self.engine._uart_pending['purge_active'])
+                self.assertIsNotNone(self.engine._uart_pending['t_cum_acked'])
+
+                # 3. Advance 150ms and trigger P6.4 heartbeat safety-net resend (purge=False) at seq=2
+                self.engine._uart_pending['t_cum_acked'] = time.perf_counter() - 0.150
+                stop_hb = threading.Event()
+                t_hb = threading.Thread(
+                    target=self.engine.heartbeat_thread,
+                    args=(self.link.mock_sock, stop_hb),
+                    daemon=True,
+                )
+                t_hb.start()
+                time.sleep(0.020)
+                stop_hb.set()
+                t_hb.join(timeout=0.3)
+
+                self.assertIsNotNone(self.engine._uart_pending)
+                self.assertEqual(self.engine._uart_pending['seq'], 2)
+                self.assertEqual(self.engine._uart_pending['resends'], 1)
+                self.assertIsNone(
+                    self.engine._rx_discard_until_seq,
+                    f"BUG-R1-02: P6.4 resend (purge=False) re-armed _rx_discard_until_seq in strict={strict}!",
+                )
+                self.assertFalse(self.engine._uart_pending['purge_active'])
+
+                # 4. Live ESP->PC frames with ack=1 arriving while seq=2 is still in flight MUST NOT be dropped
+                self.link.feed_pc_rx_datagram(
+                    pack_ull(PKT_DATA, seq=2, ack=1, payload=b"LIVE_FRAME_02")
+                )
+                self.link.feed_pc_rx_datagram(
+                    pack_ull(PKT_DATA, seq=3, ack=1, payload=b"LIVE_FRAME_03")
+                )
+                self.assertEqual(
+                    self._drain_pc_serial_queue_bytes(),
+                    b"LIVE_FRAME_02LIVE_FRAME_03",
+                    f"Silent mid-stream data loss during PKT_UART_SET resend (strict={strict})!",
+                )
+                self.assertFalse(self.engine.strict_aborted)
+                self.assertEqual(self.engine.health_seq_skips, 0)
+
+                # 5. PKT_UART_ACK(ack=2) completes confirmation cleanly
+                self.link.feed_pc_rx_datagram(pack_ull(PKT_UART_ACK, seq=0, ack=2))
+                self.assertIsNone(self.engine._uart_pending)
+                self.assertEqual(self.engine._confirmed_settings['baudrate'], 115200)
+
+        # 6. Strict Mode idle-target case: PKT_UART_ACK(ack=1) dropped, only PKT_ACK(ack=1)
+        #    arrives before 100ms resend -> Strict Mode never gap-skips, so _rx_discard_until_seq
+        #    MUST remain at 1 (not advance to 2), filtering pre-purge ack=0 while delivering
+        #    first post-purge PKT_DATA(ack=1) with zero loss!
+        self.engine.close()
+        self.engine, self.link = _make_fresh_engine(strict=True)
+        self.engine.apply_uart_config({'baudrate': 115200, 'bytesize': 8, 'parity': 'N', 'stopbits': 1})
+        self.assertEqual(self.engine._rx_discard_until_seq, 1)
+        self.engine._process_incoming_ack(peer_ack=1, flags=FLAG_NONE)
+        self.engine._uart_pending['t_cum_acked'] = time.perf_counter() - 0.150
+        stop_hb2 = threading.Event()
+        t_hb2 = threading.Thread(
+            target=self.engine.heartbeat_thread,
+            args=(self.link.mock_sock, stop_hb2),
+            daemon=True,
+        )
+        t_hb2.start()
+        time.sleep(0.020)
+        stop_hb2.set()
+        t_hb2.join(timeout=0.3)
+        self.assertEqual(self.engine._uart_pending['seq'], 2)
+        self.assertEqual(
+            self.engine._rx_discard_until_seq,
+            1,
+            "Strict Mode idle-target resend must keep discard horizon at 1 (not advance to 2)!",
+        )
+        # Pre-purge reordered packet (ack=0 < 1) is still discarded
+        self.link.feed_pc_rx_datagram(pack_ull(PKT_DATA, seq=1, ack=0, payload=b"PRE_PURGE_STALE"))
+        self.assertEqual(self._drain_pc_serial_queue_bytes(), b"")
+        # First post-purge frame (ack=1) arriving before seq=2 ACK is delivered losslessly
+        self.link.feed_pc_rx_datagram(pack_ull(PKT_DATA, seq=2, ack=1, payload=b"FIRST_ECU_BANNER"))
+        self.assertEqual(self._drain_pc_serial_queue_bytes(), b"FIRST_ECU_BANNER")
+        self.assertIsNone(self.engine._rx_discard_until_seq)
+        self.assertFalse(self.engine.strict_aborted)
+
+    def test_b42_bug_r2_01_low_baud_tx_drain_stall_watchdog_budget(self):
+        """BUG-R2-01 (HIGH): TX stall watchdog MUST include ESP's already-ACKed TX ring + HW FIFO
+        drain budget (`ESP_UART_TX_BUFFER_BYTES = 2176 B`) with 12-bit worst-case framing so a
+        legitimate low-baud drain before `PKT_UART_SET` never falsely resets/aborts the session.
+        """
+        for strict in (False, True):
+            with self.subTest(strict_mode=strict):
+                aborts = []
+                eng = BridgeEngine(
+                    serial_port="COM99", use_com0com=False, esp_host="127.0.0.1",
+                    strict_mode=strict, on_strict_abort=lambda r: aborts.append(r),
+                )
+                fs = MagicMock()
+                eng.sock = fs
+                eng._target_addr = ("127.0.0.1", 23)
+                eng._last_alive_time = time.time()
+                eng._confirmed_settings = {"baudrate": 2400, "bytesize": 8, "parity": "N", "stopbits": 1}
+                # Simulate 8-byte PKT_UART_SET waiting 5.0s while ESP drains 1000B at 2400 baud
+                # (old stall_limit was 3.03s -> false trip; new limit is 3.0 + 2184*12/2400 = 13.92s)
+                eng._tx_window[1] = {
+                    "pkt_type": PKT_UART_SET, "seq": 1, "payload": b"\x00" * 8, "prev_data": b"",
+                    "sent_time": time.perf_counter(), "first_sent_perf": time.perf_counter() - 5.0,
+                    "idle_before_ms": 0.0, "retries": 0,
+                }
+                eng._last_ack_progress = time.perf_counter() - 5.0
+                stop_ev = threading.Event()
+                t_hb = threading.Thread(target=eng.heartbeat_thread, args=(fs, stop_ev), daemon=True)
+                t_hb.start()
+                time.sleep(0.025)
+                stop_ev.set()
+                t_hb.join(timeout=0.5)
+                self.assertFalse(eng._session_down.is_set(), f"False stall watchdog reset at 2400 baud (strict={strict})!")
+                self.assertFalse(eng.strict_aborted, f"False strict abort at 2400 baud (strict={strict})!")
+                self.assertEqual(aborts, [])
+
+                # Genuine stall exceeding full 2176B drain budget (> 13.92s at 2400 baud) MUST still trip
+                eng._last_alive_time = time.time()
+                eng._last_ack_progress = time.perf_counter() - 15.0
+                stop_ev2 = threading.Event()
+                t_hb2 = threading.Thread(target=eng.heartbeat_thread, args=(fs, stop_ev2), daemon=True)
+                t_hb2.start()
+                t_hb2.join(timeout=1.0)
+                self.assertFalse(t_hb2.is_alive())
+                self.assertTrue(eng._session_down.is_set(), f"Genuine stall >15s failed to trip (strict={strict})!")
+                if strict:
+                    self.assertTrue(eng.strict_aborted)
+                    self.assertEqual(len(aborts), 1)
+                eng.close()
+
+    def test_b43_bug_r2_02_connect_esp_rebuilds_syn_and_reconciles_syn_ack(self):
+        """BUG-R2-02 (HIGH): `_connect_esp()` MUST rebuild `PKT_SYN` on every retry from
+        `parser.current_settings`, parse `PKT_SYN_ACK`'s 7-byte UART config payload into
+        `_confirmed_settings`, and immediately queue `PKT_UART_SET` if COM settings changed
+        during the SYN -> SYN_ACK RTT window.
+        """
+        import bridge_engine as be_mod
+
+        def _run_syn_scenario(mode: str):
+            srv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            srv.bind(("127.0.0.1", 0))
+            srv.settimeout(1.5)
+            port = srv.getsockname()[1]
+            received_syns = []
+            received_uart_sets = []
+            stop_srv = threading.Event()
+
+            eng = BridgeEngine(
+                serial_port=None, use_com0com=True, esp_host="127.0.0.1",
+                com_setting_policy="whitelist", auto_discover=False,
+            )
+            eng.parser = eng._create_parser()
+            eng.parser.current_settings = {"baudrate": 9600, "bytesize": 8, "parity": "N", "stopbits": 1}
+
+            def _esp_stub():
+                while not stop_srv.is_set():
+                    try:
+                        pkt, addr = srv.recvfrom(1024)
+                    except socket.timeout:
+                        break
+                    except OSError:
+                        break
+                    _, ptype, seq, _, _, _, _, body = unpack_ull(pkt)
+                    if ptype == PKT_SYN:
+                        cfg = UART_CFG_STRUCT.unpack_from(body, 0)
+                        received_syns.append(cfg)
+                        if mode == "retry_change":
+                            if len(received_syns) == 1:
+                                # Drop attempt #1 and mutate COM6 baud before retry #2
+                                with eng._parser_lock:
+                                    eng.parser.current_settings["baudrate"] = 115200
+                                continue
+                            reply = pack_ull(PKT_SYN_ACK, seq=0, ack=0, payload=body[:UART_CFG_STRUCT.size])
+                            srv.sendto(reply, addr)
+                        elif mode == "rtt_change":
+                            # ESP applied 9600 8N1; COM6 changes to 115200 8E1 during SYN->SYN_ACK RTT
+                            with eng._parser_lock:
+                                eng.parser.current_settings["baudrate"] = 115200
+                                eng.parser.current_settings["parity"] = "E"
+                            reply = pack_ull(PKT_SYN_ACK, seq=0, ack=0, payload=body[:UART_CFG_STRUCT.size])
+                            srv.sendto(reply, addr)
+                        elif mode == "legacy_empty_syn_ack":
+                            with eng._parser_lock:
+                                eng.parser.current_settings["baudrate"] = 57600
+                            reply = pack_ull(PKT_SYN_ACK, seq=0, ack=0, payload=b"")
+                            srv.sendto(reply, addr)
+                    elif ptype == PKT_UART_SET:
+                        received_uart_sets.append(UART_CFG_V2_STRUCT.unpack_from(body, 0))
+                        break
+
+            t_srv = threading.Thread(target=_esp_stub, daemon=True)
+            t_srv.start()
+            try:
+                with patch.object(be_mod, "DATA_PORT", port), patch.object(be_mod, "SYN_RETRY_INTERVAL_S", 0.04):
+                    eng._connect_esp()
+                time.sleep(0.05)
+                return eng, received_syns, received_uart_sets
+            finally:
+                stop_srv.set()
+                srv.close()
+                t_srv.join(timeout=1.0)
+                eng.close()
+
+        # Case 1: Baud changed during SYN retry loop -> retry #2 sends fresh 115200 SYN
+        eng1, syns1, uarts1 = _run_syn_scenario("retry_change")
+        self.assertEqual(len(syns1), 2)
+        self.assertEqual(syns1[0][0], 9600)
+        self.assertEqual(syns1[1][0], 115200, "Retry #2 sent stale 9600 SYN instead of fresh 115200!")
+        self.assertEqual(eng1._confirmed_settings["baudrate"], 115200)
+        self.assertEqual(len(uarts1), 0)
+
+        # Case 2: Baud + parity changed during SYN->SYN_ACK RTT -> _confirmed_settings stays 9600 8N1
+        #         and _connect_esp() immediately queues PKT_UART_SET(115200 8E1)
+        eng2, syns2, uarts2 = _run_syn_scenario("rtt_change")
+        self.assertEqual(len(syns2), 1)
+        self.assertEqual(eng2._confirmed_settings["baudrate"], 9600)
+        self.assertEqual(eng2._confirmed_settings["parity"], "N")
+        self.assertEqual(len(uarts2), 1, "Failed to send reconciliation PKT_UART_SET after RTT change!")
+        self.assertEqual(uarts2[0][0], 115200)
+        self.assertEqual(chr(uarts2[0][2]), "E")
+
+        # Case 3: Legacy 0-byte PKT_SYN_ACK fallback uses sent_settings (9600) & reconciles 57600
+        eng3, _, uarts3 = _run_syn_scenario("legacy_empty_syn_ack")
+        self.assertEqual(eng3._confirmed_settings["baudrate"], 9600)
+        self.assertEqual(len(uarts3), 1)
+        self.assertEqual(uarts3[0][0], 57600)
+
+    def test_b44_bug_r2_03_esp_set_phy_and_ctrl_reject_invalid_tokens(self):
+        """BUG-R2-03 (LOW): ESP TCP Port 24 `SET_PHY` MUST reject non-numeric power tokens,
+        trailing garbage, and >3 arguments without modifying config or returning OK; sibling
+        integer commands (`VCC_MON`, `ACK6M`, `MAC_RETRY`, `ESP_TOS`, `COALESCE_MODE`) MUST
+        likewise reject trailing garbage.
+        """
+        self.fw.reset()
+        self.assertIn("OK PHY=11G,POWER=68,RATE=12M", self.fw.send_ctrl_command("SET_PHY 11G 68 12M"))
+
+        # Invalid power tokens must return ERR INVALID_POWER and NOT alter PHY/POWER/RATE
+        for bad_pwr_cmd in (
+            "SET_PHY 11B abc 11M",
+            "SET_PHY 11B MAX 11M",
+            "SET_PHY 11B 50abc 11M",
+            "SET_PHY 11B -1 11M",
+            "SET_PHY 11B 83 11M",
+        ):
+            r = self.fw.send_ctrl_command(bad_pwr_cmd)
+            self.assertIn("ERR INVALID_POWER", r, f"{bad_pwr_cmd!r} returned {r!r}")
+
+        # Missing args or >3 tokens must return ERR INVALID_PARAMS
+        for bad_param_cmd in ("SET_PHY", "SET_PHY   ", "SET_PHY 11B 60 11M EXTRA"):
+            r = self.fw.send_ctrl_command(bad_param_cmd)
+            self.assertIn("ERR INVALID_PARAMS", r, f"{bad_param_cmd!r} returned {r!r}")
+
+        # Confirm previous valid config (11G, 68, 12M) was untouched
+        st = self.fw.send_ctrl_command("STATUS")
+        self.assertIn("PHY=11G", st)
+        self.assertIn("POWER=68", st)
+        self.assertIn("RATE=12M", st)
+
+        # Valid 1-, 2-, and 3-token SET_PHY calls must still work cleanly
+        self.assertIn("OK PHY=11G,POWER=68,RATE=12M", self.fw.send_ctrl_command("SET_PHY 11G"))
+        self.assertIn("OK PHY=11G,POWER=60,RATE=12M", self.fw.send_ctrl_command("SET_PHY 11G 60"))
+        self.assertIn("OK PHY=11G,POWER=72,RATE=24M", self.fw.send_ctrl_command("SET_PHY 11G 72 24M"))
+
+        # Sibling integer/flag commands must reject trailing garbage and accept valid args
+        self.assertIn("ERR INVALID_VCC_MON", self.fw.send_ctrl_command("VCC_MON 1 xyz"))
+        self.assertIn("OK VCC_MON 1", self.fw.send_ctrl_command("VCC_MON 1"))
+        self.assertIn("ERR INVALID_ACK6M", self.fw.send_ctrl_command("ACK6M 1abc"))
+        self.assertIn("ERR INVALID_ACK6M", self.fw.send_ctrl_command("ACK6M 1 xyz"))
+        self.assertIn("OK ACK6M 0", self.fw.send_ctrl_command("ACK6M 0"))
+        self.assertIn("ERR INVALID_MAC_RETRY", self.fw.send_ctrl_command("MAC_RETRY 10abc"))
+        self.assertIn("ERR INVALID_MAC_RETRY", self.fw.send_ctrl_command("MAC_RETRY 10 xyz"))
+        self.assertIn("OK MAC_RETRY 12", self.fw.send_ctrl_command("MAC_RETRY 12"))
+        self.assertIn("ERR INVALID_ESP_TOS", self.fw.send_ctrl_command("ESP_TOS 0xyz"))
+        self.assertIn("ERR INVALID_ESP_TOS", self.fw.send_ctrl_command("ESP_TOS 0 extra"))
+        self.assertIn("OK ESP_TOS 0x00", self.fw.send_ctrl_command("ESP_TOS 0x00"))
+        self.assertIn("ERR INVALID_COALESCE_MODE", self.fw.send_ctrl_command("COALESCE_MODE 1abc"))
+        self.assertIn("ERR INVALID_COALESCE_MODE", self.fw.send_ctrl_command("COALESCE_MODE 1 xyz"))
+        self.assertIn("OK COALESCE_MODE 0", self.fw.send_ctrl_command("COALESCE_MODE 0"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

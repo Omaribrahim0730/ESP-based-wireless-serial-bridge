@@ -525,16 +525,20 @@ class BridgeEngine:
                 except Exception:
                     break
 
+    def _purge_app_bound_state_locked(self):
+        """Purge software app-bound queues/reorder buffers. Caller MUST hold self._udp_lock."""
+        self._write_gen += 1
+        self._drain_serial_queue_locked()
+        self._clear_serial_tx_stall()
+        if hasattr(self, '_rx_reorder_buf'):
+            self._rx_reorder_buf.clear()
+        self._rx_reorder_gap_start = 0.0
+        self._rx_reorder_gap_seq = self._rx_expected_seq
+
     def _purge_app_bound_data(self):
         """FTDI-like purge of everything headed to the app. Never touches CNG1's RX (that is app->bridge data)."""
         with self._udp_lock:
-            self._write_gen += 1
-            self._drain_serial_queue_locked()
-            self._clear_serial_tx_stall()
-            if hasattr(self, '_rx_reorder_buf'):
-                self._rx_reorder_buf.clear()
-            self._rx_reorder_gap_start = 0.0
-            self._rx_reorder_gap_seq = self._rx_expected_seq
+            self._purge_app_bound_state_locked()
         self._purge_serial_tx()
 
     def on_app_connected(self):
@@ -1227,6 +1231,28 @@ class BridgeEngine:
         stops = int(settings.get('stopbits', 1))
         return UART_CFG_STRUCT.pack(baud, bits, parity, stops)
 
+    @staticmethod
+    def _unpack_uart_cfg(payload: bytes):
+        """Parse a 7-byte UART_CFG_STRUCT payload from PKT_SYN_ACK; returns normalized dict or None."""
+        if not payload or len(payload) < UART_CFG_STRUCT.size:
+            return None
+        baud, bits, parity_b, stops = UART_CFG_STRUCT.unpack_from(payload, 0)
+        try:
+            parity = chr(parity_b).upper()
+        except ValueError:
+            return None
+        if not (ESP_BAUD_MIN <= baud <= ESP_BAUD_MAX
+                and bits in ESP_BYTESIZES
+                and parity in ESP_PARITIES
+                and stops in ESP_STOPBITS):
+            return None
+        return {
+            'baudrate': int(baud),
+            'bytesize': int(bits),
+            'parity': parity,
+            'stopbits': int(stops),
+        }
+
     def _connect_esp(self):
         """Establish the ULL-RUDP session via PKT_SYN -> PKT_SYN_ACK with initial UART config.
 
@@ -1241,18 +1267,22 @@ class BridgeEngine:
 
         self._reset_ull_state()
         self.strict_mode_confirmed = False
-        cfg_payload = self._pack_uart_cfg(self.parser.current_settings)
         syn_flags = FLAG_STRICT_MODE if self.strict_mode else FLAG_NONE
-        syn_pkt = ULL_HEADER_STRUCT.pack(ULL_MAGIC, PKT_SYN, 0, 0, 0, syn_flags) + cfg_payload
 
         # Perform fast PKT_SYN -> PKT_SYN_ACK handshake (up to SYN_MAX_RETRIES x SYN_RETRY_INTERVAL_S)
         t0 = time.perf_counter()
         handshake_ok = False
         syn_ack_flags = FLAG_NONE
+        syn_ack_cfg = None
+        sent_settings = None
         discovery_attempted = False
         for attempt in range(SYN_MAX_RETRIES):
             if self.shutdown_event.is_set():
                 raise ConnectionError("Shutdown requested during handshake")
+            with self._parser_lock:
+                sent_settings = dict(self.parser.current_settings)
+            cfg_payload = self._pack_uart_cfg(sent_settings)
+            syn_pkt = ULL_HEADER_STRUCT.pack(ULL_MAGIC, PKT_SYN, 0, 0, 0, syn_flags) + cfg_payload
             udp_sock.sendto(syn_pkt, self._target_addr)
             deadline = time.perf_counter() + SYN_RETRY_INTERVAL_S
             while not self.shutdown_event.is_set():
@@ -1267,6 +1297,9 @@ class BridgeEngine:
                     if len(data) >= ULL_HEADER_STRUCT.size:
                         magic, pkt_type, seq, ack, prev_len, flags = ULL_HEADER_STRUCT.unpack_from(data, 0)
                         if magic == ULL_MAGIC and pkt_type == PKT_SYN_ACK:
+                            body_off = ULL_HEADER_STRUCT.size + prev_len
+                            if body_off <= len(data):
+                                syn_ack_cfg = self._unpack_uart_cfg(data[body_off:])
                             handshake_ok = True
                             syn_ack_flags = flags
                             break
@@ -1302,9 +1335,11 @@ class BridgeEngine:
             raise TimeoutError(f"No ULL-RUDP SYN_ACK from ESP at {self.esp_host}:{DATA_PORT}")
 
         handshake_ms = (time.perf_counter() - t0) * 1000.0
-        self._confirmed_settings = dict(self.parser.current_settings)
+        confirmed_cfg = syn_ack_cfg if syn_ack_cfg is not None else dict(sent_settings)
+        with self._udp_lock:
+            self._confirmed_settings = dict(confirmed_cfg)
         self.strict_mode_confirmed = bool(self.strict_mode and (syn_ack_flags & FLAG_STRICT_MODE))
-        s = self._confirmed_settings
+        s = confirmed_cfg
         fmt_str = f"{s['baudrate']} {s['bytesize']}{s['parity']}{int(s['stopbits'])}"
         strict_tag = " [STRICT LOSSLESS]" if self.strict_mode else ""
         self.logger.info(
@@ -1329,6 +1364,15 @@ class BridgeEngine:
         with self._udp_lock:
             self._last_ack_progress = now_perf
         self._connected.set()
+
+        # Reconcile if COM settings changed in flight during SYN -> SYN_ACK RTT (BUG-R2-02)
+        with self._parser_lock:
+            latest_settings = dict(self.parser.current_settings)
+        if (int(latest_settings.get('baudrate', -1)) != int(confirmed_cfg['baudrate'])
+                or int(latest_settings.get('bytesize', -1)) != int(confirmed_cfg['bytesize'])
+                or str(latest_settings.get('parity', '')).upper() != str(confirmed_cfg['parity']).upper()
+                or int(latest_settings.get('stopbits', -1)) != int(confirmed_cfg['stopbits'])):
+            self.apply_uart_config(latest_settings)
 
     def is_connected(self):
         return self._connected.is_set()
@@ -1596,6 +1640,10 @@ class BridgeEngine:
             if self._uart_pending and self._uart_pending['t_cum_acked'] is None:
                 if seq_diff(peer_ack, self._uart_pending['seq']) >= 0:
                     self._uart_pending['t_cum_acked'] = now_perf
+            if (self._rx_discard_until_seq is not None
+                    and self._uart_pending is None
+                    and seq_diff(peer_ack, self._rx_discard_until_seq) >= 64):
+                self._rx_discard_until_seq = None
 
         if rtt_sample is not None:
             self._update_rtt_sample(rtt_sample, had_retry=rtt_had_retry)
@@ -1613,18 +1661,31 @@ class BridgeEngine:
         stops = int(settings.get('stopbits', 1))
         cfg = UART_CFG_V2_STRUCT.pack(baud, bits, parity, stops, ctl)
         next_seq = self._tx_next_seq
-        prev_purge_active = bool(
+        prev_pending = self._uart_pending
+        # Advance the stale-RX discard horizon only if:
+        #   - purge=True (explicit new baud/framing/purge barrier), OR
+        #   - a previous purge barrier (_rx_discard_until_seq is not None) has NOT yet been
+        #     cleared by post-purge PKT_DATA (and in Strict Mode, has not yet been cumulatively
+        #     ACKed — Strict Mode never gap-skips PKT_UART_SET, so cumulative ACK proves ESP
+        #     already applied & purged).
+        # Never re-arm _rx_discard_until_seq once it has been cleared to None (BUG-R1-02).
+        carry_purge_horizon = (
             self._rx_discard_until_seq is not None
-            or (self._uart_pending and self._uart_pending.get('purge_active'))
+            and not (self.strict_mode and prev_pending is not None and prev_pending.get('t_cum_acked') is not None)
         )
-        if purge or prev_purge_active:
+        if purge or carry_purge_horizon:
             self._rx_discard_until_seq = next_seq
         self._uart_pending = {
             'seq': next_seq,
-            'settings': dict(settings),
+            'settings': {
+                'baudrate': baud,
+                'bytesize': bits,
+                'parity': chr(parity),
+                'stopbits': stops,
+            },
             't_cum_acked': None,
             'resends': resends,
-            'purge_active': bool(purge or prev_purge_active),
+            'purge_active': bool(self._rx_discard_until_seq is not None),
         }
         return self._queue_and_send_sequenced_locked(PKT_UART_SET, cfg)
 
@@ -1655,21 +1716,38 @@ class BridgeEngine:
                                 extra={"category": log_helpers.WARN})
             return
 
-        prev_fmt = None
-        with self._udp_lock:
-            confirmed = self._confirmed_settings
-            if confirmed is not None:
-                if (confirmed.get('baudrate') == baud and
-                    confirmed.get('bytesize') == bits and
-                    confirmed.get('parity') == parity and
-                    confirmed.get('stopbits') == stops):
-                    return
-                prev_fmt = f"{confirmed.get('baudrate')} {confirmed.get('bytesize')}{confirmed.get('parity')}{int(confirmed.get('stopbits', 1))}"
-
+        norm_settings = {
+            'baudrate': baud,
+            'bytesize': bits,
+            'parity': parity,
+            'stopbits': stops,
+        }
         new_fmt = f"{baud} {bits}{parity}{stops}"
+        prev_fmt = None
         try:
-            self._purge_app_bound_data()
-            self._send_uart_set(settings, purge=True)
+            with self._udp_lock:
+                if not self._connected.is_set():
+                    return
+                effective = (
+                    self._uart_pending['settings']
+                    if self._uart_pending is not None
+                    else self._confirmed_settings
+                )
+                if effective is not None:
+                    if (int(effective.get('baudrate', -1)) == baud
+                            and int(effective.get('bytesize', -1)) == bits
+                            and str(effective.get('parity', '')).upper() == parity
+                            and int(effective.get('stopbits', -1)) == stops):
+                        return
+                    prev_fmt = (
+                        f"{int(effective.get('baudrate', 0))} "
+                        f"{int(effective.get('bytesize', 8))}"
+                        f"{str(effective.get('parity', 'N')).upper()}"
+                        f"{int(effective.get('stopbits', 1))}"
+                    )
+                self._purge_app_bound_state_locked()
+                self._send_uart_set_locked(norm_settings, purge=True)
+            self._purge_serial_tx()
             sys_msg = f"UART: {prev_fmt} → {new_fmt}" if prev_fmt else f"UART: {new_fmt}"
             self.logger.info(sys_msg, extra={"category": log_helpers.PORT_CFG})
             self.logger.info(f"UART {new_fmt}", extra={"category": log_helpers.DATA_UART})
@@ -2281,6 +2359,8 @@ class BridgeEngine:
                         )
                         if not stale and self._rx_discard_until_seq is not None:
                             self._rx_discard_until_seq = None
+                            if self._uart_pending is not None:
+                                self._uart_pending['purge_active'] = False
 
                         if stale:
                             cur_data = b""
@@ -2461,7 +2541,11 @@ class BridgeEngine:
                     if self._tx_window:
                         baud = self._confirmed_settings.get('baudrate', 9600) if self._confirmed_settings else 9600
                         unacked_payload_bytes = sum(len(e['payload']) for e in self._tx_window.values())
-                        stall_limit = config.STALL_WATCHDOG_BASE_S + (unacked_payload_bytes * 10.0 / max(ESP_BAUD_MIN, baud))
+                        # Include ESP's already-ACKed TX ring + HW FIFO drain budget (2,176 B)
+                        # and worst-case 12-bit serial framing (e.g. 8E2/8O2) so low-baud drains
+                        # before PKT_UART_SET / next PKT_DATA never falsely trip the watchdog (BUG-R2-01).
+                        total_drain_bytes = unacked_payload_bytes + config.ESP_UART_TX_BUFFER_BYTES
+                        stall_limit = config.STALL_WATCHDOG_BASE_S + (total_drain_bytes * 12.0 / max(ESP_BAUD_MIN, baud))
                         if (now_perf - self._last_ack_progress) > stall_limit:
                             if self.strict_mode:
                                 tx_stall_abort = (

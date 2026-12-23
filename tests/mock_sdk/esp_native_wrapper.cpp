@@ -140,6 +140,7 @@ __declspec(dllexport) void fw_init() {
     invalidatePeerMacCache();
     udpSessionActive = false;
     strictModeActive = false;
+    lastStrictAbortReason = 0;
     espUartRxOverruns = 0;
     udpRemotePort = 0;
     serialInitialized = false;
@@ -258,6 +259,10 @@ __declspec(dllexport) uint8_t fw_get_parity() { return (uint8_t)currentParity; }
 __declspec(dllexport) uint8_t fw_get_stop_bits() { return currentStopBits; }
 __declspec(dllexport) uint16_t fw_get_tx_next_seq() { return txNextSeq; }
 __declspec(dllexport) uint16_t fw_get_rx_expected_seq() { return rxExpectedSeq; }
+__declspec(dllexport) void fw_set_seqs(uint16_t tx_seq, uint16_t rx_exp) {
+    txNextSeq = tx_seq;
+    rxExpectedSeq = rx_exp;
+}
 __declspec(dllexport) int fw_is_session_active() { return udpSessionActive ? 1 : 0; }
 
 __declspec(dllexport) int fw_get_active_tx_window_count() {

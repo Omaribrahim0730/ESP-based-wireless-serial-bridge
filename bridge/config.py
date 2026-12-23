@@ -90,6 +90,7 @@ SYN_MAX_RETRIES: int = 10             # Up to 10 SYN attempts (1.5 s total)
 UART_SET_RESEND_DELAY_S: float = 0.100
 UART_SET_MAX_RESENDS: int = 3
 STALL_WATCHDOG_BASE_S: float = 3.0
+ESP_UART_TX_BUFFER_BYTES: int = 2048 + 128  # ESP UART_TX_RING_SIZE (2048 B) + 128 B UART0 HW FIFO
 PYTHON_SWITCH_INTERVAL_S: float = 0.0005
 
 # ==============================================================================
@@ -174,6 +175,7 @@ __all__ = [
     "UART_SET_RESEND_DELAY_S",
     "UART_SET_MAX_RESENDS",
     "STALL_WATCHDOG_BASE_S",
+    "ESP_UART_TX_BUFFER_BYTES",
     "PYTHON_SWITCH_INTERVAL_S",
     # Win32 purge flags
     "PURGE_TXABORT",
