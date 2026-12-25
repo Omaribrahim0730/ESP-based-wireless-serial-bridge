@@ -31,12 +31,23 @@ This runs:
 1. Python syntax & AST static checks across `bridge/`, `tools/`, and `tests/`.
 2. PowerShell AST syntax checks across `scripts/`.
 3. Real PlatformIO ESP8266 firmware compilation + `VERSION` parity check.
-4. All **68** automated Python + native C++ firmware & chaos/fuzz tests (`tests/test_ultimate_bridge_suite.py`, `tests/test_chaos_fuzz.py`).
+4. All **74** automated Python + native C++ firmware & chaos/fuzz tests (`tests/test_ultimate_bridge_suite.py`, `tests/test_chaos_fuzz.py`).
 
 ### Testing Rules
 - **Functional verification over source-text matching:** Add tests that execute `BridgeEngine` and/or the compiled `NativeEspFirmware` DLL rather than grepping source files.
 - **Never weaken existing assertions** to make a test pass — investigate and fix the underlying root cause.
 - **Honest engineering tone:** Document trade-offs, hardware limits, and exact measured parameters clearly without exaggeration.
+
+### One-Command Release Ship (Maintainers)
+To bump `VERSION`, promote `docs/CHANGELOG.txt`, run all 4 gates, sync test badges, build `dist\Wireless serial bridge v7.exe`, commit, push `main`, publish the GitHub Release, and optionally watch CI / OTA-flash a live ESP:
+
+```powershell
+# Preview everything without modifying files or pushing
+python tools/ship_release.py --patch --dry-run
+
+# Full automated release (+ live ESP OTA + GitHub Actions CI watch)
+python tools/ship_release.py --patch --ota --watch-ci
+```
 
 ---
 

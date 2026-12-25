@@ -9,7 +9,7 @@ on:
 
 jobs:
   verify:
-    name: 4-Gate Verification (ESP8266 Firmware + 68 Native C++/Python Tests)
+    name: 4-Gate Verification (ESP8266 Firmware + 74 Native C++/Python Tests)
     runs-on: windows-latest
 
     steps:

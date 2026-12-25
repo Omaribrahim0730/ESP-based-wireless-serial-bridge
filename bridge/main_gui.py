@@ -2399,7 +2399,7 @@ class TuningBridgeApp:
                     self.logger.warning("Virtual port cleanup reached the 10-attempt limit.", extra={"category": log_helpers.WARN})
             except Exception as e:
                 self.logger.error(f"Virtual port cleanup failed: {e}", extra={"category": log_helpers.ERR})
-            self.root.after(0, self.refresh_ports)
+            self._safe_ui(self.refresh_ports)
 
         threading.Thread(target=_do_cleanup, daemon=True).start()
 
@@ -2473,7 +2473,11 @@ class TuningBridgeApp:
             parent_win.lift()
             parent_win.focus_force()
         if path:
+            old_path = self.log_file_path
             self.log_file_path = path
+            if self.file_logging_var.get() and (old_path != path or not self.file_handler):
+                self._stop_async_file_logging()
+                self.toggle_file_logging()
             self.logger.info(f"Log file set to: {path}")
             if hasattr(self.settings_dialog, 'log_file_label'):
                 self.settings_dialog.log_file_label.config(text=self.log_file_path)
@@ -3035,7 +3039,7 @@ class TuningBridgeApp:
             esp_host=target_esp_host,
             auto_discover=self.esp_auto_discover_var.get(),
             strict_mode=bool(self.strict_mode_var.get()),
-            on_esp_discovered=lambda ip: self.root.after(0, lambda: self.esp_host_var.set(ip)),
+            on_esp_discovered=lambda ip: self._safe_ui(lambda ip=ip: self.esp_host_var.set(ip)),
             on_esp_status=self._handle_esp_status,
             on_session_connected=self._on_bridge_session_connected,
             on_strict_abort=lambda reason: self._on_bridge_strict_abort(reason, engine_ref[0] if engine_ref else None),

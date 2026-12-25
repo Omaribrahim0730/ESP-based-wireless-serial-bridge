@@ -5,6 +5,82 @@ Format: Newest changes at the top. EVERY code, firmware, script, or config
 change MUST be logged here briefly — even when VERSION is not bumped.
 ================================================================================
 
+[v7.0.8] - 2026-12-25
+- Added One-Command Release Automation (`tools/ship_release.py`, `CONTRIBUTING.md`):
+  - Automates SemVer bump (`tools/bump_version.py`), `[Unreleased ...]` changelog promotion &
+    release-note extraction, 4-gate `verify_release.py --sync-fw`, automatic test-count badge/doc
+    synchronization (`README.md`, `CONTRIBUTING.md`, `.github/workflows/ci.yml`), `build.bat --no-pause`,
+    clean git commit/push, `gh release create` with `.exe` + `firmware.bin`, plus optional `--ota`
+    live ESP flashing, `--watch-ci`, and `--dry-run`.
+- Live-Hardware QA Round 6 ESP Firmware, GUI & Parser Fixes (`esp_firmware/src/main.cpp`,
+  `bridge/main_gui.py`, `bridge/core/com0com_parser.py`, `tests/mock_sdk/user_interface.h`,
+  `tests/mock_sdk/esp_native_wrapper.cpp`, `tests/native_esp_harness.py`,
+  `tests/test_ultimate_bridge_suite.py`):
+  - **Fixed `SET_LIVE_RF`, `applyRateAndPowerLive()`, and `applyEspMacTuning()` Using Staged
+    `bridgeCfg.phy_mode` Instead of Live Radio PHY (`BUG-R6-01`, `esp_firmware/src/main.cpp`):**
+    Added `getActiveLivePhyMode()` reading `wifi_get_phy_mode()` (clamping SoftAP `11N -> 11G`) and
+    switched `SET_LIVE_RF` rate validation, `applyRateAndPowerLive()`, `applyEspMacTuning()`, and
+    `clearFixedRateForAssoc()` to validate and program against the actual live hardware PHY. Also
+    guarded `applyRateAndPowerLive()` to fall back to AUTO (`r = 0`) if a staged `bridgeCfg.data_rate`
+    is incompatible with `livePhy` (so `SET_LIVE_RF KEEP <pwr>` after a deferred `SET_PHY` never
+    programs wrong-PHY `RC_LIMIT_*` or disables `wDevForceAck6M` on the live radio). Added native
+    C++ regression test `test_b48_bug_r6_01_live_rf_and_mac_tuning_use_live_hw_phy`.
+  - **Fixed `TuningBridgeApp.browse_log_file()` Leaving Active `FileHandler` on Old File
+    (`BUG-R6-02`, `bridge/main_gui.py`):** When session file logging is already enabled and the user
+    selects a different log file path via `browse_log_file()`, it now stops the active async
+    `QueueListener`/`FileHandler` (`_stop_async_file_logging()`) and immediately reopens logging on
+    the newly selected path via `toggle_file_logging()`. Added GUI regression test
+    `test_b49_bug_r6_02_browse_log_file_switches_active_file_handler`.
+  - **Fixed `InBandParser.update_policy()` Pushing Unclamped Whitelist `default_baud` on
+    `force -> whitelist` Transition (`BUG-R6-03`, `bridge/core/com0com_parser.py`):** Clamped
+    `default_baud` into `[min_b, max_b]` identically to `__init__()` when transitioning from another
+    policy into `whitelist` with `_last_app_baud is None`, preventing out-of-whitelist baud rates
+    from being sent to the ESP. Added unit regression test
+    `test_b50_bug_r6_03_whitelist_update_policy_clamps_default_baud`.
+- Live-Hardware QA Round 5 ESP Firmware Fix (`esp_firmware/src/main.cpp`,
+  `tests/test_ultimate_bridge_suite.py`):
+  - **Fixed STA (`11N`) -> AP (`11G`) & Active-STA PHY Change Synchronous TCP Drop (`BUG-R5-01`,
+    `esp_firmware/src/main.cpp:SET_PHY`):** `SET_PHY` previously called `applyPhySettings()` ->
+    `wifi_set_phy_mode()` unconditionally before sending `OK PHY=...`, immediately tearing down an
+    active `11N` Station Wi-Fi association during `STA -> AP` mode switches or live STA PHY mode
+    changes (`11N -> 11G/11B`) and causing `ERR timed out` before `SAVE_CONFIG`/`RESTART`. `SET_PHY`
+    now defers live `applyPhySettings()` whenever a Wi-Fi mode switch (`liveIsAp != targetIsAp`) or
+    a live STA hardware PHY mode change (`!liveIsAp && !targetIsAp && wifi_get_phy_mode() != targetSdkPhy`)
+    is staged pending reboot, saving to EEPROM and replying `OK PHY=...` immediately over the intact
+    TCP control link. Added native C++ regression test
+    `test_b47_bug_r5_01_sta_to_ap_and_sta_phy_change_defer_live_phy_reset`.
+- Live-Hardware QA Round 4 ESP Firmware, GUI & Wi-Fi Lockdown Fixes (`esp_firmware/src/main.cpp`,
+  `bridge/gui/settings_window.py`, `scripts/wifi_tuning_mode.ps1`, `bridge/main_gui.py`,
+  `tests/mock_sdk/esp_native_wrapper.cpp`, `tests/native_esp_harness.py`,
+  `tests/test_ultimate_bridge_suite.py`):
+  - **Fixed AP / Fallback-AP -> STA `11N` + `MCS0..MCS7S` Rejection & Live SoftAP TCP Drop
+    (`BUG-R4-01`, `bridge/gui/settings_window.py`, `esp_firmware/src/main.cpp`):**
+    1. Reordered `SettingsWindow.apply_esp_settings()` to send `SET_STA_CFG`/`SET_AP_CFG`, then
+       `SET_WIFI_MODE`, then `SET_PHY`, then `SAVE_CONFIG`, then `RESTART`, aborting immediately
+       with `[ERR]` before `SAVE_CONFIG`/`RESTART` if any command returns `ERR`.
+    2. Fixed `SET_PHY` target PHY validation to check `bridgeCfg.wifi_mode == MODE_AP` (ignoring
+       `isFallbackAP`) so switching from Fallback SoftAP recovery mode into STA `11N + MCSx` is
+       accepted cleanly and replies with the validated target PHY (`phyModeToStr(targetEffPhy)`).
+    3. Fixed `getEffectivePhyMode()` to clamp live radio hardware via `isRunningSoftApLive()`
+       (`isFallbackAP || ((WiFi.getMode() & WIFI_AP) != 0)`) instead of future `bridgeCfg.wifi_mode`,
+       preventing `applyPhySettings()` from forcing `PHY_MODE_11N` / `MCSx` onto an active SoftAP
+       radio and dropping the TCP Port 24 control connection before `SAVE_CONFIG`/`RESTART`.
+    Added native C++ + GUI regression test
+    `test_b45_bug_r4_01_ap_and_fallback_to_sta_11n_and_gui_apply_order`.
+  - **Fixed Low-Latency Wi-Fi `-UnlockScan -> -LockScan` Stranded Disconnected State & `-Disable`
+    Reconnect (`BUG-R4-02`, `scripts/wifi_tuning_mode.ps1`):**
+    1. `-LockScan` now reconnects to `$targetProf` / `$targetSsid` (up to 8 s) when Wi-Fi is
+       disconnected (outside PC Mobile Hotspot mode), and if still disconnected refuses to lock
+       `autoconfig=no` (keeps `autoconfig=yes`, prints `SCAN_LOCK: ABORTED`, exits `1`) so the
+       adapter is never stranded offline with scanning disabled.
+    2. `-Disable` now waits for radio ready and reconnects `$restoreProfile` after `Restart-NetAdapter`
+       when PC Mobile Hotspot is not active.
+    Added PowerShell AST + isolated execution regression test
+    `test_b46_bug_r4_02_wifi_lockscan_and_disable_reconnect_logic`.
+  - **Tk Thread-Safety Audit Cleanup (`bridge/main_gui.py`):** Replaced remaining direct
+    `self.root.after(0, ...)` calls from background worker/callback threads (`cleanup_virtual_ports`
+    and `on_esp_discovered`) with `self._safe_ui(...)`.
+
 [v7.0.7] - 2026-12-23
 - Live-Hardware QA Round 2 Bridge Engine & ESP Firmware Fixes (`bridge/config.py`,
   `bridge/bridge_engine.py`, `esp_firmware/src/main.cpp`, `tests/test_ultimate_bridge_suite.py`):

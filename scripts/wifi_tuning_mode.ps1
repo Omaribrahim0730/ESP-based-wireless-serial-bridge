@@ -660,6 +660,42 @@ if ($Mode -eq 'LockScan') {
     }
     $isHsActive = Test-HotspotActiveForScan $BackupFile
     $curConn = Get-WlanConnectionInfo $iface
+    if (-not $isHsActive -and $curConn.State -ne 'connected') {
+        $targetSsid = if ($Ssid) { $Ssid } elseif ($backup.ConnectedSsid) { $backup.ConnectedSsid } else { '' }
+        $targetProf = if ($Ssid) { $Ssid } elseif ($backup.ConnectedProfile) { $backup.ConnectedProfile } else { $targetSsid }
+        if ($targetProf) {
+            Step "Wi-Fi is disconnected; reconnecting '$iface' to '$targetProf' before locking scan" {
+                netsh wlan set autoconfig enabled=yes interface="$iface" | Out-Null
+                netsh wlan set profileparameter name="$targetProf" connectionmode=auto cost=Fixed | Out-Null
+                netsh wlan set profileorder name="$targetProf" interface="$iface" priority=1 | Out-Null
+                if ($targetSsid) {
+                    netsh wlan connect name="$targetProf" ssid="$targetSsid" interface="$iface" | Out-Null
+                } else {
+                    netsh wlan connect name="$targetProf" interface="$iface" | Out-Null
+                }
+            }
+            for ($i = 0; $i -lt 16; $i++) {
+                Start-Sleep -Milliseconds 500
+                $curConn = Get-WlanConnectionInfo $iface
+                if ($curConn.State -eq 'connected') { break }
+                if ($i -eq 7) {
+                    if ($targetSsid) {
+                        netsh wlan connect name="$targetProf" ssid="$targetSsid" interface="$iface" | Out-Null
+                    } else {
+                        netsh wlan connect name="$targetProf" interface="$iface" | Out-Null
+                    }
+                }
+            }
+        }
+        $curConn = Get-WlanConnectionInfo $iface
+        if ($curConn.State -ne 'connected') {
+            Step "Keeping Wi-Fi autoconfig enabled=yes on '$iface' because Wi-Fi is still disconnected" {
+                netsh wlan set autoconfig enabled=yes interface="$iface" | Out-Null
+            }
+            Write-Host "SCAN_LOCK: ABORTED ($iface | Wi-Fi not connected; leaving autoconfig=yes)" -ForegroundColor Yellow
+            exit 1
+        }
+    }
     $lockSsid = if ($curConn.Ssid) { $curConn.Ssid } else { $Ssid }
     $lockProf = if ($curConn.Profile) { $curConn.Profile } else { $lockSsid }
     if ($curConn.State -eq 'connected' -and $lockProf) {
@@ -1604,6 +1640,7 @@ else {
     }
 
     $restoreProfile = if ($backup -and $backup.ConnectedProfile) { $backup.ConnectedProfile } elseif ($Ssid) { $Ssid } elseif ($backup -and $backup.ConnectedSsid) { $backup.ConnectedSsid } else { '' }
+    $restoreSsid = if ($Ssid) { $Ssid } elseif ($backup -and $backup.ConnectedSsid) { $backup.ConnectedSsid } else { $restoreProfile }
     $restoreConnMode = if ($backup -and $backup.OriginalConnectionMode) { $backup.OriginalConnectionMode } else { 'auto' }
     if ($restoreProfile) {
         Step "Restore profile '$restoreProfile' cost=Unrestricted and connectionmode=$restoreConnMode" {
@@ -1632,6 +1669,30 @@ else {
             Wait-WifiRadioReady 10000 3000 | Out-Null
             & $hotspotScriptFile -Enable -StateFile $hotspotStateFile -WifiBackupFile $BackupFile | ForEach-Object {
                 if ($_ -notmatch '^FINAL_STATE:') { Write-Host "  [Hotspot] $_" }
+            }
+        }
+    } elseif (-not $hsStillActive -and $restoreProfile) {
+        Step "Reconnecting '$iface' to '$restoreProfile' after adapter restore" {
+            Wait-WifiRadioReady 10000 3000 | Out-Null
+            $cDis = Get-WlanConnectionInfo $iface
+            if ($cDis.State -ne 'connected') {
+                if ($restoreSsid) {
+                    netsh wlan connect name="$restoreProfile" ssid="$restoreSsid" interface="$iface" | Out-Null
+                } else {
+                    netsh wlan connect name="$restoreProfile" interface="$iface" | Out-Null
+                }
+                for ($i = 0; $i -lt 12; $i++) {
+                    Start-Sleep -Milliseconds 500
+                    $cDis = Get-WlanConnectionInfo $iface
+                    if ($cDis.State -eq 'connected') { break }
+                    if ($i -eq 5) {
+                        if ($restoreSsid) {
+                            netsh wlan connect name="$restoreProfile" ssid="$restoreSsid" interface="$iface" | Out-Null
+                        } else {
+                            netsh wlan connect name="$restoreProfile" interface="$iface" | Out-Null
+                        }
+                    }
+                }
             }
         }
     }

@@ -99,6 +99,8 @@ extern uint8_t mock_phy_max_tpw;
 extern uint32_t mock_phy_tpw_vdd33_calls;
 extern uint8_t mock_fixed_rate_mask;
 extern uint8_t mock_fixed_rate_val;
+extern uint8_t mock_rate_limit_mode;
+extern uint8_t mock_limit_rate_mask;
 extern uint32_t mock_set_phy_mode_calls;
 extern uint8_t mock_sup_rate_min;
 extern uint8_t mock_sup_rate_max;
@@ -162,6 +164,6 @@ inline int wifi_set_user_sup_rate(uint8_t min_r, uint8_t max_r) {
     mock_sup_rate_max = max_r;
     return 0;
 }
-inline bool wifi_set_user_rate_limit(uint8_t, uint8_t, uint8_t, uint8_t) { return true; }
-inline bool wifi_set_user_limit_rate_mask(uint8_t) { return true; }
+inline bool wifi_set_user_rate_limit(uint8_t mode, uint8_t, uint8_t, uint8_t) { mock_rate_limit_mode = mode; return true; }
+inline bool wifi_set_user_limit_rate_mask(uint8_t mask) { mock_limit_rate_mask = mask; return true; }
 

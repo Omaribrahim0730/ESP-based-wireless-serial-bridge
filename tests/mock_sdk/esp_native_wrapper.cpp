@@ -24,6 +24,8 @@ uint8_t mock_phy_max_tpw = 0;
 uint32_t mock_phy_tpw_vdd33_calls = 0;
 uint8_t mock_fixed_rate_mask = 0;
 uint8_t mock_fixed_rate_val = 0;
+uint8_t mock_rate_limit_mode = 0xFF;
+uint8_t mock_limit_rate_mask = 0;
 uint32_t mock_set_phy_mode_calls = 0;
 uint8_t mock_sup_rate_min = 0;
 uint8_t mock_sup_rate_max = 0;
@@ -46,6 +48,7 @@ volatile int16_t AvgFreqOffsetInOneChk = 0;
 }
 
 static void simulate_boot_rf_pre_init() {
+    mock_phy_mode = PHY_MODE_11N;
     mock_phy_powerup_option = 0;
     mock_phy_rfoption = 0;
     mock_phy_freq_trace_enabled = false;
@@ -54,6 +57,8 @@ static void simulate_boot_rf_pre_init() {
     mock_phy_tpw_vdd33_calls = 0;
     mock_fixed_rate_mask = 0;
     mock_fixed_rate_val = 0;
+    mock_rate_limit_mode = 0xFF;
+    mock_limit_rate_mask = 0;
     mock_set_phy_mode_calls = 0;
     mock_sup_rate_min = 0;
     mock_sup_rate_max = 0;
@@ -369,6 +374,14 @@ __declspec(dllexport) uint8_t fw_get_fixed_rate_val() {
     return mock_fixed_rate_val;
 }
 
+__declspec(dllexport) uint8_t fw_get_rate_limit_mode() {
+    return mock_rate_limit_mode;
+}
+
+__declspec(dllexport) uint8_t fw_get_limit_rate_mask() {
+    return mock_limit_rate_mask;
+}
+
 __declspec(dllexport) uint32_t fw_get_set_phy_mode_calls() {
     return mock_set_phy_mode_calls;
 }
@@ -417,6 +430,13 @@ __declspec(dllexport) uint32_t fw_get_uart_rx_buf_size() { return (uint32_t)Seri
 __declspec(dllexport) void fw_trigger_uart_rx_overrun() { Serial.rx_overrun = true; }
 __declspec(dllexport) int fw_is_strict_mode_active() { return strictModeActive ? 1 : 0; }
 __declspec(dllexport) uint32_t fw_get_uart_rx_overruns() { return espUartRxOverruns; }
+__declspec(dllexport) void fw_set_fallback_ap(int en) {
+    isFallbackAP = (en != 0);
+    if (en != 0) {
+        WiFi.mode(WIFI_AP);
+    }
+}
+__declspec(dllexport) int fw_get_hw_phy_mode() { return (int)wifi_get_phy_mode(); }
 
 __declspec(dllexport) void fw_loop() {
     loop();

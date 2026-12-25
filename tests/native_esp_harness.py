@@ -244,6 +244,12 @@ class NativeEspFirmware:
             lib.fw_get_fixed_rate_val.argtypes = []
             lib.fw_get_fixed_rate_val.restype = ctypes.c_uint8
 
+            lib.fw_get_rate_limit_mode.argtypes = []
+            lib.fw_get_rate_limit_mode.restype = ctypes.c_uint8
+
+            lib.fw_get_limit_rate_mask.argtypes = []
+            lib.fw_get_limit_rate_mask.restype = ctypes.c_uint8
+
             lib.fw_get_set_phy_mode_calls.argtypes = []
             lib.fw_get_set_phy_mode_calls.restype = ctypes.c_uint32
 
@@ -278,6 +284,10 @@ class NativeEspFirmware:
             lib.fw_get_ac_param_packed.restype = ctypes.c_uint32
             lib.fw_get_softap_beacon_ms.argtypes = []
             lib.fw_get_softap_beacon_ms.restype = ctypes.c_int
+            lib.fw_set_fallback_ap.argtypes = [ctypes.c_int]
+            lib.fw_set_fallback_ap.restype = None
+            lib.fw_get_hw_phy_mode.argtypes = []
+            lib.fw_get_hw_phy_mode.restype = ctypes.c_int
 
             lib.fw_loop.argtypes = []
             lib.fw_loop.restype = None
@@ -478,6 +488,14 @@ class NativeEspFirmware:
         return int(self.lib.fw_get_fixed_rate_val())
 
     @property
+    def rate_limit_mode(self) -> int:
+        return int(self.lib.fw_get_rate_limit_mode())
+
+    @property
+    def limit_rate_mask(self) -> int:
+        return int(self.lib.fw_get_limit_rate_mask())
+
+    @property
     def set_phy_mode_calls(self) -> int:
         return int(self.lib.fw_get_set_phy_mode_calls())
 
@@ -522,6 +540,13 @@ class NativeEspFirmware:
     @property
     def softap_beacon_ms(self) -> int:
         return int(self.lib.fw_get_softap_beacon_ms())
+
+    def set_fallback_ap(self, enabled: bool):
+        self.lib.fw_set_fallback_ap(1 if enabled else 0)
+
+    @property
+    def hw_phy_mode(self) -> int:
+        return int(self.lib.fw_get_hw_phy_mode())
 
     def loop_once(self):
         self.lib.fw_loop()

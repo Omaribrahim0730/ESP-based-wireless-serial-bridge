@@ -5382,6 +5382,536 @@ class TestUltimateBridgeSuite(unittest.TestCase):
         self.assertIn("ERR INVALID_COALESCE_MODE", self.fw.send_ctrl_command("COALESCE_MODE 1 xyz"))
         self.assertIn("OK COALESCE_MODE 0", self.fw.send_ctrl_command("COALESCE_MODE 0"))
 
+    def test_b45_bug_r4_01_ap_and_fallback_to_sta_11n_and_gui_apply_order(self):
+        """BUG-R4-01 (HIGH):
+        1. ESP C++ firmware MUST accept `SET_WIFI_MODE STA` + `SET_PHY 11N <pwr> <MCSx>` from both
+           normal SoftAP AND Fallback SoftAP recovery mode, keeping live SoftAP radio clamped to
+           11G (never forcing 11N/MCS onto active SoftAP) while storing 11N/MCS for STA reboot.
+        2. GUI `SettingsWindow.apply_esp_settings()` MUST send `SET_STA_CFG`/`SET_AP_CFG` ->
+           `SET_WIFI_MODE` -> `SET_PHY` -> `SAVE_CONFIG` -> `RESTART`, and abort before
+           `SAVE_CONFIG`/`RESTART` if any step returns `ERR`.
+        """
+        # 1a. Normal SoftAP -> stage STA + 11N + MCS1
+        self.fw.reset()
+        self.assertIn("OK STA_CFG", self.fw.send_ctrl_command('SET_STA_CFG "ShopAP" "SecretPass1" "DHCP"'))
+        self.assertIn("OK MODE=STA", self.fw.send_ctrl_command("SET_WIFI_MODE STA"))
+        r_ap = self.fw.send_ctrl_command("SET_PHY 11N 68 MCS1")
+        self.assertIn("OK PHY=11N,POWER=68,RATE=MCS1", r_ap)
+        # Live SoftAP radio hardware MUST remain clamped to 11G (PHY_MODE_11G=2), NOT 11N (3),
+        # and fixed rate MUST NOT be MCS1 (0x11) while SoftAP is running live!
+        self.assertEqual(self.fw.hw_phy_mode, 2, "Live SoftAP radio was forced to 11N before reboot!")
+        self.assertNotEqual(self.fw.fixed_rate_val, 0x11, "MCS1 fixed rate was forced onto live SoftAP radio!")
+
+        # 1b. Fallback SoftAP recovery mode -> stage STA + 11N + MCS3 must also succeed!
+        self.fw.set_fallback_ap(True)
+        self.assertIn("OK MODE=STA", self.fw.send_ctrl_command("SET_WIFI_MODE STA"))
+        r_fb = self.fw.send_ctrl_command("SET_PHY 11N 70 MCS3")
+        self.assertIn("OK PHY=11N,POWER=70,RATE=MCS3", r_fb)
+        self.assertEqual(self.fw.hw_phy_mode, 2, "Live Fallback AP radio was forced to 11N before reboot!")
+        self.assertNotEqual(self.fw.fixed_rate_val, 0x13, "MCS3 fixed rate was forced onto live Fallback AP!")
+
+        # 1c. After simulated reboot into STA, live radio MUST run 11N (3) + MCS3 (0x13)!
+        self.fw.reinit_from_eeprom()
+        self.assertEqual(self.fw.hw_phy_mode, 3, "STA boot did not apply saved PHY_MODE_11N!")
+        self.assertEqual(self.fw.fixed_rate_val, 0x13, "STA boot did not apply saved MCS3 rate!")
+        st_sta = self.fw.send_ctrl_command("STATUS")
+        self.assertIn("PHY=11N,POWER=70,RATE=MCS3", st_sta)
+
+        # 2. GUI SettingsWindow.apply_esp_settings() command order & abort-on-ERR behavior
+        import logging
+        import tkinter as tk
+        from main_gui import TuningBridgeApp
+
+        logger = logging.getLogger("tuning_bridge")
+        orig_handlers = list(logger.handlers)
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            app = TuningBridgeApp(root)
+            sd = app.settings_dialog
+            sd.prebuild()
+
+            app.esp_wifi_mode_var.set("STA")
+            sd.on_esp_mode_change()
+            n_opt = next(p for p in sd.phy_combo["values"] if "11N" in p)
+            app.esp_phy_mode_var.set(n_opt)
+            sd.on_phy_mode_change()
+            app.esp_sta_ssid_var.set("ShopRouter")
+            app.esp_sta_pass_var.set("Secret1234")
+            app.esp_tx_power_var.set("68 (17.0 dBm)")
+
+            # 2a. Happy path: verify exact command order (STA_CFG -> MODE -> PHY -> SAVE -> RESTART)
+            sent_ok = []
+            done_ok = threading.Event()
+
+            def _mock_send_ok(host, cmd, timeout=3.0):
+                sent_ok.append(cmd)
+                if cmd == "RESTART":
+                    done_ok.set()
+                return "OK"
+
+            with patch("gui.settings_window.send_esp_control_command", side_effect=_mock_send_ok):
+                sd.apply_esp_settings()
+                self.assertTrue(done_ok.wait(timeout=2.0), "apply_esp_settings worker did not finish")
+
+            self.assertEqual(len(sent_ok), 5, f"Expected 5 commands, got {sent_ok}")
+            self.assertTrue(sent_ok[0].startswith("SET_STA_CFG "), f"Expected SET_STA_CFG first, got {sent_ok}")
+            self.assertEqual(sent_ok[1], "SET_WIFI_MODE STA")
+            self.assertTrue(sent_ok[2].startswith("SET_PHY 11N 68 MCS"), f"Expected SET_PHY 11N 3rd, got {sent_ok}")
+            self.assertEqual(sent_ok[3], "SAVE_CONFIG")
+            self.assertEqual(sent_ok[4], "RESTART")
+
+            # 2b. Error path: if SET_PHY returns ERR, MUST abort before SAVE_CONFIG / RESTART!
+            sent_err = []
+            err_logs = []
+            err_done = threading.Event()
+
+            def _mock_send_err(host, cmd, timeout=3.0):
+                sent_err.append(cmd)
+                if cmd.startswith("SET_PHY "):
+                    return "ERR RATE_MISMATCH_PHY"
+                return "OK"
+
+            def _cap_err(msg, *a, **kw):
+                err_logs.append(str(msg))
+                if "aborting ESP apply" in str(msg):
+                    err_done.set()
+
+            with patch("gui.settings_window.send_esp_control_command", side_effect=_mock_send_err), \
+                 patch.object(sd.logger, "error", side_effect=_cap_err):
+                sd.apply_esp_settings()
+                self.assertTrue(err_done.wait(timeout=2.0), "apply_esp_settings did not log abort error on ERR")
+            time.sleep(0.05)
+            self.assertNotIn("SAVE_CONFIG", sent_err, f"SAVE_CONFIG was sent despite SET_PHY ERR: {sent_err}")
+            self.assertNotIn("RESTART", sent_err, f"RESTART was sent despite SET_PHY ERR: {sent_err}")
+        finally:
+            try:
+                app.on_closing()
+            except Exception:
+                try:
+                    root.destroy()
+                except Exception:
+                    pass
+            logger.handlers[:] = orig_handlers
+
+    def test_b46_bug_r4_02_wifi_lockscan_and_disable_reconnect_logic(self):
+        """BUG-R4-02 (HIGH): Verify via real PowerShell AST extraction & isolated execution of
+        `scripts/wifi_tuning_mode.ps1` that:
+          1. `-LockScan` reconnects when disconnected (and not in PC Hotspot mode) before locking.
+          2. `-LockScan` REFUSES to set `autoconfig enabled=no` (exits 1, prints `SCAN_LOCK: ABORTED`)
+             if Wi-Fi remains disconnected (never stranding the adapter).
+          3. `-LockScan` still locks cleanly when PC Mobile Hotspot is active.
+          4. `-Disable` reconnects `$restoreProfile` after `Restart-NetAdapter` when Hotspot is OFF.
+        """
+        ps_script = os.path.join(_PROJECT_ROOT, "scripts", "wifi_tuning_mode.ps1")
+
+        # Execute the real parsed AST blocks of wifi_tuning_mode.ps1 in isolated PowerShell scopes
+        # with stubbed netsh / Start-Sleep / Wait-WifiRadioReady (0 real adapter changes; CI-safe).
+        ps_harness = r"""
+$ErrorActionPreference = 'Stop'
+$scriptPath = $env:WSB_PS_SCRIPT
+$scenario = $env:WSB_SCENARIO
+$tokens = $null; $errs = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$tokens, [ref]$errs)
+if ($errs -and $errs.Count -gt 0) { throw "PS parse error: $($errs[0].Message)" }
+
+$ifAsts = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] }, $true)
+$lockAst = $ifAsts | Where-Object { $_.Clauses[0].Item1.Extent.Text -match "\`$Mode\s+-eq\s+'LockScan'" } | Select-Object -First 1
+if (-not $lockAst) { throw "LockScan block not found in AST" }
+
+$disReconnectAst = $ifAsts | Where-Object { $_.Clauses[0].Item1.Extent.Text -match '\$hsStillActive' -and $_.Extent.Text -match "Reconnecting '\`$iface' to '\`$restoreProfile'" } | Select-Object -First 1
+if (-not $disReconnectAst) { throw "Disable reconnect block not found in AST" }
+
+$tmpBak = Join-Path ([System.IO.Path]::GetTempPath()) ("wsb_test_r402_" + [guid]::NewGuid().ToString('N') + ".json")
+@{ Active = $true; ConnectedSsid = 'ESP-01S_Bridge'; ConnectedProfile = 'ESP-01S_Bridge'; DisabledOptions = @() } | ConvertTo-Json | Set-Content -Path $tmpBak -Encoding UTF8
+
+$script:netshLog = New-Object System.Collections.ArrayList
+$script:connectedNow = $false
+$script:hsActive = ($scenario -eq 'lock_hotspot')
+
+function Start-Sleep { param([int]$Milliseconds = 0, [int]$Seconds = 0) }
+function Step([string]$msg, [scriptblock]$action) { & $action }
+function Test-HotspotActiveForScan([string]$bFile) { return $script:hsActive }
+function Wait-WifiRadioReady([int]$a = 0, [int]$b = 0) { return $true }
+function Get-WlanConnectionInfo([string]$ifaceName) {
+    if ($script:connectedNow) {
+        return @{ State = 'connected'; Ssid = 'ESP-01S_Bridge'; Profile = 'ESP-01S_Bridge' }
+    }
+    return @{ State = 'disconnected'; Ssid = ''; Profile = '' }
+}
+function netsh {
+    $line = ($args -join ' ')
+    [void]$script:netshLog.Add($line)
+    if ($scenario -eq 'lock_reconnect_ok' -and $line -match '^wlan connect ') {
+        $script:connectedNow = $true
+    }
+    if ($scenario -eq 'disable_reconnect_ok' -and $line -match '^wlan connect ') {
+        $script:connectedNow = $true
+    }
+}
+
+$iface = 'Wi-Fi'
+$Ssid = ''
+$BackupFile = $tmpBak
+$Mode = 'LockScan'
+$hsStillActive = $false
+$hotspotScriptFile = 'C:\nonexistent_hs.ps1'
+$restoreProfile = 'ESP-01S_Bridge'
+$restoreSsid = 'ESP-01S_Bridge'
+
+try {
+    if ($scenario -eq 'disable_reconnect_ok') {
+        $sb = [scriptblock]::Create($disReconnectAst.Extent.Text)
+        & $sb
+        Write-Output ("LOG=" + ($script:netshLog -join ';'))
+        Write-Output ("CONNECTED=" + $script:connectedNow)
+        exit 0
+    } else {
+        # Run LockScan body in child scriptblock so `exit 0`/`exit 1` sets $LASTEXITCODE cleanly
+        $code = $lockAst.Extent.Text -replace '\bexit\s+1\b', 'Write-Output "RC=1"; return' -replace '\bexit\s+0\b', 'Write-Output "RC=0"; return'
+        $sb = [scriptblock]::Create($code)
+        & $sb
+        Write-Output ("LOG=" + ($script:netshLog -join ';'))
+    }
+} finally {
+    if (Test-Path $tmpBak) { Remove-Item $tmpBak -Force -ErrorAction SilentlyContinue }
+}
+"""
+        def _run_scenario(name: str) -> str:
+            env = dict(os.environ)
+            env["WSB_PS_SCRIPT"] = ps_script
+            env["WSB_SCENARIO"] = name
+            r = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_harness],
+                capture_output=True, text=True, timeout=20, env=env,
+            )
+            self.assertEqual(r.returncode, 0, f"PS harness failed ({name}): stdout={r.stdout!r} stderr={r.stderr!r}")
+            return r.stdout
+
+        # Scenario 1: Disconnected -> -LockScan reconnects to ESP-01S_Bridge, then locks autoconfig=no
+        out_ok = _run_scenario("lock_reconnect_ok")
+        self.assertIn("RC=0", out_ok)
+        self.assertIn("SCAN_LOCK: LOCKED (Wi-Fi | SSID=ESP-01S_Bridge)", out_ok)
+        self.assertIn("wlan connect name=ESP-01S_Bridge", out_ok)
+        self.assertIn("wlan set autoconfig enabled=no interface=Wi-Fi", out_ok)
+        self.assertLess(
+            out_ok.index("wlan connect name=ESP-01S_Bridge"),
+            out_ok.index("wlan set autoconfig enabled=no interface=Wi-Fi"),
+        )
+
+        # Scenario 2: Disconnected & reconnect fails -> MUST abort (RC=1) and NEVER lock autoconfig=no!
+        out_fail = _run_scenario("lock_reconnect_fail")
+        self.assertIn("RC=1", out_fail)
+        self.assertIn("SCAN_LOCK: ABORTED", out_fail)
+        self.assertNotIn("autoconfig enabled=no", out_fail)
+        self.assertIn("wlan set autoconfig enabled=yes interface=Wi-Fi", out_fail)
+
+        # Scenario 3: PC Mobile Hotspot active -> still locks autoconfig=no even while client State=disconnected
+        out_hs = _run_scenario("lock_hotspot")
+        self.assertIn("RC=0", out_hs)
+        self.assertIn("SCAN_LOCK: LOCKED (Wi-Fi | SSID=PC Mobile Hotspot)", out_hs)
+        self.assertIn("wlan set autoconfig enabled=no interface=Wi-Fi", out_hs)
+
+        # Scenario 4: -Disable with Hotspot OFF reconnects $restoreProfile after adapter restart
+        out_dis = _run_scenario("disable_reconnect_ok")
+        self.assertIn("wlan connect name=ESP-01S_Bridge", out_dis)
+        self.assertIn("CONNECTED=True", out_dis)
+
+    def test_b47_bug_r5_01_sta_to_ap_and_sta_phy_change_defer_live_phy_reset(self):
+        """BUG-R5-01 (HIGH): While actively running in STA 11N mode:
+          1. Staging STA (11N) -> AP (11G 12M) via `SET_AP_CFG` -> `SET_WIFI_MODE AP` ->
+             `SET_PHY 11G 82 12M` MUST save `11G/82/12M`, reply `OK PHY=11G,POWER=82,RATE=12M`,
+             and make ZERO `wifi_set_phy_mode()` calls while still live in STA (preserving the
+             active STA TCP link for `SAVE_CONFIG` + `RESTART`, then booting into AP 11G 12M).
+          2. Changing PHY mode on an active STA link (`SET_PHY 11G 82 12M` while staying in STA)
+             MUST likewise defer `wifi_set_phy_mode()` until reboot (0 calls while live in STA).
+          3. Staying in SoftAP (`11G -> 11B`) and `AP -> STA 11N` continue to work cleanly.
+        """
+        def _boot_live_sta_11n():
+            self.fw.reset()
+            self.assertIn("OK STA_CFG", self.fw.send_ctrl_command('SET_STA_CFG "UART_Bridge_PC" "12345678" "DHCP"'))
+            self.assertIn("OK MODE=STA", self.fw.send_ctrl_command("SET_WIFI_MODE STA"))
+            self.assertIn("OK PHY=11N,POWER=82,RATE=MCS2", self.fw.send_ctrl_command("SET_PHY 11N 82 MCS2"))
+            self.assertIn("OK CONFIG_SAVED", self.fw.send_ctrl_command("SAVE_CONFIG"))
+            self.fw.reinit_from_eeprom()
+            self.assertEqual(self.fw.hw_phy_mode, 3, "Expected live STA radio in PHY_MODE_11N (3)")
+            self.assertEqual(self.fw.fixed_rate_val, 0x12, "Expected live STA radio at MCS2 (0x12)")
+
+        # 1. STA 11N -> AP 11G 12M (exact SettingsWindow.apply_esp_settings sequence)
+        _boot_live_sta_11n()
+        phy_calls_before = self.fw.set_phy_mode_calls
+        self.assertIn("OK AP_CFG", self.fw.send_ctrl_command('SET_AP_CFG "ESP-01S_Bridge" "12345678" 11'))
+        self.assertIn("OK MODE=AP", self.fw.send_ctrl_command("SET_WIFI_MODE AP"))
+        r_phy_ap = self.fw.send_ctrl_command("SET_PHY 11G 82 12M")
+        self.assertIn("OK PHY=11G,POWER=82,RATE=12M", r_phy_ap)
+        self.assertEqual(
+            self.fw.set_phy_mode_calls,
+            phy_calls_before,
+            "BUG-R5-01: SET_PHY called wifi_set_phy_mode() synchronously during STA->AP switch!",
+        )
+        self.assertEqual(self.fw.hw_phy_mode, 3, "Live STA 11N radio must stay undisturbed until reboot!")
+        self.assertIn("OK CONFIG_SAVED", self.fw.send_ctrl_command("SAVE_CONFIG"))
+
+        # Reboot -> ESP MUST now boot into SoftAP 11G 82 12M
+        self.fw.reinit_from_eeprom()
+        self.assertEqual(self.fw.hw_phy_mode, 2, "After reboot, SoftAP must run PHY_MODE_11G (2)")
+        self.assertEqual(self.fw.fixed_rate_val, 0x0A, "After reboot, SoftAP must run 12M (0x0A)")
+        st_ap = self.fw.send_ctrl_command("STATUS")
+        self.assertIn("MODE=AP,PHY=11G,POWER=82,RATE=12M", st_ap)
+
+        # 2. Live STA 11N -> STA 11G 12M (PHY change while staying in STA) must defer wifi_set_phy_mode()
+        _boot_live_sta_11n()
+        phy_calls_sta = self.fw.set_phy_mode_calls
+        r_phy_sta_g = self.fw.send_ctrl_command("SET_PHY 11G 70 12M")
+        self.assertIn("OK PHY=11G,POWER=70,RATE=12M", r_phy_sta_g)
+        self.assertEqual(
+            self.fw.set_phy_mode_calls,
+            phy_calls_sta,
+            "BUG-R5-01: SET_PHY called wifi_set_phy_mode() synchronously on active STA 11N -> 11G!",
+        )
+        self.assertEqual(self.fw.hw_phy_mode, 3, "Live STA 11N radio must stay intact until reboot!")
+        self.fw.reinit_from_eeprom()
+        self.assertEqual(self.fw.hw_phy_mode, 2, "After reboot into STA 11G, radio must run PHY_MODE_11G (2)")
+        self.assertEqual(self.fw.fixed_rate_val, 0x0A, "After reboot into STA 11G, radio must run 12M (0x0A)")
+
+        # 3. Same-mode SoftAP 11G -> 11B still applies immediately as expected
+        self.assertIn("OK MODE=AP", self.fw.send_ctrl_command("SET_WIFI_MODE AP"))
+        self.assertIn("OK PHY=11G,POWER=82,RATE=12M", self.fw.send_ctrl_command("SET_PHY 11G 82 12M"))
+        self.assertIn("OK CONFIG_SAVED", self.fw.send_ctrl_command("SAVE_CONFIG"))
+        self.fw.reinit_from_eeprom()
+        self.assertEqual(self.fw.hw_phy_mode, 2)
+        phy_calls_ap = self.fw.set_phy_mode_calls
+        self.assertIn("OK PHY=11B,POWER=68,RATE=11M", self.fw.send_ctrl_command("SET_PHY 11B 68 11M"))
+        self.assertGreater(self.fw.set_phy_mode_calls, phy_calls_ap)
+        self.assertEqual(self.fw.hw_phy_mode, 1)
+        # Restore factory AP 11G 82 12M in mock EEPROM
+        self.fw.send_ctrl_command("SET_PHY 11G 82 12M")
+        self.fw.send_ctrl_command("SAVE_CONFIG")
+
+    def test_b48_bug_r6_01_live_rf_and_mac_tuning_use_live_hw_phy(self):
+        """BUG-R6-01 (HIGH): SET_LIVE_RF, applyRateAndPowerLive(), and applyEspMacTuning()
+        MUST validate and program against the actual live hardware PHY (`wifi_get_phy_mode()`),
+        not the staged future `bridgeCfg.phy_mode` left behind by a deferred `SET_PHY`.
+        """
+        # 1. Live SoftAP 11G with deferred mode+PHY switch staged to STA 11B 11M
+        self.fw.reset()
+        self.assertEqual(self.fw.hw_phy_mode, 2, "Expected live SoftAP in PHY_MODE_11G (2)")
+        self.assertIn("OK MODE=STA", self.fw.send_ctrl_command("SET_WIFI_MODE STA"))
+        self.assertIn("OK PHY=11B,POWER=82,RATE=11M", self.fw.send_ctrl_command("SET_PHY 11B 82 11M"))
+        self.assertEqual(self.fw.hw_phy_mode, 2, "Deferred SET_PHY must leave live radio on 11G")
+
+        # 11B rate must be REJECTED against live 11G radio
+        r_bad_11b = self.fw.send_ctrl_command("SET_LIVE_RF 11M KEEP")
+        self.assertEqual(r_bad_11b.strip(), "ERR RATE_MISMATCH_PHY ACTIVE_PHY=11G")
+
+        # SET_LIVE_RF KEEP <pwr> must NOT program staged 11B rate/limits or disable ACK6M on live 11G
+        r_keep = self.fw.send_ctrl_command("SET_LIVE_RF KEEP 60")
+        self.assertIn("OK LIVE_RF PHY=11G,POWER=60", r_keep)
+        self.assertEqual(self.fw.phy_max_tpw, 60)
+        self.assertEqual(self.fw.fixed_rate_mask, 0, "Incompatible staged 11B rate must fall back to AUTO on live 11G")
+        self.assertEqual(self.fw.limit_rate_mask, 0, "Incompatible staged 11B rate must not set RC_LIMIT_11B on live 11G")
+        self.assertTrue(self.fw.force_ack6m, "ACK6M must stay enabled on live 11G despite staged 11B")
+
+        # Explicit ACK6M 1 must also respect live 11G rather than staged 11B
+        self.assertIn("OK ACK6M 1", self.fw.send_ctrl_command("ACK6M 1"))
+        self.assertTrue(self.fw.force_ack6m)
+
+        # Valid live 11G rate (12M) must be ACCEPTED and program RC_LIMIT_11G (1) + PHY_RATE_12 (0x0A)
+        r_ok_11g = self.fw.send_ctrl_command("SET_LIVE_RF 12M KEEP")
+        self.assertEqual(r_ok_11g.strip(), "OK LIVE_RF PHY=11G,POWER=60,RATE=12M,SAVED=0")
+        self.assertEqual(self.fw.fixed_rate_mask, 0x03)
+        self.assertEqual(self.fw.fixed_rate_val, 0x0A)
+        self.assertEqual(self.fw.rate_limit_mode, 1, "Expected RC_LIMIT_11G (1) on live 11G radio")
+        self.assertEqual(self.fw.limit_rate_mask, 0x03)
+        self.assertTrue(self.fw.force_ack6m)
+
+        # 2. Live STA 11N with deferred SET_PHY 11G 82 12M (staPhyChangePending)
+        self.fw.reset()
+        self.assertIn("OK STA_CFG", self.fw.send_ctrl_command('SET_STA_CFG "UART_Bridge_PC" "12345678" "DHCP"'))
+        self.assertIn("OK MODE=STA", self.fw.send_ctrl_command("SET_WIFI_MODE STA"))
+        self.assertIn("OK PHY=11N,POWER=82,RATE=MCS2", self.fw.send_ctrl_command("SET_PHY 11N 82 MCS2"))
+        self.assertIn("OK CONFIG_SAVED", self.fw.send_ctrl_command("SAVE_CONFIG"))
+        self.fw.reinit_from_eeprom()
+        self.assertEqual(self.fw.hw_phy_mode, 3, "Expected live STA radio in PHY_MODE_11N (3)")
+
+        self.assertIn("OK PHY=11G,POWER=82,RATE=12M", self.fw.send_ctrl_command("SET_PHY 11G 82 12M"))
+        self.assertEqual(self.fw.hw_phy_mode, 3, "Live STA 11N radio must stay on 11N until reboot")
+
+        # 11G rate must be REJECTED against live 11N radio
+        r_bad_11g = self.fw.send_ctrl_command("SET_LIVE_RF 12M KEEP")
+        self.assertEqual(r_bad_11g.strip(), "ERR RATE_MISMATCH_PHY ACTIVE_PHY=11N")
+
+        # SET_LIVE_RF KEEP <pwr> must fall back to AUTO on live 11N (no RC_LIMIT_11G)
+        r_sta_keep = self.fw.send_ctrl_command("SET_LIVE_RF KEEP 55")
+        self.assertIn("OK LIVE_RF PHY=11N,POWER=55", r_sta_keep)
+        self.assertEqual(self.fw.phy_max_tpw, 55)
+        self.assertEqual(self.fw.fixed_rate_mask, 0)
+        self.assertEqual(self.fw.limit_rate_mask, 0)
+
+        # Valid live 11N rate (MCS2) must be ACCEPTED and program RC_LIMIT_11N (2) + 0x12
+        r_ok_11n = self.fw.send_ctrl_command("SET_LIVE_RF MCS2 KEEP")
+        self.assertEqual(r_ok_11n.strip(), "OK LIVE_RF PHY=11N,POWER=55,RATE=MCS2,SAVED=0")
+        self.assertEqual(self.fw.fixed_rate_mask, 0x03)
+        self.assertEqual(self.fw.fixed_rate_val, 0x12)
+        self.assertEqual(self.fw.rate_limit_mode, 2, "Expected RC_LIMIT_11N (2) on live 11N radio")
+        self.assertEqual(self.fw.limit_rate_mask, 0x03)
+
+        # Restore factory AP 11G 82 12M in mock EEPROM
+        self.fw.send_ctrl_command("SET_WIFI_MODE AP")
+        self.fw.send_ctrl_command("SET_PHY 11G 82 12M")
+        self.fw.send_ctrl_command("SAVE_CONFIG")
+
+    def test_b49_bug_r6_02_browse_log_file_switches_active_file_handler(self):
+        """BUG-R6-02 (MEDIUM): TuningBridgeApp.browse_log_file() MUST close the old FileHandler /
+        QueueListener and reopen async file logging on the newly selected file when session file
+        logging is already enabled, without auto-enabling it when disabled.
+        """
+        import gc
+        import logging
+        import tkinter as tk
+        import main_gui
+
+        logger = logging.getLogger("tuning_bridge")
+        orig_handlers = list(logger.handlers)
+        tmpdir = tempfile.mkdtemp(prefix="wsb_test_r6_02_")
+        log_a = os.path.join(tmpdir, "session_a.log")
+        log_b = os.path.join(tmpdir, "session_b.log")
+        log_c = os.path.join(tmpdir, "session_c.log")
+        root = tk.Tk()
+        root.withdraw()
+        app = None
+        try:
+            app = main_gui.TuningBridgeApp(root, settings_file="")
+            # 1. Start active file logging on log_a
+            app.log_file_path = log_a
+            app.file_logging_var.set(True)
+            app.toggle_file_logging()
+            app.logger.info("MARKER_BEFORE_SWITCH_B49")
+
+            # 2. Switch log file to log_b while file logging is already ON
+            with patch("main_gui.filedialog.asksaveasfilename", return_value=log_b):
+                app.browse_log_file()
+            app.logger.info("MARKER_AFTER_SWITCH_B49")
+
+            # Drain & close async QueueListener cleanly
+            time.sleep(0.15)
+            app._stop_async_file_logging()
+
+            self.assertTrue(os.path.isfile(log_a))
+            self.assertTrue(os.path.isfile(log_b), "New log file was never created after browse_log_file()")
+            with open(log_a, "r", encoding="utf-8") as fa:
+                a_text = fa.read()
+            with open(log_b, "r", encoding="utf-8") as fb:
+                b_text = fb.read()
+
+            self.assertIn("MARKER_BEFORE_SWITCH_B49", a_text)
+            self.assertNotIn("MARKER_AFTER_SWITCH_B49", a_text)
+            self.assertIn("MARKER_AFTER_SWITCH_B49", b_text)
+            self.assertIn("Log file set to:", b_text)
+
+            # 3. When file logging is OFF, browse_log_file() must NOT auto-enable or create log_c
+            app.file_logging_var.set(False)
+            with patch("main_gui.filedialog.asksaveasfilename", return_value=log_c):
+                app.browse_log_file()
+            self.assertEqual(app.log_file_path, log_c)
+            self.assertFalse(app.file_logging_var.get())
+            self.assertIsNone(app.file_handler)
+            self.assertFalse(os.path.exists(log_c))
+
+            app = None
+            gc.collect()
+        finally:
+            if app is not None:
+                try:
+                    app._stop_async_file_logging()
+                except Exception:
+                    pass
+            try:
+                if tk.Tk.winfo_exists(root):
+                    for after_id in root.tk.call("after", "info"):
+                        root.after_cancel(after_id)
+                    root.destroy()
+            except Exception:
+                pass
+            logger.handlers[:] = orig_handlers
+            for p in (log_a, log_b, log_c):
+                try:
+                    if os.path.exists(p):
+                        os.remove(p)
+                except Exception:
+                    pass
+            try:
+                os.rmdir(tmpdir)
+            except Exception:
+                pass
+
+    def test_b50_bug_r6_03_whitelist_update_policy_clamps_default_baud(self):
+        """BUG-R6-03 (MEDIUM): InBandParser.update_policy() MUST clamp whitelist `default_baud`
+        into `[min_b, max_b]` when switching `force -> whitelist` with `_last_app_baud is None`,
+        matching `__init__()` so an out-of-whitelist baud is never pushed to the ESP.
+        """
+        from core.com0com_parser import InBandParser
+
+        dummy_eng = MagicMock()
+
+        # 1. default_baud below baud_range -> clamped up to min_b
+        p1 = InBandParser(
+            dummy_eng,
+            com_setting_policy="force",
+            force_settings={"baud": 115200, "parity": "N", "bytesize": 8, "stopbits": 1},
+        )
+        self.assertIsNone(p1._last_app_baud)
+        changed1 = p1.update_policy(
+            com_setting_policy="whitelist",
+            whitelist_settings={
+                "default_baud": 9600,
+                "baud_range": (57600, 115200),
+                "bytesize": {8},
+                "parity": {"N"},
+                "stopbits": {1},
+            },
+        )
+        self.assertIn("baudrate", changed1)
+        self.assertEqual(p1.current_settings["baudrate"], 57600)
+
+        # 2. default_baud above baud_range -> clamped down to max_b
+        p2 = InBandParser(
+            dummy_eng,
+            com_setting_policy="force",
+            force_settings={"baud": 9600, "parity": "N", "bytesize": 8, "stopbits": 1},
+        )
+        changed2 = p2.update_policy(
+            com_setting_policy="whitelist",
+            whitelist_settings={
+                "default_baud": 115200,
+                "baud_range": (2400, 19200),
+                "bytesize": {8},
+                "parity": {"N"},
+                "stopbits": {1},
+            },
+        )
+        self.assertIn("baudrate", changed2)
+        self.assertEqual(p2.current_settings["baudrate"], 19200)
+
+        # 3. default_baud already inside baud_range -> used verbatim
+        p3 = InBandParser(
+            dummy_eng,
+            com_setting_policy="force",
+            force_settings={"baud": 115200, "parity": "N", "bytesize": 8, "stopbits": 1},
+        )
+        changed3 = p3.update_policy(
+            com_setting_policy="whitelist",
+            whitelist_settings={
+                "default_baud": 38400,
+                "baud_range": (9600, 115200),
+                "bytesize": {8},
+                "parity": {"N"},
+                "stopbits": {1},
+            },
+        )
+        self.assertIn("baudrate", changed3)
+        self.assertEqual(p3.current_settings["baudrate"], 38400)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

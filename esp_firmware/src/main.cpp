@@ -141,7 +141,7 @@ RF_PRE_INIT() {
 #define DISCOVERY_PORT 2424 // Broadcast Device Discovery Port (UDP)
 
 #ifndef FIRMWARE_VERSION
-#define FIRMWARE_VERSION "7.0.7"
+#define FIRMWARE_VERSION "7.0.8"
 #endif
 
 // Default Serial Configuration on Boot
@@ -517,6 +517,19 @@ static inline uint16_t uartTxSpace() {
     return (uint16_t)(UART_TX_RING_SIZE + Serial.availableForWrite());
   }
   return (uint16_t)(UART_TX_RING_SIZE - uartTxCount);
+}
+
+static const char *phyModeToStr(uint8_t phy) {
+  switch (phy) {
+  case PHY_11B:
+    return "11B";
+  case PHY_11G:
+    return "11G";
+  case PHY_11N:
+    return "11N";
+  default:
+    return "11G";
+  }
 }
 
 const char *getActualPhyModeStr() {
@@ -1267,24 +1280,42 @@ bool isRateCompatibleWithPhy(uint8_t effectivePhy, uint8_t r) {
           r == 48 || r == 54);
 }
 
+static inline bool isRunningSoftApLive() {
+  return isFallbackAP || ((WiFi.getMode() & WIFI_AP) != 0);
+}
+
 uint8_t getEffectivePhyMode() {
   uint8_t effectivePhy = bridgeCfg.phy_mode;
-  // ESP8266 SoftAP mode only supports 802.11b and 802.11g (11n is STA-only)
-  if ((bridgeCfg.wifi_mode == MODE_AP || isFallbackAP) &&
-      effectivePhy == PHY_11N) {
+  // ESP8266 SoftAP radio hardware only supports 802.11b and 802.11g (11n is STA-only).
+  // Always clamp based on the currently running radio mode (not future saved wifi_mode),
+  // so staging STA 11N/MCS while still connected over SoftAP/Fallback-AP never drops the link.
+  if (isRunningSoftApLive() && effectivePhy == PHY_11N) {
     effectivePhy = PHY_11G;
   }
   return effectivePhy;
 }
 
+uint8_t getActiveLivePhyMode() {
+  switch (wifi_get_phy_mode()) {
+  case PHY_MODE_11B:
+    return PHY_11B;
+  case PHY_MODE_11G:
+    return PHY_11G;
+  case PHY_MODE_11N:
+    return isRunningSoftApLive() ? PHY_11G : PHY_11N;
+  default:
+    return getEffectivePhyMode();
+  }
+}
+
 void applyEspMacTuning() {
-  uint8_t effectivePhy = getEffectivePhyMode();
+  uint8_t livePhy = getActiveLivePhyMode();
   lmacSetAcParam(2, activeAcAifs, activeAcCwMin, activeAcCwMax, 0);
   if (activeMacRetryLimit >= 5 && activeMacRetryLimit <= 20) {
     lmacSetRetryLimit(activeMacRetryLimit);
   }
   // 6 Mbps OFDM ACK is valid in 11G/11N; disable in pure 11B for strict 802.11b compatibility
-  wDevForceAck6M(activeForceAck6M && (effectivePhy != PHY_11B));
+  wDevForceAck6M(activeForceAck6M && (livePhy != PHY_11B));
 }
 
 // Apply fixed modulation rate & RF TX power instantaneously in RAM without
@@ -1292,15 +1323,20 @@ void applyEspMacTuning() {
 // Verified in NONOSDK22x rcGetRate(): wifi_set_user_fixed_rate() is read per
 // TX packet (11B: 0x00..0x03, 11G: 0x08..0x0F, 11N: 0x10..0x17 & 0x1F SGI).
 void applyRateAndPowerLive() {
-  uint8_t effectivePhy = getEffectivePhyMode();
+  uint8_t livePhy = getActiveLivePhyMode();
 
   // Reset any previous fixed rate or rate limits first
   wifi_set_user_fixed_rate(FIXED_RATE_MASK_NONE, PHY_RATE_12);
   wifi_set_user_limit_rate_mask(LIMIT_RATE_MASK_NONE);
 
   uint8_t r = bridgeCfg.data_rate;
+  // Never program wrong-PHY RC_LIMIT_* / fixed-rate registers onto the live radio
+  // (e.g. `SET_LIVE_RF KEEP <pwr>` after a deferred `SET_PHY` staged a different PHY).
+  if (r != 0 && !isRateCompatibleWithPhy(livePhy, r)) {
+    r = 0;
+  }
   if (r != 0) {
-    if (effectivePhy == PHY_11B) {
+    if (livePhy == PHY_11B) {
       uint8_t fixedRate = 0x03; // 11 Mbps CCK (hardware index 0x00..0x03)
       uint8_t supRate = RATE_11B11M;
       uint8_t limitId = RATE_11B_B11M;
@@ -1332,7 +1368,7 @@ void applyRateAndPowerLive() {
       wifi_set_user_rate_limit(RC_LIMIT_11B, 0x00, limitId, limitId);
       wifi_set_user_rate_limit(RC_LIMIT_11B, 0x01, limitId, limitId);
       wifi_set_user_limit_rate_mask(LIMIT_RATE_MASK_ALL);
-    } else if (effectivePhy == PHY_11N && r >= 100 && r <= 108) {
+    } else if (livePhy == PHY_11N && r >= 100 && r <= 108) {
       uint8_t fixedRate = 0x11; // MCS1 HT20 (0x10..0x17 Long-GI, 0x1F MCS7 SGI)
       uint8_t limitId = RATE_11N_MCS1;
       switch (r) {
@@ -1441,7 +1477,7 @@ void applyRateAndPowerLive() {
   } else {
     // AUTO: restore full supported rate range after any previous fixed-rate clamp.
     // Note: NONOSDK enum support_rate indices are 11B: 0..3 (5M,11M,1M,2M), 11G: 4..11.
-    if (effectivePhy == PHY_11B) {
+    if (livePhy == PHY_11B) {
       wifi_set_user_sup_rate(RATE_11B5M, RATE_11B2M);
     } else {
       wifi_set_user_sup_rate(RATE_11B5M, RATE_11G36M);
@@ -1458,10 +1494,10 @@ void applyRateAndPowerLive() {
 // Clear fixed-rate & rate-limit masks before STA association / scan so 802.11
 // Probe/Auth/Assoc/EAPOL management frames never get forced onto HT MCS / high OFDM rates.
 void clearFixedRateForAssoc() {
-  uint8_t effectivePhy = getEffectivePhyMode();
+  uint8_t livePhy = getActiveLivePhyMode();
   wifi_set_user_fixed_rate(FIXED_RATE_MASK_NONE, PHY_RATE_12);
   wifi_set_user_limit_rate_mask(LIMIT_RATE_MASK_NONE);
-  if (effectivePhy == PHY_11B) {
+  if (livePhy == PHY_11B) {
     wifi_set_user_sup_rate(RATE_11B5M, RATE_11B2M);
   } else {
     wifi_set_user_sup_rate(RATE_11B5M, RATE_11G36M);
@@ -2991,15 +3027,16 @@ void processControlCommand(const char *line) {
       return;
     }
 
+    uint8_t livePhy = getActiveLivePhyMode();
     uint8_t newRate = bridgeCfg.data_rate;
     if (strcasecmp(tok1, "KEEP") != 0 && strcmp(tok1, "-") != 0) {
       if (!parseDataRateStr(tok1, newRate)) {
         controlClient.print("ERR INVALID_RATE\r\n");
         return;
       }
-      if (!isRateCompatibleWithPhy(getEffectivePhyMode(), newRate)) {
+      if (!isRateCompatibleWithPhy(livePhy, newRate)) {
         controlClient.printf("ERR RATE_MISMATCH_PHY ACTIVE_PHY=%s\r\n",
-                             getActualPhyModeStr());
+                             phyModeToStr(livePhy));
         return;
       }
     }
@@ -3069,9 +3106,11 @@ void processControlCommand(const char *line) {
       }
       newPwr = (uint8_t)pwr;
     }
+    // Validate rate compatibility against the configured target Wi-Fi mode (not
+    // isFallbackAP), so configuring STA + 11N/MCS while in Fallback AP recovery
+    // succeeds cleanly while live SoftAP radio remains clamped to 11G until reboot.
     uint8_t targetEffPhy =
-        ((bridgeCfg.wifi_mode == MODE_AP || isFallbackAP) &&
-         newPhy == PHY_11N)
+        (bridgeCfg.wifi_mode == MODE_AP && newPhy == PHY_11N)
             ? PHY_11G
             : newPhy;
     uint8_t newRate = bridgeCfg.data_rate;
@@ -3092,10 +3131,38 @@ void processControlCommand(const char *line) {
     bridgeCfg.phy_mode = newPhy;
     bridgeCfg.tx_power = newPwr;
     bridgeCfg.data_rate = newRate;
-    applyPhySettings();
+
+    // Defer live radio PHY/rate reconfiguration when either:
+    //  1) A Wi-Fi mode switch (STA <-> AP) is already staged pending reboot, OR
+    //  2) ESP is actively associated in STA mode and the hardware PHY mode is changing
+    //     (e.g. 11N -> 11G/11B). Calling wifi_set_phy_mode() on an active STA link
+    //     immediately resets/drops the STA association before OK PHY=... / SAVE /
+    //     RESTART can complete (BUG-R5-01).
+    bool liveIsAp = isRunningSoftApLive();
+    bool targetIsAp = (bridgeCfg.wifi_mode == MODE_AP);
+    bool modeSwitchPending = (liveIsAp != targetIsAp);
+    phy_mode_t targetSdkPhy = PHY_MODE_11N;
+    switch (targetEffPhy) {
+    case PHY_11B:
+      targetSdkPhy = PHY_MODE_11B;
+      break;
+    case PHY_11G:
+      targetSdkPhy = PHY_MODE_11G;
+      break;
+    case PHY_11N:
+    default:
+      targetSdkPhy = PHY_MODE_11N;
+      break;
+    }
+    bool staPhyChangePending =
+        (!liveIsAp && !targetIsAp && wifi_get_phy_mode() != targetSdkPhy);
+
+    if (!modeSwitchPending && !staPhyChangePending) {
+      applyPhySettings();
+    }
     saveConfig();
     controlClient.printf("OK PHY=%s,POWER=%u,RATE=%s\r\n",
-                         getActualPhyModeStr(), bridgeCfg.tx_power,
+                         phyModeToStr(targetEffPhy), bridgeCfg.tx_power,
                          getDataRateStr());
     return;
   }

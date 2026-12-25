@@ -1484,20 +1484,27 @@ class SettingsWindow:
                 except Exception as e:
                     return f"ERR {e}"
 
-            res1 = _send_cmd(phy_cmd)
-            self.logger.info(f"Set PHY & Rate: {res1}", extra={"category": log_helpers.SYS})
+            steps = [
+                (f"Set {mode_label} Config", mode_cmd_1),
+                (f"Set Wi-Fi Mode {mode}", mode_cmd_2),
+                ("Set PHY & Rate", phy_cmd),
+                ("Save Config", "SAVE_CONFIG"),
+            ]
+            for label, cmd in steps:
+                res = _send_cmd(cmd)
+                if not res or str(res).upper().startswith("ERR"):
+                    self.logger.error(
+                        f"{label} failed ({res}) — aborting ESP apply before SAVE/RESTART",
+                        extra={"category": log_helpers.ERR},
+                    )
+                    return
+                self.logger.info(f"{label}: {res}", extra={"category": log_helpers.SYS})
 
-            res2 = _send_cmd(mode_cmd_1)
-            self.logger.info(f"Set {mode_label} Config: {res2}", extra={"category": log_helpers.SYS})
-
-            res3 = _send_cmd(mode_cmd_2)
-            self.logger.info(f"Set Wi-Fi Mode {mode}: {res3}", extra={"category": log_helpers.SYS})
-
-            res4 = _send_cmd("SAVE_CONFIG")
-            self.logger.info(f"Save Config: {res4}", extra={"category": log_helpers.SYS})
-
-            res5 = _send_cmd("RESTART")
-            self.logger.info(f"Restarting ESP: {res5}", extra={"category": log_helpers.SYS})
+            res_rst = _send_cmd("RESTART")
+            if not res_rst or str(res_rst).upper().startswith("ERR"):
+                self.logger.error(f"Restarting ESP failed: {res_rst}", extra={"category": log_helpers.ERR})
+                return
+            self.logger.info(f"Restarting ESP: {res_rst}", extra={"category": log_helpers.SYS})
             self.logger.info("ESP is rebooting. If switching to STA mode, ensure your PC joins the same Wi-Fi router.", extra={"category": log_helpers.SYS})
 
         threading.Thread(target=_do_apply, daemon=True).start()

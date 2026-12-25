@@ -111,10 +111,13 @@ class InBandParser:
             if not (ESP_BAUD_MIN <= default_baud <= ESP_BAUD_MAX):
                 default_baud = 9600
             min_b, max_b = self.whitelist_settings.get('baud_range') or self.baud_range or (ESP_BAUD_MIN, ESP_BAUD_MAX)
+            clamped_default = (
+                default_baud if (min_b <= default_baud <= max_b) else max(min_b, min(default_baud, max_b))
+            )
             cur_baud = self.current_settings['baudrate']
             if prev_policy != 'whitelist' and self._last_app_baud is None:
-                if cur_baud != default_baud:
-                    self.current_settings['baudrate'] = default_baud
+                if cur_baud != clamped_default:
+                    self.current_settings['baudrate'] = clamped_default
                     changed.add('baudrate')
             elif not (min_b <= cur_baud <= max_b):
                 target_b = default_baud if (min_b <= default_baud <= max_b) else max(min_b, min(cur_baud, max_b))
