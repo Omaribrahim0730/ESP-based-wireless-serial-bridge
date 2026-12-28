@@ -91,6 +91,8 @@ public:
     int pending_scan_ticks = 0;
     int mock_scan_count = 1;
     int last_softap_beacon_ms = 0;
+    int scan_start_count = 0;
+    std::string mock_scan_ssid = "TestAP";
 
     WiFiMode_t getMode() const { return mode_; }
     wl_status_t status() const { return status_; }
@@ -122,7 +124,8 @@ public:
         if (en && mode_ == WIFI_AP) mode_ = WIFI_AP_STA;
         else if (!en && mode_ == WIFI_AP_STA) mode_ = WIFI_AP;
     }
-    int scanNetworks(bool async = false, bool = false) {
+    int scanNetworks(bool async = false, bool = false, uint8_t = 0, uint8_t* = nullptr) {
+        scan_start_count++;
         if (async) {
             scan_active_ = true;
             return -1;
@@ -131,16 +134,20 @@ public:
         return mock_scan_count;
     }
     uint8_t encryptionType(int) const { return ENC_TYPE_CCMP; }
-    String SSID(int) const { return String("TestAP"); }
+    String SSID(int) const { return String(mock_scan_ssid.c_str()); }
     void scanDelete() {
+        if (scan_active_) {
+            pending_scan_ticks = 0;
+        }
         scan_active_ = false;
-        pending_scan_ticks = 0;
     }
     int scanComplete() {
         if (!scan_active_) return -2;
         if (pending_scan_ticks > 0) {
             pending_scan_ticks--;
-            return -1;
+            if (pending_scan_ticks > 0) {
+                return -1;
+            }
         }
         scan_active_ = false;
         return mock_scan_count;

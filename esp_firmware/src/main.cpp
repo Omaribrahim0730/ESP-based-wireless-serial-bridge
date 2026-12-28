@@ -141,7 +141,7 @@ RF_PRE_INIT() {
 #define DISCOVERY_PORT 2424 // Broadcast Device Discovery Port (UDP)
 
 #ifndef FIRMWARE_VERSION
-#define FIRMWARE_VERSION "7.0.9"
+#define FIRMWARE_VERSION "7.1.0"
 #endif
 
 // Default Serial Configuration on Boot
@@ -295,6 +295,7 @@ bool udpSessionActive = false;
 bool strictModeActive = false;
 uint8_t lastStrictAbortReason = 0;
 unsigned long lastUdpActivityMs = 0;
+unsigned long lastFallbackActivityMs = 0;
 uint32_t espUartRxOverruns = 0;
 
 uint16_t txNextSeq = 1;
@@ -409,6 +410,8 @@ bool ctrlLineOverflow = false;
 bool ctrlScanPending = false;
 WiFiMode_t ctrlScanPrevMode = WIFI_AP;
 unsigned long ctrlScanStartMs = 0;
+bool fallbackScanActive = false;
+unsigned long fallbackScanStartMs = 0;
 
 // LED Blink state
 unsigned long lastLedBlink = 0;
@@ -419,6 +422,7 @@ bool ledState = false;
 // Scheduled restart flag
 bool restartScheduled = false;
 unsigned long restartTimer = 0;
+unsigned long restartDelayMs = 100;
 
 // OTA Update State
 bool isOtaMode = false;
@@ -1564,6 +1568,10 @@ void rebindNetworkServers() {
 
 void startSoftAP(bool fallback = false) {
   isFallbackAP = fallback;
+  if (fallback) {
+    lastFallbackActivityMs = 0;
+    fallbackScanActive = false;
+  }
   activeWifiMode = fallback ? MODE_STA : MODE_AP;
   WiFi.persistent(false);
 
@@ -2297,6 +2305,9 @@ void handleUdpData() {
     udpRemoteIP = dataUDP.remoteIP();
     udpRemotePort = dataUDP.remotePort();
     lastUdpActivityMs = millis();
+  if (isFallbackAP) {
+    lastFallbackActivityMs = lastUdpActivityMs ? lastUdpActivityMs : 1UL;
+  }
 
     const uint8_t *prevData = body;
     uint8_t prevLen = hdr.prev_len;
@@ -2997,6 +3008,13 @@ void processControlCommand(const char *line) {
     if (ctrlScanPending) {
       return;
     }
+    if (fallbackScanActive) {
+      fallbackScanActive = false;
+      WiFi.scanDelete();
+      if (isFallbackAP && (WiFi.getMode() & WIFI_STA) != 0) {
+        WiFi.enableSTA(false);
+      }
+    }
     ctrlScanPrevMode = WiFi.getMode();
     if ((ctrlScanPrevMode & WIFI_STA) == 0) {
       WiFi.enableSTA(true);
@@ -3275,24 +3293,31 @@ void processControlCommand(const char *line) {
     char chStr[10] = {0};
     const char *p = line + 10;
     p = extractToken(p, newSsid, sizeof(newSsid));
+    const char *afterSsid = p;
+    while (*afterSsid == ' ' || *afterSsid == '\t')
+      afterSsid++;
+    bool hasPassToken = (*afterSsid != '\0');
     p = extractToken(p, newPass, sizeof(newPass));
     p = extractToken(p, chStr, sizeof(chStr));
 
     if (newSsid[0] != '\0') {
-      if (newPass[0] != '\0' && strcmp(newPass, "NONE") != 0 &&
-          strlen(newPass) < 8) {
+      size_t passLen = strlen(newPass);
+      if (passLen > 63 || (passLen > 0 && strcmp(newPass, "NONE") != 0 &&
+                           passLen < 8)) {
         controlClient.print(
-            "ERR PASS_TOO_SHORT (WPA2 requires 8..63 chars or NONE)\r\n");
+            "ERR PASS_INVALID (WPA2 requires 8..63 chars or NONE)\r\n");
         return;
       }
       strncpy(bridgeCfg.ap_ssid, newSsid, sizeof(bridgeCfg.ap_ssid) - 1);
       bridgeCfg.ap_ssid[sizeof(bridgeCfg.ap_ssid) - 1] = '\0';
-      if (newPass[0] != '\0' && strcmp(newPass, "NONE") != 0) {
-        strncpy(bridgeCfg.ap_password, newPass,
-                sizeof(bridgeCfg.ap_password) - 1);
-        bridgeCfg.ap_password[sizeof(bridgeCfg.ap_password) - 1] = '\0';
-      } else if (newPass[0] != '\0' && strcmp(newPass, "NONE") == 0) {
-        bridgeCfg.ap_password[0] = '\0';
+      if (hasPassToken) {
+        if (newPass[0] == '\0' || strcmp(newPass, "NONE") == 0) {
+          bridgeCfg.ap_password[0] = '\0';
+        } else {
+          strncpy(bridgeCfg.ap_password, newPass,
+                  sizeof(bridgeCfg.ap_password) - 1);
+          bridgeCfg.ap_password[sizeof(bridgeCfg.ap_password) - 1] = '\0';
+        }
       }
       if (chStr[0] != '\0') {
         int ch = atoi(chStr);
@@ -3319,6 +3344,11 @@ void processControlCommand(const char *line) {
     p = extractToken(p, ipStr, sizeof(ipStr));
 
     if (newSsid[0] != '\0') {
+      if (strlen(newPass) > 63) {
+        controlClient.print(
+            "ERR PASS_INVALID (WPA2 max passphrase length is 63 chars)\r\n");
+        return;
+      }
       uint32_t nextIp = 0;
       uint32_t nextGw = 0;
       uint32_t nextSn = 0;
@@ -3391,6 +3421,7 @@ void processControlCommand(const char *line) {
     controlClient.print("OK FACTORY_RESET\r\n");
     controlClient.flush();
     restartScheduled = true;
+    restartDelayMs = 100;
     restartTimer = millis();
     return;
   }
@@ -3401,6 +3432,7 @@ void processControlCommand(const char *line) {
     controlClient.print("OK EEPROM_ERASED\r\n");
     controlClient.flush();
     restartScheduled = true;
+    restartDelayMs = 100;
     restartTimer = millis();
     return;
   }
@@ -3431,8 +3463,56 @@ void processControlCommand(const char *line) {
     return;
   }
 
-  if (strcasecmp(line, "RESTART") == 0 || strcasecmp(line, "RESET") == 0) {
-    controlClient.print("OK RESTARTING\r\n");
+  if (strcasecmp(line, "CANCEL_RESTART") == 0) {
+    if (restartScheduled) {
+      restartScheduled = false;
+      restartDelayMs = 100;
+      controlClient.print("OK RESTART_CANCELLED\r\n");
+    } else {
+      controlClient.print("OK NO_RESTART_PENDING\r\n");
+    }
+    controlClient.flush();
+    return;
+  }
+
+  if (strcasecmp(line, "RESTART") == 0 || strcasecmp(line, "RESET") == 0 ||
+      strncasecmp(line, "RESTART ", 8) == 0 ||
+      strncasecmp(line, "RESET ", 6) == 0) {
+    unsigned long delaySec = 0;
+    const char *p = nullptr;
+    if (strncasecmp(line, "RESTART ", 8) == 0) {
+      p = line + 8;
+    } else if (strncasecmp(line, "RESET ", 6) == 0) {
+      p = line + 6;
+    }
+    if (p) {
+      while (*p == ' ' || *p == '\t')
+        p++;
+      if (*p != '\0') {
+        if (*p < '0' || *p > '9') {
+          controlClient.print("ERR RESTART_DELAY_INVALID\r\n");
+          controlClient.flush();
+          return;
+        }
+        char *endPtr = nullptr;
+        unsigned long parsed = strtoul(p, &endPtr, 10);
+        while (endPtr && (*endPtr == ' ' || *endPtr == '\t'))
+          endPtr++;
+        if (endPtr == p || (endPtr && *endPtr != '\0') || parsed > 30UL) {
+          controlClient.print("ERR RESTART_DELAY_INVALID\r\n");
+          controlClient.flush();
+          return;
+        }
+        delaySec = parsed;
+      }
+    }
+    if (delaySec > 0) {
+      restartDelayMs = delaySec * 1000UL;
+      controlClient.printf("OK RESTARTING IN %luS\r\n", delaySec);
+    } else {
+      restartDelayMs = 100;
+      controlClient.print("OK RESTARTING\r\n");
+    }
     controlClient.flush();
     Serial.flush();
     restartScheduled = true;
@@ -3491,6 +3571,8 @@ void processControlCommand(const char *line) {
       return;
     }
 
+    restartScheduled = false;
+    restartDelayMs = 100;
     isOtaMode = true;
     otaWipeEeprom = wipeFlag;
     otaTotalBytes = fsize;
@@ -3560,6 +3642,10 @@ void handleControlClient() {
       controlClient = newClient;
       controlClient.setNoDelay(true);
       controlClientWasConnected = true;
+      if (isFallbackAP) {
+        unsigned long tNow = millis();
+        lastFallbackActivityMs = tNow ? tNow : 1UL;
+      }
       ctrlBufIndex = 0;
       ctrlLineOverflow = false;
       sendStatus(controlClient);
@@ -3610,6 +3696,7 @@ void handleControlClient() {
             controlClient.flush();
             isOtaMode = false;
             restartScheduled = true;
+            restartDelayMs = 100;
             restartTimer = millis();
             return;
           } else {
@@ -3627,6 +3714,10 @@ void handleControlClient() {
 
   if (controlClient && controlClient.connected()) {
     while (controlClient.available() > 0) {
+      if (isFallbackAP) {
+        unsigned long tNow = millis();
+        lastFallbackActivityMs = tNow ? tNow : 1UL;
+      }
       char c = (char)controlClient.read();
       if (c == '\r')
         continue;
@@ -3761,8 +3852,9 @@ void loop() {
   }
 
   // 4. Handle clean teardown and delayed restart (RF_PRE_INIT() triggers full
-  // RF/VDD33 calibration on reboot)
-  if (restartScheduled && (millis() - restartTimer >= 100)) {
+  // RF/VDD33 calibration on reboot; never interrupt an active OTA flash write)
+  if (restartScheduled && !isOtaMode &&
+      (millis() - restartTimer >= restartDelayMs)) {
     dataUDP.stop();
     discoveryUDP.stop();
     if (controlClient && controlClient.connected()) {
@@ -3784,7 +3876,6 @@ void loop() {
   static unsigned long lastStaCheck = 0;
   static unsigned long lastFallbackProbe = 0;
   static bool fallbackProbeInited = false;
-  static bool fallbackScanActive = false;
   static unsigned long fallbackProbeInterval = 10000;
 
   if (activeWifiMode == MODE_STA) {
@@ -3824,6 +3915,7 @@ void loop() {
             rebindNetworkServers();
             staDisconnectStart = 0;
             staLastRetryMs = 0;
+            lastFallbackActivityMs = 0;
             lastFallbackProbe = millis();
             fallbackProbeInited = true;
             fallbackProbeInterval = 10000;
@@ -3842,65 +3934,87 @@ void loop() {
         lastFallbackProbe = now;
         fallbackProbeInited = true;
       }
-      bool apInUse = udpSessionActive ||
+      if (lastFallbackActivityMs != 0 &&
+          (now - lastFallbackActivityMs) >= 15000UL) {
+        lastFallbackActivityMs = 0;
+      }
+      bool recentFallbackTraffic = (lastFallbackActivityMs != 0);
+      bool apInUse = udpSessionActive || isOtaMode || restartScheduled ||
                      (controlClient && controlClient.connected()) ||
-                     (WiFi.softAPgetStationNum() > 0);
+                     recentFallbackTraffic;
+      unsigned long effectiveProbeInterval =
+          (WiFi.softAPgetStationNum() > 0 && fallbackProbeInterval < 15000UL)
+              ? 15000UL
+              : fallbackProbeInterval;
       if (!ctrlScanPending && !fallbackScanActive && !apInUse &&
-          (now - lastFallbackProbe >= fallbackProbeInterval)) {
+          (now - lastFallbackProbe >= effectiveProbeInterval)) {
         lastFallbackProbe = now;
         if ((WiFi.getMode() & WIFI_STA) == 0) {
           WiFi.enableSTA(true);
           delay(80); // Allow NONOSDK AP->AP_STA transition to settle before async scan
         }
         clearFixedRateForAssoc();
-        int startRes = WiFi.scanNetworks(true);
+        WiFi.scanDelete();
+        // Directed active probe specifically for bridgeCfg.sta_ssid (show_hidden=true)
+        // reliably detects Windows PC Mobile Hotspot & hidden APs even in WIFI_AP_STA mode.
+        uint8_t *targetSsidPtr =
+            (bridgeCfg.sta_ssid[0] != '\0')
+                ? reinterpret_cast<uint8_t *>(bridgeCfg.sta_ssid)
+                : nullptr;
+        int startRes = WiFi.scanNetworks(true, true, 0, targetSsidPtr);
         if (startRes == -1 || startRes >= 0) {
           fallbackScanActive = true;
+          fallbackScanStartMs = millis();
         } else {
           applyRateAndPowerLive();
           if (WiFi.getMode() != WIFI_AP) {
             WiFi.enableSTA(false);
           }
         }
-      }
-      int scanStatus = (!ctrlScanPending && fallbackScanActive)
-                           ? WiFi.scanComplete()
-                           : -1;
-      if (fallbackScanActive && scanStatus >= 0) {
-        fallbackScanActive = false;
-        bool routerFound = false;
-        for (int i = 0; i < scanStatus; ++i) {
-          if (WiFi.SSID(i) == bridgeCfg.sta_ssid) {
-            routerFound = true;
-            break;
-          }
+      } else if (!ctrlScanPending && fallbackScanActive) {
+        int scanStatus = WiFi.scanComplete();
+        // Read fresh millis() AFTER scan start so delay(80) never underflows (now - fallbackScanStartMs)!
+        unsigned long scanNow = millis();
+        if (scanStatus == -1 && (scanNow - fallbackScanStartMs > 10000UL)) {
+          // 10-second scan stall watchdog: recover AP-only mode & fixed rate
+          scanStatus = -2;
         }
-        WiFi.scanDelete();
-        if (routerFound && !apInUse) {
-          if (initWiFi()) {
-            rebindNetworkServers();
-            fallbackProbeInterval = 10000;
-          } else {
-            rebindNetworkServers();
-            // Cap recovery backoff at 20 s (never 120 s lockout!)
-            fallbackProbeInterval =
-                (fallbackProbeInterval < 20000) ? (fallbackProbeInterval + 5000)
-                                                : 20000;
-            lastFallbackProbe = millis();
+        if (scanStatus >= 0) {
+          fallbackScanActive = false;
+          bool routerFound = false;
+          for (int i = 0; i < scanStatus; ++i) {
+            if (WiFi.SSID(i) == bridgeCfg.sta_ssid) {
+              routerFound = true;
+              break;
+            }
           }
-        } else {
+          WiFi.scanDelete();
+          if (routerFound && !apInUse) {
+            if (initWiFi()) {
+              rebindNetworkServers();
+              fallbackProbeInterval = 10000;
+            } else {
+              rebindNetworkServers();
+              // Cap recovery backoff at 20 s (never 120 s lockout!)
+              fallbackProbeInterval =
+                  (fallbackProbeInterval < 20000) ? (fallbackProbeInterval + 5000)
+                                                  : 20000;
+              lastFallbackProbe = millis();
+            }
+          } else {
+            if (isFallbackAP && (WiFi.getMode() & WIFI_STA) != 0) {
+              WiFi.enableSTA(false);
+            }
+            applyRateAndPowerLive();
+          }
+        } else if (scanStatus < -1) {
+          fallbackScanActive = false;
+          WiFi.scanDelete();
           if (isFallbackAP && (WiFi.getMode() & WIFI_STA) != 0) {
             WiFi.enableSTA(false);
           }
           applyRateAndPowerLive();
         }
-      } else if (fallbackScanActive && scanStatus < -1) {
-        fallbackScanActive = false;
-        WiFi.scanDelete();
-        if (isFallbackAP && (WiFi.getMode() & WIFI_STA) != 0) {
-          WiFi.enableSTA(false);
-        }
-        applyRateAndPowerLive();
       }
     }
   }

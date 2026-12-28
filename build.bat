@@ -62,8 +62,25 @@ if defined PIO_CMD (
     echo [WARN] PlatformIO [pio] not found in PATH or default location; using existing esp_firmware\firmware.bin
 )
 
+echo [2.5/4] Compiling shared Win32 C# helper DLL [scripts\bridge_win_net.dll]...
+set "CSC_CMD=%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+if not exist "!CSC_CMD!" set "CSC_CMD=%SystemRoot%\Microsoft.NET\Framework\v4.0.30319\csc.exe"
+set "WIN_NET_DLL_ARG="
+if exist "!CSC_CMD!" (
+    "!CSC_CMD!" /nologo /target:library /optimize+ /out:"scripts\bridge_win_net.dll" "scripts\bridge_win_net.cs"
+    if errorlevel 1 (
+        echo [WARN] csc.exe failed to precompile scripts\bridge_win_net.dll; scripts will fall back to runtime compilation.
+        if exist "scripts\bridge_win_net.dll" del /f /q "scripts\bridge_win_net.dll"
+    ) else (
+        set WIN_NET_DLL_ARG=--add-data "scripts\bridge_win_net.dll;scripts"
+    )
+) else (
+    echo [WARN] .NET csc.exe not found; scripts will fall back to runtime compilation.
+    if exist "scripts\bridge_win_net.dll" del /f /q "scripts\bridge_win_net.dll"
+)
+
 echo [3/4] Packaging Standalone Windows Executable v!APP_VER! via PyInstaller...
-pyinstaller --clean --noupx --onefile --noconsole --uac-admin --paths bridge --icon=bridge\assets\logo.ico --add-data "VERSION;." --add-data "bridge\assets\logo.ico;assets" --add-data "drivers\com0com_v2.2.2.0;drivers\com0com_v2.2.2.0" --add-data "drivers\com0com_v3.0.0.0;drivers\com0com_v3.0.0.0" --add-data "esp_firmware\firmware.bin;." --add-data "scripts\wifi_tuning_mode.ps1;scripts" --add-data "scripts\pc_hotspot_mode.ps1;scripts" --name "Wireless serial bridge v7" bridge\main_gui.py
+pyinstaller --clean --noupx --onefile --noconsole --uac-admin --paths bridge --icon=bridge\assets\logo.ico --add-data "VERSION;." --add-data "bridge\assets\logo.ico;assets" --add-data "drivers\com0com_v2.2.2.0;drivers\com0com_v2.2.2.0" --add-data "drivers\com0com_v3.0.0.0;drivers\com0com_v3.0.0.0" --add-data "esp_firmware\firmware.bin;." --add-data "scripts\wifi_tuning_mode.ps1;scripts" --add-data "scripts\pc_hotspot_mode.ps1;scripts" --add-data "scripts\bridge_win_net.cs;scripts" !WIN_NET_DLL_ARG! --name "Wireless serial bridge v7" bridge\main_gui.py
 if errorlevel 1 (
     echo [ERROR] PyInstaller packaging failed!
     set "EXIT_CODE=1"

@@ -102,3 +102,68 @@ def make_styled_button(parent, text, command, kind="secondary", font=FONT_UI_BOL
         btn.configure(width=width)
     return btn
 
+
+def attach_tooltip(widget, text: str, delay_ms: int = 450):
+    """Attach a lightweight hover tooltip to a Tk widget (safe on destroy & headless tests)."""
+    state = {"after_id": None, "tip": None}
+
+    def _hide(_event=None):
+        if state["after_id"] is not None:
+            try:
+                widget.after_cancel(state["after_id"])
+            except Exception:
+                pass
+            state["after_id"] = None
+        if state["tip"] is not None:
+            try:
+                state["tip"].destroy()
+            except Exception:
+                pass
+            state["tip"] = None
+
+    def _show():
+        state["after_id"] = None
+        try:
+            if not widget.winfo_exists():
+                return
+            tip = tk.Toplevel(widget)
+            tip.wm_overrideredirect(True)
+            tip.attributes("-topmost", True)
+            lbl = tk.Label(
+                tip,
+                text=text,
+                font=FONT_SMALL,
+                fg="#f8fafc",
+                bg="#1e293b",
+                padx=8,
+                pady=4,
+                bd=1,
+                relief="solid",
+                justify="left",
+            )
+            lbl.pack()
+            tip.update_idletasks()
+            x = widget.winfo_rootx()
+            y = widget.winfo_rooty() - tip.winfo_reqheight() - 6
+            if y < 0:
+                y = widget.winfo_rooty() + widget.winfo_height() + 6
+            sw = widget.winfo_screenwidth()
+            if x + tip.winfo_reqwidth() > sw - 8:
+                x = max(4, sw - tip.winfo_reqwidth() - 8)
+            tip.wm_geometry(f"+{x}+{y}")
+            state["tip"] = tip
+        except Exception:
+            _hide()
+
+    def _schedule(_event=None):
+        _hide()
+        try:
+            state["after_id"] = widget.after(delay_ms, _show)
+        except Exception:
+            pass
+
+    widget.bind("<Enter>", _schedule, add="+")
+    widget.bind("<Leave>", _hide, add="+")
+    widget.bind("<ButtonPress>", _hide, add="+")
+    widget.bind("<Destroy>", _hide, add="+")
+

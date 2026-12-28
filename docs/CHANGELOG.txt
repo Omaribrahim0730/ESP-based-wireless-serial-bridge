@@ -5,6 +5,67 @@ Format: Newest changes at the top. EVERY code, firmware, script, or config
 change MUST be logged here briefly — even when VERSION is not bumped.
 ================================================================================
 
+[v7.1.0] - 2026-12-29
+- Fast PC Mobile Hotspot & Low-Latency Wi-Fi Architecture + 1-Click Mode Switcher (Option C):
+  - **Build-Time Precompiled Shared Win32 C# Helper (`scripts/bridge_win_net.cs`, `build.bat`,
+    `.gitignore`):** Unified `WirelessBridgeNet.Bindings` (`INetCfg`), `WirelessBridgeNet.DeviceControl`
+    (Win32 `SetupAPI` + `CfgMgr32` PnP Net enumeration, `DIF_PROPERTYCHANGE` enable/disable/restart
+    working across all Win10/Win11 builds, and `*MSLOOP` installer), and `OfflineNcsiResponderV2` into
+    one helper compiled at build time by `build.bat` into `scripts\bridge_win_net.dll` (with automatic
+    hash-cached runtime compilation fallback when running from source). Eliminates repeated `csc.exe`
+    spawns and multi-second CIM `Get-PnpDevice`/`Enable-PnpDevice`/`Disable-PnpDevice` stalls.
+  - **Accelerated & Hardened `scripts/pc_hotspot_mode.ps1` and `scripts/wifi_tuning_mode.ps1`:**
+    - `pc_hotspot_mode.ps1`: Added `-DisconnectClientWifi` and automatic 5 GHz client-Wi-Fi
+      disconnect guard (prevents dual-band adapters from hijacking 2.4 GHz Hotspot onto 5 GHz),
+      `-ExternalNcsi` opt-in switch, cached `*MSLOOP` `InstanceId`, fast `.NET NetworkInterface` +
+      `netsh`/`route`/`ipconfig` configuration skipping redundant IP/DNS/IPv6/firewall rebuilds
+      (while still disabling `*MSLOOP` and cleaning up firewall rules cleanly on `-Disable`).
+    - `wifi_tuning_mode.ps1`: Added `DriverVersion`-keyed `driver_prop_cache.json` (`Get-AdvPropsCached`)
+      so `Get-NetAdapterAdvancedProperty` runs once per driver version and `< 5 ms` on repeat toggles,
+      added `-HotspotHostMode` for single-pass Hotspot + Low-Latency bring-up with zero double adapter
+      restarts, replaced `Get-PnpDevice` and `Get-NetAdapter -IncludeHidden` WFD scans with `DeviceControl`
+      and direct Class Registry lookups, and added fast SetupAPI adapter restart (`Restart-WifiAdapterFast`).
+  - **ESP8266 Firmware Delayed Restart & `FALLBACK_AP` Idle-Station Recovery (`esp_firmware/src/main.cpp`):**
+    - Added optional `RESTART <delay_s>` (`1..30 s`, backwards-compatible with plain `RESTART`) and
+      `CANCEL_RESTART` so PC Hotspot can come up cleanly before ESP boots STA mode (and cancel if PC
+      Hotspot fails).
+    - Relaxed `FALLBACK_AP` `apInUse` so idle Windows Wi-Fi auto-association (with zero UDP 23 or TCP 24
+      traffic for >= 15 s) no longer permanently blocks periodic 15 s STA recovery scans.
+    - Fixed unsigned-integer underflow in the `FALLBACK_AP` 10-second scan stall watchdog
+      (`now - fallbackScanStartMs` evaluated on the same `loop()` tick after `delay(80)` caused every
+      async fallback scan to abort immediately before completion) and switched `FALLBACK_AP` scans to
+      directed active SSID probes (`show_hidden=true`, `ssid=bridgeCfg.sta_ssid`) so the ESP reliably
+      auto-recovers into Windows PC Mobile Hotspot (`UART_Bridge_PC`) even across channels.
+  - **Hardened Single-Pass PC Host Startup & DHCP Readiness (`scripts/wifi_tuning_mode.ps1`,
+    `scripts/pc_hotspot_mode.ps1`, `bridge/core/network_controller.py`):**
+    - Added `Wait-WifiRadioReady` radio/WFD settle in single-pass `-HotspotHostMode -SkipHotspotRestart`
+      after adapter reload, eliminating 25–50 s `StartTetheringAsync()` hangs on Intel Wi-Fi cards.
+    - Extended `Disconnect-ClientWifiIfNeeded` to cancel mid-associating client Wi-Fi links (preventing
+      Windows `WlanSvc` from racing onto a home router during Hotspot startup), tightened per-attempt
+      `StartTetheringAsync` timeout from 25 s to 12 s, and added a post-Hotspot disconnect guard before
+      locking `autoconfig=no`.
+    - Aligned delayed ESP restart (`RESTART 10` on cold LL+Hotspot activation, `RESTART 7` when LL is
+      already active) and added post-association `wait_for_esp_reachable` DHCP readiness guards so
+      back-to-back mode switches never race Windows DHCP lease binding on `192.168.4.1`.
+  - **Unified Python `NetworkController` & Main-Bar Mode Switch (`bridge/core/network_controller.py`,
+    `bridge/main_gui.py`, `bridge/gui/settings_window.py`):**
+    - Combined `Connect to COM` and `START BRIDGE` into a single 1-click `START BRIDGE` / `STOP BRIDGE`
+      button (auto-creates/reuses virtual `COMx ⇄ CNG1` or selected COM on Start, keeps the virtual
+      port alive across Stop/Restart so tuning apps don't lose their port, and cleans up on app exit).
+    - Replaced the separate `PC Hotspot` and `Low-Latency Wi-Fi` buttons on the main bar with a
+      high-contrast dark-slate `[ ESP Host | PC Host ]` segmented switch (with `●` active indicator
+      and hover tooltips) and a single `Activate` / `Deactivate` (or `Switch → PC Host` /
+      `Switch → ESP Host`) action button.
+    - `PC Host` always activates Low-Latency Wi-Fi alongside the 2.4 GHz PC Hotspot and
+      automatically switches the ESP into Station mode (`11N / MCS1 / 82` preset by default) +
+      discovers its IP (UDP 2424 + `arp -a` / TCP:24 fallback); `ESP Host` automatically switches
+      the ESP into SoftAP (`11G / 12M / 82` preset by default), connects the laptop, and locks
+      Low-Latency Wi-Fi.
+    - Added editable remembered STA & AP RF presets, Strict Lossless Mode guard, non-Admin UAC
+      stdout capture, automatic Low-Latency rollback on Hotspot failure, and `Find & Connect ESP`
+      in `Quick Actions` & `Settings -> Connection`.
+  - Added regression tests `test_b54`, `test_b55`, and `test_b56` (`80/80` tests).
+
 [v7.0.9] - 2026-12-28
 - Over-the-Air 802.11 Sniffer-Proven Latency & Reliability Fixes (`bridge/bridge_engine.py`,
   `scripts/wifi_tuning_mode.ps1`, `bridge/config.py`, `tests/test_ultimate_bridge_suite.py`):

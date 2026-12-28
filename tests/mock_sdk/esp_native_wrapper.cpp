@@ -100,8 +100,13 @@ __declspec(dllexport) void fw_init() {
     ctrlBufIndex = 0;
     ctrlLineOverflow = false;
     ctrlScanPending = false;
+    fallbackScanActive = false;
+    fallbackScanStartMs = 0;
     WiFi.pending_scan_ticks = 0;
     WiFi.mock_scan_count = 1;
+    WiFi.scan_start_count = 0;
+    WiFi.mock_scan_ssid = "TestAP";
+    ESP.was_reset = false;
     WiFi.configured_ip = IPAddress(0, 0, 0, 0);
     WiFi.configured_gw = IPAddress(0, 0, 0, 0);
     WiFi.configured_sn = IPAddress(0, 0, 0, 0);
@@ -154,6 +159,8 @@ __declspec(dllexport) void fw_init() {
     currentParity = DEFAULT_PARITY;
     currentStopBits = DEFAULT_STOPBITS;
     restartScheduled = false;
+    restartDelayMs = 100;
+    lastFallbackActivityMs = 0;
     isOtaMode = false;
     otaWipeEeprom = false;
     resetUdpSessionState();
@@ -328,6 +335,8 @@ __declspec(dllexport) uint32_t fw_get_saved_sta_gw() {
 __declspec(dllexport) void fw_reinit_from_eeprom() {
     ESP.was_reset = false;
     restartScheduled = false;
+    restartDelayMs = 100;
+    lastFallbackActivityMs = 0;
     isOtaMode = false;
     otaWipeEeprom = false;
     vccBootMv = 0;
@@ -436,6 +445,16 @@ __declspec(dllexport) void fw_set_fallback_ap(int en) {
         WiFi.mode(WIFI_AP);
     }
 }
+__declspec(dllexport) int fw_is_fallback_ap() { return isFallbackAP ? 1 : 0; }
+__declspec(dllexport) void fw_set_active_wifi_mode(uint8_t mode) { activeWifiMode = mode; }
+__declspec(dllexport) void fw_set_mock_scan_ssid(const char* ssid) {
+    WiFi.mock_scan_ssid = ssid ? std::string(ssid) : std::string("");
+}
+__declspec(dllexport) int fw_get_scan_start_count() { return WiFi.scan_start_count; }
+__declspec(dllexport) int fw_get_esp_was_reset() { return ESP.was_reset ? 1 : 0; }
+__declspec(dllexport) void fw_clear_esp_was_reset() { ESP.was_reset = false; }
+__declspec(dllexport) int fw_get_restart_scheduled() { return restartScheduled ? 1 : 0; }
+__declspec(dllexport) unsigned long fw_get_restart_delay_ms() { return restartDelayMs; }
 __declspec(dllexport) int fw_get_hw_phy_mode() { return (int)wifi_get_phy_mode(); }
 
 __declspec(dllexport) void fw_loop() {

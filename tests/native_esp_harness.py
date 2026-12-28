@@ -286,6 +286,22 @@ class NativeEspFirmware:
             lib.fw_get_softap_beacon_ms.restype = ctypes.c_int
             lib.fw_set_fallback_ap.argtypes = [ctypes.c_int]
             lib.fw_set_fallback_ap.restype = None
+            lib.fw_is_fallback_ap.argtypes = []
+            lib.fw_is_fallback_ap.restype = ctypes.c_int
+            lib.fw_set_active_wifi_mode.argtypes = [ctypes.c_uint8]
+            lib.fw_set_active_wifi_mode.restype = None
+            lib.fw_set_mock_scan_ssid.argtypes = [ctypes.c_char_p]
+            lib.fw_set_mock_scan_ssid.restype = None
+            lib.fw_get_scan_start_count.argtypes = []
+            lib.fw_get_scan_start_count.restype = ctypes.c_int
+            lib.fw_get_esp_was_reset.argtypes = []
+            lib.fw_get_esp_was_reset.restype = ctypes.c_int
+            lib.fw_clear_esp_was_reset.argtypes = []
+            lib.fw_clear_esp_was_reset.restype = None
+            lib.fw_get_restart_scheduled.argtypes = []
+            lib.fw_get_restart_scheduled.restype = ctypes.c_int
+            lib.fw_get_restart_delay_ms.argtypes = []
+            lib.fw_get_restart_delay_ms.restype = ctypes.c_ulong
             lib.fw_get_hw_phy_mode.argtypes = []
             lib.fw_get_hw_phy_mode.restype = ctypes.c_int
 
@@ -543,6 +559,35 @@ class NativeEspFirmware:
 
     def set_fallback_ap(self, enabled: bool):
         self.lib.fw_set_fallback_ap(1 if enabled else 0)
+
+    @property
+    def is_fallback_ap(self) -> bool:
+        return bool(self.lib.fw_is_fallback_ap())
+
+    def set_active_wifi_mode(self, mode: int):
+        self.lib.fw_set_active_wifi_mode(int(mode) & 0xFF)
+
+    def set_mock_scan_ssid(self, ssid: str):
+        self.lib.fw_set_mock_scan_ssid(ssid.encode("utf-8"))
+
+    @property
+    def scan_start_count(self) -> int:
+        return int(self.lib.fw_get_scan_start_count())
+
+    @property
+    def esp_was_reset(self) -> bool:
+        return bool(self.lib.fw_get_esp_was_reset())
+
+    def clear_esp_was_reset(self):
+        self.lib.fw_clear_esp_was_reset()
+
+    @property
+    def restart_scheduled(self) -> bool:
+        return bool(self.lib.fw_get_restart_scheduled())
+
+    @property
+    def restart_delay_ms(self) -> int:
+        return int(self.lib.fw_get_restart_delay_ms())
 
     @property
     def hw_phy_mode(self) -> int:

@@ -17,6 +17,11 @@ from core.esp_control import (
     format_esp_status_report,
     get_embedded_firmware_path,
 )
+from core.network_controller import (
+    VALID_STA_PRESET_RATES,
+    VALID_AP_PRESET_RATES,
+    VALID_POWER_CODES,
+)
 from .theme import (
     BG_WINDOW,
     BG_CARD,
@@ -681,7 +686,7 @@ class SettingsWindow:
 
     def _build_pc_hotspot_settings(self, parent):
         app = self.app
-        hs_frame = self._make_card(parent, "PC Mobile Hotspot (Offline 2.4 GHz AP for ESP Station)", padx=10, pady=6)
+        hs_frame = self._make_card(parent, "Host Mode & PC Host Hotspot (2.4 GHz)", padx=10, pady=6)
         hs_frame.pack(fill=tk.X, pady=(2, 2))
 
         row1 = tk.Frame(hs_frame, bg=BG_CARD)
@@ -702,7 +707,7 @@ class SettingsWindow:
         row2.pack(fill=tk.X, pady=(4, 0))
         self.pc_hotspot_status_lbl = tk.Label(
             row2,
-            text="Hotspot: OFF",
+            text="Mode: OFF (Normal Wi-Fi)",
             font=FONT_SMALL_BOLD,
             fg=FG_SECONDARY,
             bg=BG_CARD,
@@ -710,39 +715,134 @@ class SettingsWindow:
         )
         self.pc_hotspot_status_lbl.pack(side='left', fill=tk.X, expand=True)
 
-        self.pc_hotspot_tab_btn = self._make_btn(
-            row2, "Start Hotspot", app.toggle_pc_hotspot,
-            kind="primary", font=FONT_SMALL_BOLD, padx=10, pady=2
+        self.find_esp_hotspot_btn = self._make_btn(
+            row2, "Find ESP", app.find_esp_on_hotspot_action,
+            kind="secondary", font=FONT_SMALL_BOLD, padx=8, pady=2
         )
-        self.pc_hotspot_tab_btn.pack(side='right')
+        self.find_esp_hotspot_btn.pack(side='right')
 
         self.copy_hotspot_sta_btn = self._make_btn(
             row2, "Copy to ESP STA", app.copy_pc_hotspot_to_esp_sta,
             kind="secondary", font=FONT_SMALL_BOLD, padx=8, pady=2
         )
         self.copy_hotspot_sta_btn.pack(side='right', padx=(0, 6))
+
+        # --- Unified Mode Options & Saved RF Presets ---
+        ttk.Separator(hs_frame, orient='horizontal').pack(fill=tk.X, pady=(6, 5))
+
+        sw_opt_row = tk.Frame(hs_frame, bg=BG_CARD)
+        sw_opt_row.pack(fill=tk.X, pady=1)
+        ttk.Checkbutton(
+            sw_opt_row, text="Auto-configure ESP mode & RF preset when activating",
+            variable=app.mode_switch_auto_esp_var, style="CardSmall.TCheckbutton",
+            command=app.save_gui_settings,
+        ).pack(side='left')
+
+        preset_row = tk.Frame(hs_frame, bg=BG_CARD)
+        preset_row.pack(fill=tk.X, pady=(3, 1))
+        tk.Label(preset_row, text="PC Host Preset:", font=FONT_SMALL_BOLD, fg=FG_SECONDARY, bg=BG_CARD).pack(side='left')
+        self.sta_preset_phy_cb = ttk.Combobox(
+            preset_row, textvariable=app.sta_preset_phy_var,
+            values=list(VALID_STA_PRESET_RATES.keys()), state='readonly', width=5, font=FONT_SMALL,
+        )
+        self.sta_preset_phy_cb.pack(side='left', padx=(3, 2))
+        self.sta_preset_rate_cb = ttk.Combobox(
+            preset_row, textvariable=app.sta_preset_rate_var,
+            values=list(VALID_STA_PRESET_RATES.get(app.sta_preset_phy_var.get(), VALID_STA_PRESET_RATES['11N'])),
+            state='readonly', width=6, font=FONT_SMALL,
+        )
+        self.sta_preset_rate_cb.pack(side='left', padx=(0, 2))
+        self.sta_preset_pwr_cb = ttk.Combobox(
+            preset_row, textvariable=app.sta_preset_power_var,
+            values=list(VALID_POWER_CODES), state='readonly', width=3, font=FONT_SMALL,
+        )
+        self.sta_preset_pwr_cb.pack(side='left', padx=(0, 10))
+
+        tk.Label(preset_row, text="ESP Host Preset:", font=FONT_SMALL_BOLD, fg=FG_SECONDARY, bg=BG_CARD).pack(side='left')
+        self.ap_preset_phy_cb = ttk.Combobox(
+            preset_row, textvariable=app.ap_preset_phy_var,
+            values=list(VALID_AP_PRESET_RATES.keys()), state='readonly', width=5, font=FONT_SMALL,
+        )
+        self.ap_preset_phy_cb.pack(side='left', padx=(3, 2))
+        self.ap_preset_rate_cb = ttk.Combobox(
+            preset_row, textvariable=app.ap_preset_rate_var,
+            values=list(VALID_AP_PRESET_RATES.get(app.ap_preset_phy_var.get(), VALID_AP_PRESET_RATES['11G'])),
+            state='readonly', width=6, font=FONT_SMALL,
+        )
+        self.ap_preset_rate_cb.pack(side='left', padx=(0, 2))
+        self.ap_preset_pwr_cb = ttk.Combobox(
+            preset_row, textvariable=app.ap_preset_power_var,
+            values=list(VALID_POWER_CODES), state='readonly', width=3, font=FONT_SMALL,
+        )
+        self.ap_preset_pwr_cb.pack(side='left')
+
+        def _on_sta_phy_preset(_e=None):
+            phy = app.sta_preset_phy_var.get()
+            rates = list(VALID_STA_PRESET_RATES.get(phy, VALID_STA_PRESET_RATES['11N']))
+            self.sta_preset_rate_cb['values'] = rates
+            if app.sta_preset_rate_var.get() not in rates:
+                app.sta_preset_rate_var.set('MCS1' if phy == '11N' else ('12M' if phy == '11G' else '11M'))
+            app.save_gui_settings()
+
+        def _on_ap_phy_preset(_e=None):
+            phy = app.ap_preset_phy_var.get()
+            rates = list(VALID_AP_PRESET_RATES.get(phy, VALID_AP_PRESET_RATES['11G']))
+            self.ap_preset_rate_cb['values'] = rates
+            if app.ap_preset_rate_var.get() not in rates:
+                app.ap_preset_rate_var.set('12M' if phy == '11G' else '11M')
+            app.save_gui_settings()
+
+        self.sta_preset_phy_cb.bind("<<ComboboxSelected>>", _on_sta_phy_preset)
+        self.sta_preset_rate_cb.bind("<<ComboboxSelected>>", lambda _e: app.save_gui_settings())
+        self.sta_preset_pwr_cb.bind("<<ComboboxSelected>>", lambda _e: app.save_gui_settings())
+        self.ap_preset_phy_cb.bind("<<ComboboxSelected>>", _on_ap_phy_preset)
+        self.ap_preset_rate_cb.bind("<<ComboboxSelected>>", lambda _e: app.save_gui_settings())
+        self.ap_preset_pwr_cb.bind("<<ComboboxSelected>>", lambda _e: app.save_gui_settings())
+
+        self.mode_switch_status_lbl = tk.Label(
+            hs_frame,
+            textvariable=app.mode_switch_status_var,
+            font=FONT_SMALL_ITALIC,
+            fg=FG_ACCENT,
+            bg=BG_CARD,
+            anchor='w',
+        )
+        self.mode_switch_status_lbl.pack(fill=tk.X, pady=(2, 0))
         self.update_pc_hotspot_ui()
 
     def update_pc_hotspot_ui(self):
         app = self.app
         try:
+            any_busy = bool(
+                app.pc_hotspot_busy
+                or app.wifi_tuning_busy
+                or getattr(app, '_mode_switch_busy', False)
+                or getattr(app, '_wifi_reconnect_busy', False)
+            )
             if hasattr(self, 'pc_hotspot_status_lbl') and self.pc_hotspot_status_lbl.winfo_exists():
-                if app.pc_hotspot_busy:
-                    self.pc_hotspot_status_lbl.config(text="Hotspot: Working...", fg=ACCENT_AMBER)
+                if any_busy:
+                    self.pc_hotspot_status_lbl.config(text="Mode: Working...", fg=ACCENT_AMBER)
                 elif app.pc_hotspot_active:
                     self.pc_hotspot_status_lbl.config(
-                        text=f"Hotspot: ON ({app.pc_hotspot_ip} - 2.4 GHz)",
+                        text=f"Active: PC Host ({app.pc_hotspot_ip} - 2.4 GHz)",
+                        fg=ACCENT_GREEN,
+                    )
+                elif app.wifi_tuning_active:
+                    self.pc_hotspot_status_lbl.config(
+                        text="Active: ESP Host (192.168.4.1)",
                         fg=ACCENT_GREEN,
                     )
                 else:
-                    self.pc_hotspot_status_lbl.config(text="Hotspot: OFF", fg=FG_SECONDARY)
-            if hasattr(self, 'pc_hotspot_tab_btn') and self.pc_hotspot_tab_btn.winfo_exists():
-                if app.pc_hotspot_busy:
-                    self.pc_hotspot_tab_btn.config(text="Working...", state='disabled')
-                elif app.pc_hotspot_active:
-                    self.pc_hotspot_tab_btn.config(text="Stop Hotspot", state='normal')
-                else:
-                    self.pc_hotspot_tab_btn.config(text="Start Hotspot", state='normal')
+                    self.pc_hotspot_status_lbl.config(text="Mode: OFF (Normal Wi-Fi)", fg=FG_SECONDARY)
+            btn_state = 'disabled' if any_busy else 'normal'
+            if hasattr(self, 'find_esp_hotspot_btn') and self.find_esp_hotspot_btn.winfo_exists():
+                self.find_esp_hotspot_btn.config(state=btn_state)
+            if hasattr(self, 'sta_preset_rate_cb') and self.sta_preset_rate_cb.winfo_exists():
+                sta_phy = app.sta_preset_phy_var.get()
+                self.sta_preset_rate_cb['values'] = list(VALID_STA_PRESET_RATES.get(sta_phy, VALID_STA_PRESET_RATES['11N']))
+            if hasattr(self, 'ap_preset_rate_cb') and self.ap_preset_rate_cb.winfo_exists():
+                ap_phy = app.ap_preset_phy_var.get()
+                self.ap_preset_rate_cb['values'] = list(VALID_AP_PRESET_RATES.get(ap_phy, VALID_AP_PRESET_RATES['11G']))
         except Exception:
             pass
 

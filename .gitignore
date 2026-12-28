@@ -19,6 +19,9 @@ tests/mock_sdk/*.dll
 tests/mock_sdk/*.so
 tests/mock_sdk/*.o
 
+# Build-time compiled Win32 helper DLL (compiled by build.bat from scripts/bridge_win_net.cs)
+scripts/*.dll
+
 # Local logs, backups, editor settings & scratch files
 logs/
 *.log

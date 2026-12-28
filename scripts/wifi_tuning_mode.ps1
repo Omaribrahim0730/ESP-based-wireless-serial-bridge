@@ -29,7 +29,8 @@ param(
     [string]$Ssid = '',
     [string]$BackupFile = '',
     [string]$DisabledOptions = '',
-    [switch]$SkipHotspotRestart
+    [switch]$SkipHotspotRestart,
+    [switch]$HotspotHostMode
 )
 
 $ErrorActionPreference = 'Continue'
@@ -101,10 +102,14 @@ function Get-WlanConnectionInfo([string]$ifaceName, $cachedLines = $null) {
         elseif ($l -match '^\s+SSID\s*:\s*(.+)$' -and $l -notmatch 'BSSID') { $curSsid = $matches[1].Trim() }
         elseif ($l -match '^\s+Profile\s*:\s*(.+)$') { $curProfile = $matches[1].Trim() }
         elseif ($l -match '802\.11a\b|802\.11ac\b|5\s*GHz') { $curBand = '5 GHz' }
+        elseif ($l -match '^\s+[^:]+:\s*(\d+)\s*$' -and $l -match 'Channel|Kanal|Canal|Canale|Канал') {
+            if ([int]$matches[1] -ge 36) { $curBand = '5 GHz' }
+        }
     }
-    if (-not $state -and $ifaceName) {
+    $chkIface = if ($ifaceName) { $ifaceName } else { $curName }
+    if (-not $state -and $chkIface) {
         try {
-            $n = [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | Where-Object { $_.Name -eq $ifaceName } | Select-Object -First 1
+            $n = [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | Where-Object { $_.Name -eq $chkIface } | Select-Object -First 1
             if ($n -and $n.OperationalStatus -eq [System.Net.NetworkInformation.OperationalStatus]::Up) { $state = 'connected' }
         } catch {}
     }
@@ -287,209 +292,78 @@ function Merge-OptStatus([string[]]$statuses) {
     return 'Not supported'
 }
 
-# Single-transaction Windows INetCfg COM helper: reads or updates all protocol bindings (ms_tcpip6,
-# ms_lltdio, ms_rspndr) in ONE INetCfg::Apply() instead of 3 separate CIM calls (~4.4s vs 15-21s).
-function Ensure-FastNetCfgType() {
-    if (([System.Management.Automation.PSTypeName]'WirelessBridgeNetCfg.Bindings').Type) {
+# Load precompiled scripts\bridge_win_net.dll (~20 ms) or compile atomically once into %LOCALAPPDATA% cache.
+$script:ExpectedHelperVersion = 2
+function Ensure-BridgeWinNetHelper() {
+    if (([System.Management.Automation.PSTypeName]'WirelessBridgeNet.Bindings').Type) {
         return $true
     }
-    $cs = @'
-using System;
-using System.Collections.Generic;
-using System.Runtime.InteropServices;
+    $helperCacheDir = Split-Path $BackupFile -Parent
+    if (-not $helperCacheDir) { $helperCacheDir = $PSScriptRoot }
+    $bundledDll = Join-Path $PSScriptRoot 'bridge_win_net.dll'
+    $csPath = Join-Path $PSScriptRoot 'bridge_win_net.cs'
 
-namespace WirelessBridgeNetCfg {
-    [ComImport, Guid("C0E8AE9F-306E-11D1-AACF-00805FC1270E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    interface INetCfgLock {
-        [PreserveSig] int AcquireWriteLock(uint cmsTimeout, [MarshalAs(UnmanagedType.LPWStr)] string pszwClientDescription, out IntPtr ppszwClientDescription);
-        [PreserveSig] int ReleaseWriteLock();
-        [PreserveSig] int IsWriteLocked(out IntPtr ppszwClientDescription);
-    }
-
-    [ComImport, Guid("C0E8AE96-306E-11D1-AACF-00805FC1270E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    interface INetCfgBindingPath {
-        [PreserveSig] int IsSamePathAs(INetCfgBindingPath pPath);
-        [PreserveSig] int IsSubPathOf(INetCfgBindingPath pPath);
-        [PreserveSig] int IsEnabled();
-        [PreserveSig] int Enable([MarshalAs(UnmanagedType.Bool)] bool fEnable);
-        [PreserveSig] int GetPathToken([MarshalAs(UnmanagedType.LPWStr)] out string ppszwPathToken);
-        [PreserveSig] int GetOwner(out INetCfgComponent ppComponent);
-        [PreserveSig] int GetDepth(out uint pcInterfaces);
-        [PreserveSig] int EnumBindingInterfaces(out IntPtr ppenumInterface);
-    }
-
-    [ComImport, Guid("C0E8AE91-306E-11D1-AACF-00805FC1270E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    interface IEnumNetCfgBindingPath {
-        [PreserveSig] int Next(uint celt, [MarshalAs(UnmanagedType.LPArray, SizeParamIndex = 0), Out] INetCfgBindingPath[] rgelt, out uint pceltFetched);
-        [PreserveSig] int Skip(uint celt);
-        [PreserveSig] int Reset();
-        [PreserveSig] int Clone(out IEnumNetCfgBindingPath ppenum);
-    }
-
-    [ComImport, Guid("C0E8AE9E-306E-11D1-AACF-00805FC1270E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    interface INetCfgComponentBindings {
-        [PreserveSig] int BindTo(INetCfgComponent pnccItem);
-        [PreserveSig] int UnbindFrom(INetCfgComponent pnccItem);
-        [PreserveSig] int SupportsBindingInterface(uint dwFlags, [MarshalAs(UnmanagedType.LPWStr)] string pszwInterfaceName);
-        [PreserveSig] int IsBoundTo(INetCfgComponent pnccItem);
-        [PreserveSig] int IsBindableTo(INetCfgComponent pnccItem);
-        [PreserveSig] int EnumBindingPaths(uint dwFlags, out IEnumNetCfgBindingPath ppIEnum);
-        [PreserveSig] int MoveBefore(INetCfgBindingPath pncbItemSrc, INetCfgBindingPath pncbItemDest);
-        [PreserveSig] int MoveAfter(INetCfgBindingPath pncbItemSrc, INetCfgBindingPath pncbItemDest);
-    }
-
-    [ComImport, Guid("C0E8AE99-306E-11D1-AACF-00805FC1270E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    interface INetCfgComponent {
-        [PreserveSig] int GetDisplayName([MarshalAs(UnmanagedType.LPWStr)] out string ppszwDisplayName);
-        [PreserveSig] int SetDisplayName([MarshalAs(UnmanagedType.LPWStr)] string pszwDisplayName);
-        [PreserveSig] int GetHelpText([MarshalAs(UnmanagedType.LPWStr)] out string ppszwHelpText);
-        [PreserveSig] int GetId([MarshalAs(UnmanagedType.LPWStr)] out string ppszwId);
-        [PreserveSig] int GetCharacteristics(out uint pdwCharacteristics);
-        [PreserveSig] int GetInstanceGuid(out Guid pGuid);
-        [PreserveSig] int GetPnpDevNodeId([MarshalAs(UnmanagedType.LPWStr)] out string ppszwId);
-        [PreserveSig] int GetClassGuid(out Guid pGuid);
-        [PreserveSig] int GetBindName([MarshalAs(UnmanagedType.LPWStr)] out string ppszwBindName);
-        [PreserveSig] int GetDeviceStatus(out uint pulStatus);
-        [PreserveSig] int OpenParamKey(out IntPtr phkey);
-        [PreserveSig] int RaisePropertyUi(IntPtr hwndParent, uint dwFlags, IntPtr punkContext);
-    }
-
-    [ComImport, Guid("C0E8AE92-306E-11D1-AACF-00805FC1270E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    interface IEnumNetCfgComponent {
-        [PreserveSig] int Next(uint celt, [MarshalAs(UnmanagedType.LPArray, SizeParamIndex = 0), Out] INetCfgComponent[] rgelt, out uint pceltFetched);
-        [PreserveSig] int Skip(uint celt);
-        [PreserveSig] int Reset();
-        [PreserveSig] int Clone(out IEnumNetCfgComponent ppenum);
-    }
-
-    [ComImport, Guid("C0E8AE93-306E-11D1-AACF-00805FC1270E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    interface INetCfg {
-        [PreserveSig] int Initialize(IntPtr pvReserved);
-        [PreserveSig] int Uninitialize();
-        [PreserveSig] int Apply();
-        [PreserveSig] int Cancel();
-        [PreserveSig] int EnumComponents(ref Guid pguidClass, out IEnumNetCfgComponent ppenumComponent);
-        [PreserveSig] int FindComponent([MarshalAs(UnmanagedType.LPWStr)] string pszwInfId, out INetCfgComponent pComponent);
-        [PreserveSig] int QueryNetCfgClass(ref Guid pguidClass, ref Guid riid, out IntPtr ppvObject);
-    }
-
-    [ComImport, Guid("5B035261-40F9-11D1-AAEC-00805FC1270E")]
-    class CNetCfg {}
-
-    public static class Bindings {
-        private static INetCfgComponent FindAdapter(INetCfg netCfg, Guid targetGuid) {
-            Guid guidNet = new Guid("4d36e972-e325-11ce-bfc1-08002be10318");
-            IEnumNetCfgComponent enumComp;
-            if (netCfg.EnumComponents(ref guidNet, out enumComp) != 0 || enumComp == null) return null;
-            var arr = new INetCfgComponent[1];
-            uint fetched;
-            while (enumComp.Next(1, arr, out fetched) == 0 && fetched == 1) {
-                Guid g;
-                if (arr[0].GetInstanceGuid(out g) == 0 && g == targetGuid) {
-                    return arr[0];
+    if (Test-Path $bundledDll) {
+        try {
+            Add-Type -Path $bundledDll -ErrorAction Stop
+            if (([System.Management.Automation.PSTypeName]'WirelessBridgeNet.Bindings').Type) {
+                $ver = 0
+                try { $ver = [int][WirelessBridgeNet.DeviceControl]::HelperVersion } catch {}
+                if ($ver -ge $script:ExpectedHelperVersion) {
+                    return $true
                 }
             }
-            return null;
-        }
+        } catch {}
+    }
 
-        public static Dictionary<string, bool> GetBindings(string adapterGuidStr, string[] componentIds) {
-            var res = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
-            Guid targetGuid = new Guid(adapterGuidStr);
-            INetCfg netCfg = (INetCfg)new CNetCfg();
-            if (netCfg.Initialize(IntPtr.Zero) != 0) throw new Exception("INetCfg.Initialize failed");
-            try {
-                INetCfgComponent adapterComp = FindAdapter(netCfg, targetGuid);
-                if (adapterComp == null) throw new Exception("Adapter GUID not found in INetCfg");
-                INetCfgComponentBindings ab = (INetCfgComponentBindings)adapterComp;
-                IEnumNetCfgBindingPath ep;
-                if (ab.EnumBindingPaths(1 /* EBP_ABOVE */, out ep) == 0 && ep != null) {
-                    var pArr = new INetCfgBindingPath[1];
-                    uint fetched;
-                    while (ep.Next(1, pArr, out fetched) == 0 && fetched == 1) {
-                        INetCfgComponent owner;
-                        string ownerId;
-                        if (pArr[0].GetOwner(out owner) == 0 && owner != null && owner.GetId(out ownerId) == 0 && ownerId != null) {
-                            for (int i = 0; i < componentIds.Length; i++) {
-                                if (string.Equals(ownerId, componentIds[i], StringComparison.OrdinalIgnoreCase)) {
-                                    bool en = (pArr[0].IsEnabled() == 0);
-                                    if (!res.ContainsKey(componentIds[i]) || en) res[componentIds[i]] = en;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-            } finally {
-                netCfg.Uninitialize();
-            }
-            return res;
-        }
-
-        public static int SetBindings(string adapterGuidStr, string[] componentIds, bool[] enableStates) {
-            Guid targetGuid = new Guid(adapterGuidStr);
-            INetCfg netCfg = (INetCfg)new CNetCfg();
-            INetCfgLock cfgLock = (INetCfgLock)netCfg;
-            IntPtr lockedBy = IntPtr.Zero;
-            int hr = cfgLock.AcquireWriteLock(5000, "WirelessSerialBridge", out lockedBy);
-            if (lockedBy != IntPtr.Zero) Marshal.FreeCoTaskMem(lockedBy);
-            if (hr != 0) throw new Exception("AcquireWriteLock failed: 0x" + hr.ToString("X"));
-            int changed = 0;
-            try {
-                hr = netCfg.Initialize(IntPtr.Zero);
-                if (hr != 0) throw new Exception("Initialize failed: 0x" + hr.ToString("X"));
+    if (Test-Path $csPath) {
+        try {
+            $sha = [System.Security.Cryptography.SHA256]::Create()
+            $hashHex = ([BitConverter]::ToString($sha.ComputeHash([System.IO.File]::ReadAllBytes($csPath))) -replace '-', '').Substring(0, 8).ToLowerInvariant()
+            $sha.Dispose()
+            $cacheDll = Join-Path $helperCacheDir "bridge_win_net_$hashHex.dll"
+            if (Test-Path $cacheDll) {
                 try {
-                    INetCfgComponent adapterComp = FindAdapter(netCfg, targetGuid);
-                    if (adapterComp == null) throw new Exception("Adapter GUID not found in INetCfg");
-                    INetCfgComponentBindings ab = (INetCfgComponentBindings)adapterComp;
-                    IEnumNetCfgBindingPath ep;
-                    if (ab.EnumBindingPaths(1 /* EBP_ABOVE */, out ep) == 0 && ep != null) {
-                        var pArr = new INetCfgBindingPath[1];
-                        uint fetched;
-                        while (ep.Next(1, pArr, out fetched) == 0 && fetched == 1) {
-                            INetCfgComponent owner;
-                            string ownerId;
-                            if (pArr[0].GetOwner(out owner) == 0 && owner != null && owner.GetId(out ownerId) == 0 && ownerId != null) {
-                                for (int i = 0; i < componentIds.Length; i++) {
-                                    if (string.Equals(ownerId, componentIds[i], StringComparison.OrdinalIgnoreCase)) {
-                                        bool cur = (pArr[0].IsEnabled() == 0);
-                                        if (cur != enableStates[i]) {
-                                            pArr[0].Enable(enableStates[i]);
-                                            changed++;
-                                        }
-                                        break;
-                                    }
-                                }
-                            }
-                        }
+                    Add-Type -Path $cacheDll -ErrorAction Stop
+                    if (([System.Management.Automation.PSTypeName]'WirelessBridgeNet.Bindings').Type) {
+                        return $true
                     }
-                    if (changed > 0) {
-                        hr = netCfg.Apply();
-                        if (hr < 0) throw new Exception("INetCfg.Apply failed: 0x" + hr.ToString("X"));
-                    }
-                } finally {
-                    netCfg.Uninitialize();
+                } catch {
+                    Remove-Item -Path $cacheDll -Force -ErrorAction SilentlyContinue
                 }
-            } finally {
-                cfgLock.ReleaseWriteLock();
             }
-            return changed;
-        }
+            $srcText = Get-Content -Path $csPath -Raw -Encoding UTF8
+            $tmpDll = Join-Path $helperCacheDir ("bridge_win_net_${hashHex}_$PID.tmp.dll")
+            try {
+                Remove-Item -Path $tmpDll -Force -ErrorAction SilentlyContinue
+                Add-Type -TypeDefinition $srcText -Language CSharp -OutputAssembly $tmpDll -OutputType Library -ErrorAction Stop
+                try {
+                    [System.IO.File]::Move($tmpDll, $cacheDll)
+                } catch {
+                    Remove-Item -Path $tmpDll -Force -ErrorAction SilentlyContinue
+                }
+                if (Test-Path $cacheDll) {
+                    Add-Type -Path $cacheDll -ErrorAction Stop
+                } else {
+                    Add-Type -TypeDefinition $srcText -Language CSharp -ErrorAction Stop
+                }
+            } catch {
+                Remove-Item -Path $tmpDll -Force -ErrorAction SilentlyContinue
+                Add-Type -TypeDefinition $srcText -Language CSharp -ErrorAction Stop
+            }
+            if (([System.Management.Automation.PSTypeName]'WirelessBridgeNet.Bindings').Type) {
+                return $true
+            }
+        } catch {}
     }
-}
-'@
-    try {
-        Add-Type -TypeDefinition $cs -Language CSharp -ErrorAction Stop
-        return $true
-    } catch {
-        return $false
-    }
+    return $false
 }
 
 function Get-AdapterBindingsFast([string]$guid, [string]$ifaceName, [string[]]$compIds) {
     $map = @{}
-    if ($guid -and (Ensure-FastNetCfgType)) {
+    if ($guid -and (Ensure-BridgeWinNetHelper)) {
         try {
-            $dict = [WirelessBridgeNetCfg.Bindings]::GetBindings($guid, $compIds)
+            $dict = [WirelessBridgeNet.Bindings]::GetBindings($guid, $compIds)
             foreach ($k in $dict.Keys) { $map[$k] = [bool]$dict[$k] }
             if ($map.Count -gt 0) { return $map }
         } catch {}
@@ -503,9 +377,9 @@ function Get-AdapterBindingsFast([string]$guid, [string]$ifaceName, [string[]]$c
 
 function Set-AdapterBindingsFast([string]$guid, [string]$ifaceName, [string[]]$compIds, [bool[]]$enableStates) {
     if ($compIds.Count -eq 0) { return 0 }
-    if ($guid -and (Ensure-FastNetCfgType)) {
+    if ($guid -and (Ensure-BridgeWinNetHelper)) {
         try {
-            return [int]([WirelessBridgeNetCfg.Bindings]::SetBindings($guid, $compIds, $enableStates))
+            return [int]([WirelessBridgeNet.Bindings]::SetBindings($guid, $compIds, $enableStates))
         } catch {}
     }
     # Fallback to standard NetAdapterBinding cmdlets (touching only bindings that actually differ)
@@ -523,6 +397,133 @@ function Set-AdapterBindingsFast([string]$guid, [string]$ifaceName, [string[]]$c
         $changed++
     }
     return $changed
+}
+
+function Restart-WifiAdapterFast([string]$ifaceName, [string]$desc) {
+    if ($desc -and (Ensure-BridgeWinNetHelper)) {
+        try {
+            $matchedDevs = @([WirelessBridgeNet.DeviceControl]::FindNetDevices('', $desc, $true) | Where-Object {
+                $_.DeviceDesc -eq $desc -or $_.FriendlyName -eq $desc
+            })
+            if ($matchedDevs.Count -eq 1 -and $matchedDevs[0].InstanceId) {
+                if ([WirelessBridgeNet.DeviceControl]::RestartDevice($matchedDevs[0].InstanceId)) {
+                    return
+                }
+            }
+        } catch {}
+    }
+    Restart-NetAdapter -Name $ifaceName -Confirm:$false
+}
+
+function Set-DriverRegValueSafe([string]$rPath, $rItem, [string]$kName, $val, [string]$hintKind = '') {
+    $kind = $hintKind
+    if (-not $kind -and $rItem) {
+        try { $kind = $rItem.GetValueKind($kName).ToString() } catch {}
+    }
+    if (-not $kind -and $rPath) {
+        try {
+            $ndiType = (Get-ItemProperty -Path (Join-Path $rPath "Ndi\params\$kName") -Name 'type' -ErrorAction SilentlyContinue).type
+            if ($ndiType -match '^(dword|int|long)$') { $kind = 'DWord' }
+            elseif ($ndiType) { $kind = 'String' }
+        } catch {}
+    }
+    if ($kind -eq 'DWord') {
+        $intVal = 0
+        if ([int]::TryParse([string]$val, [ref]$intVal)) {
+            Set-ItemProperty -Path $rPath -Name $kName -Value $intVal -Type DWord -ErrorAction SilentlyContinue
+            return
+        }
+    } elseif ($kind -eq 'String' -or $kind -eq 'ExpandString') {
+        Set-ItemProperty -Path $rPath -Name $kName -Value ([string]$val) -Type String -ErrorAction SilentlyContinue
+        return
+    }
+    Set-ItemProperty -Path $rPath -Name $kName -Value $val -ErrorAction SilentlyContinue
+}
+
+function Get-AdvPropsCached([string]$ifaceName, [string]$guid, [string]$regPath, $regProps, $regItem, [string]$cacheFile) {
+    $cacheKey = ''
+    if ($guid -and $regProps) {
+        $drvVer = if ($regProps.DriverVersion) { [string]$regProps.DriverVersion } else { '' }
+        $drvDate = if ($regProps.DriverDate) { [string]$regProps.DriverDate } else { '' }
+        if ($drvVer) { $cacheKey = "v2|$guid|$drvVer|$drvDate" }
+    }
+    if ($cacheKey -and $cacheFile -and (Test-Path $cacheFile)) {
+        try {
+            $cached = Get-Content -Path $cacheFile -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($cached -and ($cached.CacheKey -eq $cacheKey) -and $cached.Properties -and $cached.Properties.Count -gt 0) {
+                $hydrated = New-Object System.Collections.Generic.List[object]
+                foreach ($p in $cached.Properties) {
+                    $kw = [string]$p.RegistryKeyword
+                    $vDisp = @($p.ValidDisplayValues)
+                    $vReg = @($p.ValidRegistryValues)
+                    $curReg = if ($regProps -and $kw -and ($null -ne $regProps.$kw)) {
+                        [string]$regProps.$kw
+                    } elseif ($null -ne $p.DefaultRegValue) {
+                        [string]$p.DefaultRegValue
+                    } else { '' }
+                    $curDisp = ''
+                    if ($curReg -ne '' -and $vReg.Count -gt 0 -and $vDisp.Count -eq $vReg.Count) {
+                        for ($vi = 0; $vi -lt $vReg.Count; $vi++) {
+                            if ([string]$vReg[$vi] -ieq $curReg) {
+                                $curDisp = [string]$vDisp[$vi]
+                                break
+                            }
+                        }
+                    }
+                    $hydrated.Add([PSCustomObject]@{
+                        RegistryKeyword     = $kw
+                        DisplayName         = [string]$p.DisplayName
+                        DisplayValue        = $curDisp
+                        RegistryValue       = @($curReg)
+                        ValidDisplayValues  = $vDisp
+                        ValidRegistryValues = $vReg
+                        ValueKind           = if ($p.ValueKind) { [string]$p.ValueKind } else { '' }
+                    })
+                }
+                if ($hydrated.Count -gt 0) {
+                    Write-Host "  [CACHE] Loaded $($hydrated.Count) driver properties from cache ($drvVer)" -ForegroundColor DarkCyan
+                    return $hydrated.ToArray()
+                }
+            }
+        } catch {}
+    }
+
+    $liveProps = @(Get-NetAdapterAdvancedProperty -Name $ifaceName -ErrorAction SilentlyContinue)
+    if ($cacheKey -and $cacheFile -and $liveProps.Count -gt 0) {
+        try {
+            $slim = @($liveProps | ForEach-Object {
+                $kw = [string]$_.RegistryKeyword
+                $defVal = ''
+                $vKind = ''
+                if ($regItem -and $kw) {
+                    try { $vKind = $regItem.GetValueKind($kw).ToString() } catch {}
+                }
+                if ($regPath -and $kw) {
+                    try {
+                        $np = Get-ItemProperty -Path (Join-Path $regPath "Ndi\params\$kw") -Name 'default','type' -ErrorAction SilentlyContinue
+                        if ($np -and $null -ne $np.default) { $defVal = [string]$np.default }
+                        if (-not $vKind -and $np -and $np.type) {
+                            if ($np.type -match '^(dword|int|long)$') { $vKind = 'DWord' } else { $vKind = 'String' }
+                        }
+                    } catch {}
+                }
+                @{
+                    RegistryKeyword     = $kw
+                    DisplayName         = [string]$_.DisplayName
+                    ValidDisplayValues  = if ($_.ValidDisplayValues) { @($_.ValidDisplayValues | ForEach-Object { [string]$_ }) } else { @() }
+                    ValidRegistryValues = if ($_.ValidRegistryValues) { @($_.ValidRegistryValues | ForEach-Object { [string]$_ }) } else { @() }
+                    DefaultRegValue     = $defVal
+                    ValueKind           = $vKind
+                }
+            })
+            @{
+                CacheKey   = $cacheKey
+                SavedAt    = (Get-Date).ToString('o')
+                Properties = $slim
+            } | ConvertTo-Json -Depth 5 | Set-Content -Path $cacheFile -Encoding UTF8
+        } catch {}
+    }
+    return $liveProps
 }
 
 function Set-NetbiosFast([string]$guid, [string]$desc, [int]$targetOpt, [bool]$willRestartAdapter) {
@@ -560,8 +561,7 @@ function Set-NetbiosFast([string]$guid, [string]$desc, [int]$targetOpt, [bool]$w
     return $changed
 }
 
-# Wait until the restarted Wi-Fi adapter is genuinely re-initialized in WlanSvc (reports a valid
-# State line in `netsh wlan show interfaces` with radio not Off).
+# Wait until the restarted Wi-Fi adapter is genuinely re-initialized in WlanSvc (locale-resilient).
 function Wait-WifiAdapterReady([string]$ifaceName, [int]$maxWaitMs = 8000) {
     $sw = [Diagnostics.Stopwatch]::StartNew()
     while ($sw.ElapsedMilliseconds -lt $maxWaitMs) {
@@ -570,6 +570,10 @@ function Wait-WifiAdapterReady([string]$ifaceName, [int]$maxWaitMs = 8000) {
             if ($lines -match 'State\s*:\s*(disconnected|connected|associating|authenticating|discovering)' -and
                 $lines -notmatch 'Software\s+Off|Hardware\s+Off') {
                 return $true
+            }
+            if ($lines -match 'GUID\s*:' -and $lines -notmatch 'Software\s+Off|Hardware\s+Off') {
+                $nicNow = [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | Where-Object { $_.Name -eq $ifaceName } | Select-Object -First 1
+                if ($nicNow) { return $true }
             }
         } catch {}
         Start-Sleep -Milliseconds 200
@@ -799,8 +803,8 @@ if ($Mode -eq 'Reconnect') {
 }
 
 if ($Mode -eq 'Apply') {
-    $pcHotspotActive = $false
-    if (Test-Path $hotspotStateFile) {
+    $pcHotspotActive = [bool]$HotspotHostMode
+    if (-not $pcHotspotActive -and (Test-Path $hotspotStateFile)) {
         try {
             $hsState = Get-Content $hotspotStateFile -Raw | ConvertFrom-Json
             if ($hsState -and $hsState.Active -eq $true) { $pcHotspotActive = $true }
@@ -919,18 +923,15 @@ if ($Mode -eq 'Apply') {
                 $wfdPowerSnap[$wp.Name] = $wp.Value
             }
         } else {
-            $wfdAdapters = @(Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceDescription -match 'Wi-Fi Direct Virtual Adapter' })
-            if ($wfdAdapters.Count -gt 0) {
-                $wfdGuids = @($wfdAdapters | ForEach-Object { $_.InterfaceGuid })
-                Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}' -ErrorAction SilentlyContinue | ForEach-Object {
-                    try {
-                        $pObj = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue
-                        if ($pObj -and ($wfdGuids -contains $pObj.NetCfgInstanceId)) {
-                            $hasPnp = ($null -ne $pObj.PnPCapabilities)
-                            $wfdPowerSnap[$_.PSPath] = @{ Exists = $hasPnp; Value = $(if ($hasPnp) { [int]$pObj.PnPCapabilities } else { $null }) }
-                        }
-                    } catch {}
-                }
+            Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}' -ErrorAction SilentlyContinue | ForEach-Object {
+                try {
+                    $pObj = Get-ItemProperty $_.PSPath -Name 'MatchingDeviceId','DriverDesc','PnPCapabilities' -ErrorAction SilentlyContinue
+                    $isWfd = $pObj -and (($pObj.MatchingDeviceId -match 'vwifimp_wfd') -or ($pObj.DriverDesc -match 'Wi-Fi Direct Virtual Adapter'))
+                    if ($isWfd) {
+                        $hasPnp = ($null -ne $pObj.PnPCapabilities)
+                        $wfdPowerSnap[$_.PSPath] = @{ Exists = $hasPnp; Value = $(if ($hasPnp) { [int]$pObj.PnPCapabilities } else { $null }) }
+                    }
+                } catch {}
             }
         }
 
@@ -971,14 +972,32 @@ if ($Mode -eq 'Apply') {
         Write-Host "  [PROTECT] Wi-Fi Direct Virtual Adapters kept active for PC Mobile Hotspot" -ForegroundColor Cyan
         Set-OptResult 'wifi_direct' 'Protected (Hotspot)'
     } elseif (Test-OptEnabled 'wifi_direct') {
-        $wfdAll = @(Get-PnpDevice -Class Net -ErrorAction SilentlyContinue | Where-Object { $_.FriendlyName -match 'Wi-Fi Direct Virtual Adapter' })
+        $wfdAll = @()
+        $usedFastWfd = $false
+        if (Ensure-BridgeWinNetHelper) {
+            try {
+                $wfdAll = @([WirelessBridgeNet.DeviceControl]::FindNetDevices('vwifimp_wfd', 'Wi-Fi Direct Virtual Adapter', $true))
+                $usedFastWfd = $true
+            } catch {}
+        }
+        if (-not $usedFastWfd) {
+            $wfdAll = @(Get-PnpDevice -Class Net -ErrorAction SilentlyContinue | Where-Object {
+                (($_.HardwareID -join ',') -match 'vwifimp_wfd') -or ($_.FriendlyName -match 'Wi-Fi Direct Virtual Adapter')
+            })
+        }
         if ($wfdAll.Count -eq 0) {
             Set-OptResult 'wifi_direct' 'Not supported'
         } else {
-            $wfdOk = @($wfdAll | Where-Object { $_.Status -eq 'OK' })
+            $wfdOk = if ($usedFastWfd) { @($wfdAll | Where-Object { $_.IsOk }) } else { @($wfdAll | Where-Object { $_.Status -eq 'OK' }) }
             if ($wfdOk.Count -gt 0) {
                 Step "Disable Microsoft Wi-Fi Direct Virtual Adapters (stops 100ms P2P social-channel scans)" {
-                    $wfdOk | ForEach-Object { Disable-PnpDevice -InstanceId $_.InstanceId -Confirm:$false -ErrorAction SilentlyContinue }
+                    foreach ($wDev in $wfdOk) {
+                        if ($usedFastWfd) {
+                            [WirelessBridgeNet.DeviceControl]::SetDeviceState($wDev.InstanceId, $false) | Out-Null
+                        } else {
+                            Disable-PnpDevice -InstanceId $wDev.InstanceId -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
+                        }
+                    }
                 }
                 Set-OptResult 'wifi_direct' 'Applied'
             } else {
@@ -1039,10 +1058,11 @@ if ($Mode -eq 'Apply') {
 
     Write-Host "`n[Phase 2/5] Locking Hardware Driver Properties (Multi-Vendor Low-Latency Profile)..." -ForegroundColor White
     $needsAdapterRestart = $false
-    $advProps = Get-NetAdapterAdvancedProperty -Name $iface -ErrorAction SilentlyContinue
-
     $regPath = if ($driverRegKey) { $driverRegKey.PSPath } else { $null }
+    $regItem = if ($regPath) { Get-Item $regPath -ErrorAction SilentlyContinue } else { $null }
     $regProps = if ($regPath) { Get-ItemProperty $regPath -ErrorAction SilentlyContinue } else { $null }
+    $driverPropCacheFile = Join-Path (Split-Path $BackupFile -Parent) 'driver_prop_cache.json'
+    $advProps = Get-AdvPropsCached $iface $targetGuid $regPath $regProps $regItem $driverPropCacheFile
 
     function Set-GenericAdvProp([string]$keywordPattern, [string]$displayPattern, [string[]]$preferredDisplayVals, [string[]]$preferredRegVals) {
         # Match exact RegistryKeyword FIRST before falling back to DisplayName so e.g.
@@ -1056,6 +1076,7 @@ if ($Mode -eq 'Apply') {
         }
         if (-not $prop) { return 'Not supported' }
 
+        $hintKind = if ($prop.PSObject.Properties['ValueKind']) { [string]$prop.ValueKind } else { '' }
         foreach ($dv in $preferredDisplayVals) {
             $matchVal = $prop.ValidDisplayValues | Where-Object { $_ -match $dv } | Select-Object -First 1
             if ($matchVal) {
@@ -1066,7 +1087,7 @@ if ($Mode -eq 'Apply') {
                         $idx = [Array]::IndexOf($prop.ValidDisplayValues, $matchVal)
                         if ($idx -ge 0) {
                             $mappedReg = [string]$prop.ValidRegistryValues[$idx]
-                            Set-ItemProperty -Path $regPath -Name $prop.RegistryKeyword -Value $mappedReg -ErrorAction SilentlyContinue
+                            Set-DriverRegValueSafe $regPath $regItem $prop.RegistryKeyword $mappedReg $hintKind
                             $wroteDirect = $true
                         }
                     }
@@ -1083,9 +1104,9 @@ if ($Mode -eq 'Apply') {
         foreach ($rv in $preferredRegVals) {
             if ($prop.ValidRegistryValues -contains $rv) {
                 $status = 'Already set'
-                if (($prop.RegistryValue -join '') -ne $rv) {
+                if (($prop.RegistryValue -join '') -ine $rv) {
                     if ($regPath) {
-                        Set-ItemProperty -Path $regPath -Name $prop.RegistryKeyword -Value $rv -ErrorAction SilentlyContinue
+                        Set-DriverRegValueSafe $regPath $regItem $prop.RegistryKeyword $rv $hintKind
                     } else {
                         Set-NetAdapterAdvancedProperty -Name $iface -RegistryKeyword $prop.RegistryKeyword -RegistryValue $rv -NoRestart -ErrorAction SilentlyContinue
                     }
@@ -1254,7 +1275,7 @@ if ($Mode -eq 'Apply') {
                     $kName = $kv.Key
                     if ($null -ne $regProps.$kName) {
                         if ([string]$regProps.$kName -ne [string]$kv.Value) {
-                            Set-ItemProperty -Path $regPath -Name $kName -Value $kv.Value -ErrorAction SilentlyContinue
+                            Set-DriverRegValueSafe $regPath $regItem $kName $kv.Value
                             $script:needsAdapterRestart = $true
                             $stList.Add('Applied')
                         } else {
@@ -1304,17 +1325,14 @@ if ($Mode -eq 'Apply') {
             }
             # Also disable AllowComputerToTurnOffDevice (PnPCapabilities=24) on Wi-Fi Direct virtual Hotspot adapters
             try {
-                $wfdAds = @(Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceDescription -match 'Wi-Fi Direct Virtual Adapter' })
-                if ($wfdAds.Count -gt 0) {
-                    $wfdGuids = @($wfdAds | ForEach-Object { $_.InterfaceGuid })
-                    Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}' -ErrorAction SilentlyContinue | ForEach-Object {
-                        try {
-                            $pObj = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue
-                            if ($pObj -and ($wfdGuids -contains $pObj.NetCfgInstanceId) -and ($pObj.PnPCapabilities -ne 24)) {
-                                Set-ItemProperty -Path $_.PSPath -Name 'PnPCapabilities' -Value 24 -Type DWord -ErrorAction SilentlyContinue
-                            }
-                        } catch {}
-                    }
+                Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}' -ErrorAction SilentlyContinue | ForEach-Object {
+                    try {
+                        $pObj = Get-ItemProperty $_.PSPath -Name 'MatchingDeviceId','DriverDesc','PnPCapabilities' -ErrorAction SilentlyContinue
+                        $isWfd = $pObj -and (($pObj.MatchingDeviceId -match 'vwifimp_wfd') -or ($pObj.DriverDesc -match 'Wi-Fi Direct Virtual Adapter'))
+                        if ($isWfd -and ($pObj.PnPCapabilities -ne 24)) {
+                            Set-ItemProperty -Path $_.PSPath -Name 'PnPCapabilities' -Value 24 -Type DWord -ErrorAction SilentlyContinue
+                        }
+                    } catch {}
                 }
             } catch {}
         }
@@ -1378,7 +1396,7 @@ if ($Mode -eq 'Apply') {
 
     if ($needsAdapterRestart) {
         Step "Restarting '$iface' adapter to apply modified hardware driver parameters" {
-            Restart-NetAdapter -Name $iface -Confirm:$false
+            Restart-WifiAdapterFast $iface $driverDesc
             Wait-WifiAdapterReady $iface 8000 | Out-Null
             if (-not $pcHotspotActive) { Start-Sleep -Milliseconds 350 }
         }
@@ -1427,18 +1445,54 @@ if ($Mode -eq 'Apply') {
         }
     }
 
+    $adapterModifiedFlag = [bool]$needsAdapterRestart -or ($existingBackup -and $existingBackup.Active -and [bool]$existingBackup.AdapterModified)
+
     if ($pcHotspotActive) {
+        # Persist DisabledOptions & OptionResults BEFORE invoking pc_hotspot_mode.ps1 so Order A
+        # respects wlan_autoconfig_lock / power_plan_aspm disabled options immediately.
+        if (Test-Path $BackupFile) {
+            try {
+                $preSaved = Get-Content $BackupFile -Raw | ConvertFrom-Json
+                $preSaved | Add-Member -NotePropertyName 'OptionResults' -NotePropertyValue $optResults -Force
+                $preSaved | Add-Member -NotePropertyName 'DisabledOptions' -NotePropertyValue @($disabledSet.Keys) -Force
+                $preSaved | Add-Member -NotePropertyName 'AdapterModified' -NotePropertyValue $adapterModifiedFlag -Force
+                $preSaved | ConvertTo-Json -Depth 6 | Set-Content -Path $BackupFile -Encoding UTF8
+            } catch {}
+        }
+
+        $hsRestartOk = $true
         if (-not $SkipHotspotRestart -and (Test-Path $hotspotScriptFile)) {
-            Step "Waiting for '$iface' radio and re-enabling PC Mobile Hotspot" {
-                Wait-WifiRadioReady 10000 2000 | Out-Null
-                & $hotspotScriptFile -Enable -StateFile $hotspotStateFile -WifiBackupFile $BackupFile | ForEach-Object {
-                    if ($_ -notmatch '^FINAL_STATE:') { Write-Host "  [Hotspot] $_" }
-                }
+            Write-Host "  [WAIT] Waiting for '$iface' radio and re-enabling PC Mobile Hotspot..." -ForegroundColor Cyan
+            Wait-WifiRadioReady 10000 1500 | Out-Null
+            & $hotspotScriptFile -Enable -StateFile $hotspotStateFile -WifiBackupFile $BackupFile | ForEach-Object {
+                if ($_ -notmatch '^FINAL_STATE:') { Write-Host "  [Hotspot] $_" }
             }
+            if ($LASTEXITCODE -ne 0) {
+                $hsRestartOk = $false
+                Write-Host "[ERROR] Re-enabling PC Mobile Hotspot failed (exit $LASTEXITCODE); leaving autoconfig=yes." -ForegroundColor Red
+            }
+        } elseif ($HotspotHostMode -and $SkipHotspotRestart -and $needsAdapterRestart) {
+            # Single-pass PC Host activation: wait for RmSvc/icssvc/WFD to finish registering the
+            # restarted Wi-Fi radio so pc_hotspot_mode.ps1's StartTetheringAsync succeeds on try #1
+            # instead of timing out for 25-50 s on an unready adapter.
+            Write-Host "  [WAIT] Settling '$iface' radio & Wi-Fi Direct stack before PC Hotspot start..." -ForegroundColor Cyan
+            Wait-WifiRadioReady 10000 1500 | Out-Null
         }
         # Now that PC Mobile Hotspot is already UP, lock autoconfig=no on the STA interface
         # to eliminate 60-second Windows WlanSvc background scans (verified safe while Hotspot runs).
-        if (Test-OptEnabled 'wlan_autoconfig_lock') {
+        # Note: in single-pass -HotspotHostMode -SkipHotspotRestart, pc_hotspot_mode.ps1 starts Hotspot
+        # right after this script and applies the post-Hotspot autoconfig=no lock once StartTetheringAsync succeeds.
+        if (-not $hsRestartOk) {
+            netsh wlan set autoconfig enabled=yes interface="$iface" | Out-Null
+            Set-OptResult 'wlan_autoconfig_lock' 'Skipped (Hotspot failed)'
+        } elseif ($HotspotHostMode -and $SkipHotspotRestart) {
+            if (Test-OptEnabled 'wlan_autoconfig_lock') {
+                Write-Host "  [DEFER] Leaving autoconfig=yes until PC Mobile Hotspot starts (single-pass mode)" -ForegroundColor Cyan
+                Set-OptResult 'wlan_autoconfig_lock' 'Pending (Hotspot)'
+            } else {
+                Set-OptResult 'wlan_autoconfig_lock' 'Skipped (OFF)'
+            }
+        } elseif (Test-OptEnabled 'wlan_autoconfig_lock') {
             Step "Lock '$iface' background scanning post-Hotspot (netsh wlan set autoconfig enabled=no)" {
                 netsh wlan set autoconfig enabled=no interface="$iface" | Out-Null
             }
@@ -1446,6 +1500,19 @@ if ($Mode -eq 'Apply') {
         } else {
             Write-Host "  [SKIP] Lock WLAN AutoConfig background scans (disabled by user)" -ForegroundColor DarkGray
             Set-OptResult 'wlan_autoconfig_lock' 'Skipped (OFF)'
+        }
+        if (-not $hsRestartOk) {
+            if (Test-Path $BackupFile) {
+                try {
+                    $savedObj = Get-Content $BackupFile -Raw | ConvertFrom-Json
+                    $savedObj | Add-Member -NotePropertyName 'OptionResults' -NotePropertyValue $optResults -Force
+                    $savedObj | Add-Member -NotePropertyName 'DisabledOptions' -NotePropertyValue @($disabledSet.Keys) -Force
+                    $savedObj | Add-Member -NotePropertyName 'AdapterModified' -NotePropertyValue $adapterModifiedFlag -Force
+                    $savedObj | ConvertTo-Json -Depth 6 | Set-Content -Path $BackupFile -Encoding UTF8
+                } catch {}
+            }
+            Write-Host "FINAL_STATE: ACTIVE" -ForegroundColor Yellow
+            exit 1
         }
     } elseif (Test-OptEnabled 'wlan_autoconfig_lock') {
         Step "Lock '$iface' onto '$targetSsid' (netsh wlan set autoconfig enabled=no)" {
@@ -1462,7 +1529,7 @@ if ($Mode -eq 'Apply') {
             $savedObj = Get-Content $BackupFile -Raw | ConvertFrom-Json
             $savedObj | Add-Member -NotePropertyName 'OptionResults' -NotePropertyValue $optResults -Force
             $savedObj | Add-Member -NotePropertyName 'DisabledOptions' -NotePropertyValue @($disabledSet.Keys) -Force
-            $savedObj | Add-Member -NotePropertyName 'AdapterModified' -NotePropertyValue ([bool]$needsAdapterRestart) -Force
+            $savedObj | Add-Member -NotePropertyName 'AdapterModified' -NotePropertyValue $adapterModifiedFlag -Force
             $savedObj | ConvertTo-Json -Depth 6 | Set-Content -Path $BackupFile -Encoding UTF8
         } catch {}
     }
@@ -1560,7 +1627,7 @@ else {
 
         if ($willRestartOnRevert) {
             Step "Restart '$iface' adapter to restore normal Dual-Band operation" {
-                Restart-NetAdapter -Name $iface -Confirm:$false
+                Restart-WifiAdapterFast $iface $driverDesc
             }
         }
     } else {
@@ -1594,9 +1661,26 @@ else {
     } else { '' }
     if ($wfdBackupStatus -notin @('Protected (Hotspot)', 'Skipped (OFF)', 'Already set', 'Not supported')) {
         Step "Re-enable Microsoft Wi-Fi Direct Virtual Adapters" {
-            Get-PnpDevice -Class Net -FriendlyName '*Wi-Fi Direct Virtual Adapter*' -PresentOnly -ErrorAction SilentlyContinue |
-                Where-Object { $_.Status -ne 'OK' } |
-                ForEach-Object { Enable-PnpDevice -InstanceId $_.InstanceId -Confirm:$false -ErrorAction SilentlyContinue }
+            if ($willRestartOnRevert) {
+                Wait-WifiAdapterReady $iface 5000 | Out-Null
+            }
+            $reEnabledFast = $false
+            if (Ensure-BridgeWinNetHelper) {
+                try {
+                    $wfdRevDevs = [WirelessBridgeNet.DeviceControl]::FindNetDevices('vwifimp_wfd', 'Wi-Fi Direct Virtual Adapter', $false)
+                    foreach ($wDev in $wfdRevDevs) {
+                        if (-not $wDev.IsOk) {
+                            [WirelessBridgeNet.DeviceControl]::SetDeviceState($wDev.InstanceId, $true) | Out-Null
+                        }
+                    }
+                    $reEnabledFast = $true
+                } catch {}
+            }
+            if (-not $reEnabledFast) {
+                Get-PnpDevice -Class Net -ErrorAction SilentlyContinue | Where-Object {
+                    (($_.HardwareID -join ',') -match 'vwifimp_wfd' -or $_.FriendlyName -match 'Wi-Fi Direct Virtual Adapter') -and $_.Status -ne 'OK'
+                } | ForEach-Object { Enable-PnpDevice -InstanceId $_.InstanceId -Confirm:$false -ErrorAction SilentlyContinue }
+            }
         }
     }
 

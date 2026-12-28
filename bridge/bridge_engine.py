@@ -341,6 +341,15 @@ class BridgeEngine:
             return snap
         return [e for e in snap if e['t'] >= since_t]
 
+    @property
+    def running(self) -> bool:
+        """Return True while the bridge supervisor is active (started and not stopped)."""
+        return bool(
+            (self._main_thread_ref is not None)
+            and (not self._is_stopped)
+            and (not self.shutdown_event.is_set())
+        )
+
     def start(self):
         """Start the bridge in a background supervisor thread."""
         with self._stop_lock:

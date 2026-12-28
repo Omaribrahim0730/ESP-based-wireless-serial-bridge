@@ -29,6 +29,16 @@ from core.data_capture import (
     normalize_capture_format,
     generate_capture_path,
 )
+from core.network_controller import (
+    NetworkController,
+    DEFAULT_STA_PRESET,
+    DEFAULT_AP_PRESET,
+    VALID_STA_PRESET_RATES,
+    VALID_AP_PRESET_RATES,
+    VALID_POWER_CODES,
+    sanitize_rf_preset,
+    validate_wifi_credential,
+)
 from config import LOW_LATENCY_WIFI_OPTIONS
 from bridge_engine import BridgeEngine
 from gui.theme import (
@@ -59,6 +69,7 @@ from gui.theme import (
     FONT_MONO,
     FONT_MONO_BOLD,
     make_styled_button,
+    attach_tooltip,
     enable_windows_dpi_awareness,
     get_dpi_scale,
     scale_px,
@@ -467,7 +478,7 @@ class TuningBridgeApp:
         self.root.protocol("WM_DELETE_WINDOW", self.on_exit)
 
         self.logger.info(
-            f"Wireless UART Bridge v{APP_VERSION} (ULL-RUDP Edition) started. Press 'Connect to COM' to initialize ports.",
+            f"Wireless UART Bridge v{APP_VERSION} (ULL-RUDP Edition) started. Press 'START BRIDGE' to initialize COM and connect.",
             extra={"category": log_helpers.SYS}
         )
 
@@ -521,8 +532,10 @@ class TuningBridgeApp:
         self.engine = None
         self.created_cng = False
         self.mapped_port = None
+        self.mapped_port_display = None
         self.use_com0com = True
         self.connected_to_com = False
+        self._bridge_starting = False
         self.wifi_tuning_active = False
         self.wifi_tuning_busy = False
         self._wifi_scan_unlocked = False
@@ -538,6 +551,18 @@ class TuningBridgeApp:
         self.pc_hotspot_ssid_var = tk.StringVar(value="")
         self.pc_hotspot_pass_var = tk.StringVar(value="")
         self._pc_hotspot_custom_saved = False
+        self._mode_switch_busy = False
+        self._network_controller = None
+        self.net_mode_var = tk.StringVar(value="softap")
+        self.mode_switch_status_var = tk.StringVar(value="")
+        self.mode_switch_auto_esp_var = tk.BooleanVar(value=True)
+        self.mode_switch_enable_ll_var = tk.BooleanVar(value=True)
+        self.sta_preset_phy_var = tk.StringVar(value=DEFAULT_STA_PRESET["phy"])
+        self.sta_preset_rate_var = tk.StringVar(value=DEFAULT_STA_PRESET["rate"])
+        self.sta_preset_power_var = tk.StringVar(value=DEFAULT_STA_PRESET["power"])
+        self.ap_preset_phy_var = tk.StringVar(value=DEFAULT_AP_PRESET["phy"])
+        self.ap_preset_rate_var = tk.StringVar(value=DEFAULT_AP_PRESET["rate"])
+        self.ap_preset_power_var = tk.StringVar(value=DEFAULT_AP_PRESET["power"])
         self.vcc_monitor_enabled = False
         self.vcc_monitor_busy = False
         self._ncsi_responder = None
@@ -705,6 +730,34 @@ class TuningBridgeApp:
                 self.capture_auto_start_var.set(bool(data["capture_auto_start"]))
             if "capture_include_ascii" in data:
                 self.capture_include_ascii_var.set(bool(data["capture_include_ascii"]))
+            if data.get("selected_net_mode") in ("softap", "hotspot"):
+                self.net_mode_var.set(data["selected_net_mode"])
+            if "mode_switch_auto_esp" in data:
+                self.mode_switch_auto_esp_var.set(bool(data["mode_switch_auto_esp"]))
+            # Hotspot mode always includes Low-Latency Wi-Fi
+            self.mode_switch_enable_ll_var.set(True)
+            sta_p = sanitize_rf_preset(
+                {
+                    "phy": data.get("sta_preset_phy", DEFAULT_STA_PRESET["phy"]),
+                    "rate": data.get("sta_preset_rate", DEFAULT_STA_PRESET["rate"]),
+                    "power": data.get("sta_preset_power", DEFAULT_STA_PRESET["power"]),
+                },
+                for_mode="STA",
+            )
+            self.sta_preset_phy_var.set(sta_p["phy"])
+            self.sta_preset_rate_var.set(sta_p["rate"])
+            self.sta_preset_power_var.set(sta_p["power"])
+            ap_p = sanitize_rf_preset(
+                {
+                    "phy": data.get("ap_preset_phy", DEFAULT_AP_PRESET["phy"]),
+                    "rate": data.get("ap_preset_rate", DEFAULT_AP_PRESET["rate"]),
+                    "power": data.get("ap_preset_power", DEFAULT_AP_PRESET["power"]),
+                },
+                for_mode="AP",
+            )
+            self.ap_preset_phy_var.set(ap_p["phy"])
+            self.ap_preset_rate_var.set(ap_p["rate"])
+            self.ap_preset_power_var.set(ap_p["power"])
         except Exception:
             pass
 
@@ -747,6 +800,15 @@ class TuningBridgeApp:
                 "capture_format": normalize_capture_format(self.capture_format_var.get()),
                 "capture_auto_start": bool(self.capture_auto_start_var.get()),
                 "capture_include_ascii": bool(self.capture_include_ascii_var.get()),
+                "selected_net_mode": self.net_mode_var.get() if self.net_mode_var.get() in ("softap", "hotspot") else "softap",
+                "mode_switch_auto_esp": bool(self.mode_switch_auto_esp_var.get()),
+                "mode_switch_enable_ll": True,
+                "sta_preset_phy": self.sta_preset_phy_var.get(),
+                "sta_preset_rate": self.sta_preset_rate_var.get(),
+                "sta_preset_power": self.sta_preset_power_var.get(),
+                "ap_preset_phy": self.ap_preset_phy_var.get(),
+                "ap_preset_rate": self.ap_preset_rate_var.get(),
+                "ap_preset_power": self.ap_preset_power_var.get(),
             }
             with open(self._settings_file, "w", encoding="utf-8") as f:
                 json.dump(payload, f, indent=2)
@@ -920,6 +982,13 @@ class TuningBridgeApp:
             variable=self.strict_mode_var,
             command=self.on_strict_mode_toggled,
         )
+        self.quick_actions_menu.add_separator()
+        # Group 4 — PC Host ESP Discovery Helper
+        self.quick_actions_menu.add_command(
+            label="Find & Connect ESP (PC Host)",
+            command=self.find_esp_on_hotspot_action,
+        )
+        self._qa_find_esp_hotspot_idx = self.quick_actions_menu.index("end")
         self._rebuild_live_rate_submenu()
 
         self.quick_actions_btn = self._make_btn(
@@ -930,34 +999,60 @@ class TuningBridgeApp:
         center_frame = tk.Frame(bottom_card, bg=BG_CARD)
         center_frame.pack(side='left', expand=True)
 
-        self.connect_btn = self._make_btn(center_frame, "Connect to COM", self.connect_to_com, kind="primary", padx=14, pady=4)
-        self.connect_btn.pack(side='left', padx=5)
-
-        self.btn = self._make_btn(center_frame, "START BRIDGE", self.toggle, kind="success", padx=16, pady=4)
+        self.btn = self._make_btn(center_frame, "START BRIDGE", self.toggle, kind="success", padx=18, pady=4)
         self.btn.pack(side='left', padx=5)
 
         right_frame = tk.Frame(bottom_card, bg=BG_CARD)
         right_frame.pack(side='right')
 
-        self.wifi_tuning_btn = self._make_btn(
+        # Unified Network Mode Control: dark-slate [ ESP Host | PC Host ] pill switch + Activate/Deactivate button
+        self.net_mode_action_btn = self._make_btn(
             right_frame,
-            "Low-Latency Wi-Fi: OFF",
-            self.toggle_wifi_tuning_mode,
+            "Activate",
+            self.toggle_selected_net_mode,
             kind="dark",
-            padx=10,
+            padx=12,
             pady=4,
         )
-        self.wifi_tuning_btn.pack(side='right')
+        self.net_mode_action_btn.pack(side='right')
 
-        self.pc_hotspot_btn = self._make_btn(
-            right_frame,
-            "PC Hotspot: OFF",
-            self.toggle_pc_hotspot,
-            kind="dark",
-            padx=10,
-            pady=4,
+        self.net_mode_switch_frame = tk.Frame(right_frame, bg="#1e293b", bd=0, relief="flat", padx=2, pady=2)
+        self.net_mode_switch_frame.pack(side='right', padx=(0, 6))
+
+        self.mode_switch_wifi_btn = tk.Button(
+            self.net_mode_switch_frame,
+            text="ESP Host",
+            command=lambda: self.select_net_mode("softap"),
+            font=FONT_SMALL_BOLD,
+            relief="flat",
+            bd=0,
+            padx=scale_px(9, s),
+            pady=scale_px(3, s),
+            cursor="hand2",
         )
-        self.pc_hotspot_btn.pack(side='right', padx=(0, 6))
+        self.mode_switch_wifi_btn.pack(side='left')
+
+        self.mode_switch_hotspot_btn = tk.Button(
+            self.net_mode_switch_frame,
+            text="PC Host",
+            command=lambda: self.select_net_mode("hotspot"),
+            font=FONT_SMALL_BOLD,
+            relief="flat",
+            bd=0,
+            padx=scale_px(9, s),
+            pady=scale_px(3, s),
+            cursor="hand2",
+        )
+        self.mode_switch_hotspot_btn.pack(side='left', padx=(2, 0))
+        attach_tooltip(
+            self.mode_switch_wifi_btn,
+            "ESP Host: ESP creates the Wi-Fi network (auto-configures ESP to AP mode & connects laptop)",
+        )
+        attach_tooltip(
+            self.mode_switch_hotspot_btn,
+            "PC Host: PC creates a 2.4 GHz Hotspot (auto-configures ESP to Station mode & finds its IP)",
+        )
+        self._update_net_mode_controls_ui()
 
     def _safe_ui(self, fn, delay_ms: int = 0):
         """Enqueue a UI callback for execution on the Tk main thread without touching Tcl from worker threads."""
@@ -1197,45 +1292,133 @@ class TuningBridgeApp:
             return
         self.set_wifi_tuning_mode(True, reapply=True)
 
-    def _update_wifi_tuning_btn_ui(self):
-        if hasattr(self, 'wifi_tuning_btn') and self.wifi_tuning_btn:
-            if self.wifi_tuning_busy or getattr(self, '_wifi_reconnect_busy', False):
-                busy_lbl = "Low-Latency Wi-Fi: Reconnecting..." if getattr(self, '_wifi_reconnect_busy', False) else "Low-Latency Wi-Fi: Working..."
-                self.wifi_tuning_btn.config(
+    def get_active_net_mode(self) -> str:
+        """Return currently active network mode: 'hotspot', 'softap', or '' (normal Wi-Fi)."""
+        if self.pc_hotspot_active:
+            return "hotspot"
+        if self.wifi_tuning_active:
+            return "softap"
+        return ""
+
+    def select_net_mode(self, mode: str):
+        """Toggle the bottom-bar mode switch between 'softap' (Low-Latency Wi-Fi) and 'hotspot' (PC Hotspot + LL)."""
+        if mode not in ("softap", "hotspot"):
+            return
+        if self._mode_switch_busy or self.pc_hotspot_busy or self.wifi_tuning_busy or getattr(self, '_wifi_reconnect_busy', False):
+            return
+        if self.net_mode_var.get() != mode:
+            self.net_mode_var.set(mode)
+            self.save_gui_settings()
+        self._update_net_mode_controls_ui()
+
+    def _update_net_mode_controls_ui(self):
+        """Synchronize the dark-slate [ESP Host | PC Host] pill switch and Activate/Deactivate button."""
+        selected = self.net_mode_var.get() if self.net_mode_var.get() in ("softap", "hotspot") else "softap"
+        active = self.get_active_net_mode()
+        busy = bool(
+            self._mode_switch_busy
+            or self.pc_hotspot_busy
+            or self.wifi_tuning_busy
+            or getattr(self, '_wifi_reconnect_busy', False)
+        )
+        sw_state = 'disabled' if busy else 'normal'
+        unselected_bg = "#334155"
+        unselected_hover = "#475569"
+        unselected_fg = "#cbd5e1"
+        active_dot_fg = "#5eead4"
+
+        if hasattr(self, 'mode_switch_wifi_btn') and self.mode_switch_wifi_btn:
+            wifi_sel = (selected == "softap")
+            wifi_act = (active == "softap")
+            wifi_lbl = "\u25cf ESP Host" if wifi_act else "ESP Host"
+            if wifi_sel and wifi_act:
+                wifi_bg, wifi_abg, wifi_fg = ACCENT_TEAL, ACCENT_TEAL_ACTIVE, "white"
+            elif wifi_sel:
+                wifi_bg, wifi_abg, wifi_fg = ACCENT_BLUE, ACCENT_BLUE_ACTIVE, "white"
+            else:
+                wifi_bg, wifi_abg = unselected_bg, unselected_hover
+                wifi_fg = active_dot_fg if wifi_act else unselected_fg
+            self.mode_switch_wifi_btn.config(
+                text=wifi_lbl,
+                bg=wifi_bg,
+                activebackground=wifi_abg,
+                fg=wifi_fg,
+                activeforeground=wifi_fg,
+                disabledforeground=wifi_fg,
+                state=sw_state,
+            )
+        if hasattr(self, 'mode_switch_hotspot_btn') and self.mode_switch_hotspot_btn:
+            hs_sel = (selected == "hotspot")
+            hs_act = (active == "hotspot")
+            hs_lbl = "\u25cf PC Host" if hs_act else "PC Host"
+            if hs_sel and hs_act:
+                hs_bg, hs_abg, hs_fg = ACCENT_TEAL, ACCENT_TEAL_ACTIVE, "white"
+            elif hs_sel:
+                hs_bg, hs_abg, hs_fg = ACCENT_BLUE, ACCENT_BLUE_ACTIVE, "white"
+            else:
+                hs_bg, hs_abg = unselected_bg, unselected_hover
+                hs_fg = active_dot_fg if hs_act else unselected_fg
+            self.mode_switch_hotspot_btn.config(
+                text=hs_lbl,
+                bg=hs_bg,
+                activebackground=hs_abg,
+                fg=hs_fg,
+                activeforeground=hs_fg,
+                disabledforeground=hs_fg,
+                state=sw_state,
+            )
+
+        if hasattr(self, 'net_mode_action_btn') and self.net_mode_action_btn:
+            if busy:
+                busy_lbl = "Reconnecting..." if getattr(self, '_wifi_reconnect_busy', False) else "Working..."
+                self.net_mode_action_btn.config(
                     text=busy_lbl,
                     bg=ACCENT_AMBER,
                     activebackground=ACCENT_AMBER_ACTIVE,
                     fg="white",
-                    state='disabled'
+                    state='disabled',
                 )
-            elif self.wifi_tuning_active and getattr(self, '_wifi_scan_unlocked', False):
+            elif active == "softap" and selected == "softap" and getattr(self, '_wifi_scan_unlocked', False):
                 rem = max(0, int(getattr(self, '_wifi_scan_unlock_remaining', 0)))
-                self.wifi_tuning_btn.config(
-                    text=f"Low-Latency Wi-Fi: Scan ({rem}s)",
+                self.net_mode_action_btn.config(
+                    text=f"Scan ({rem}s)",
                     bg=ACCENT_AMBER,
                     activebackground=ACCENT_AMBER_ACTIVE,
                     fg="white",
-                    state='normal'
+                    state='normal',
                 )
-            elif self.wifi_tuning_active:
-                self.wifi_tuning_btn.config(
-                    text="Low-Latency Wi-Fi: ON",
+            elif active and active == selected:
+                self.net_mode_action_btn.config(
+                    text="Deactivate",
                     bg=ACCENT_TEAL,
                     activebackground=ACCENT_TEAL_ACTIVE,
                     fg="white",
-                    state='normal'
+                    state='normal',
+                )
+            elif active and active != selected:
+                lbl = "Switch \u2192 PC Host" if selected == "hotspot" else "Switch \u2192 ESP Host"
+                self.net_mode_action_btn.config(
+                    text=lbl,
+                    bg=ACCENT_BLUE,
+                    activebackground=ACCENT_BLUE_ACTIVE,
+                    fg="white",
+                    state='normal',
                 )
             else:
-                self.wifi_tuning_btn.config(
-                    text="Low-Latency Wi-Fi: OFF",
+                self.net_mode_action_btn.config(
+                    text="Activate",
                     bg=BTN_DARK_SLATE,
                     activebackground="#334155",
                     fg="white",
-                    state='normal'
+                    state='normal',
                 )
+
+    def _update_wifi_tuning_btn_ui(self):
+        self._update_net_mode_controls_ui()
         self._refresh_wifi_quick_actions_state()
         if hasattr(self, 'settings_dialog') and self.settings_dialog:
             self.settings_dialog.refresh_wifi_tuning_tab()
+            self.settings_dialog.update_pc_hotspot_ui()
 
     def _abort_wifi_scan_unlock(self):
         """Cancel any active 20s Wi-Fi scan unlock countdown WITHOUT calling -LockScan."""
@@ -1258,6 +1441,7 @@ class TuningBridgeApp:
                 self.wifi_tuning_busy
                 or getattr(self, '_wifi_reconnect_busy', False)
                 or self.pc_hotspot_busy
+                or getattr(self, '_mode_switch_busy', False)
             )
             eligible = bool(self.wifi_tuning_active and not self.pc_hotspot_active and not busy)
             can_reconnect = bool(eligible and not unlocked)
@@ -1281,6 +1465,9 @@ class TuningBridgeApp:
                     label=lbl,
                     state=('normal' if can_scan_unlock else 'disabled'),
                 )
+            mode_state = 'disabled' if busy else 'normal'
+            if hasattr(self, '_qa_find_esp_hotspot_idx'):
+                self.quick_actions_menu.entryconfig(self._qa_find_esp_hotspot_idx, state=mode_state)
         except Exception:
             pass
 
@@ -1344,6 +1531,7 @@ class TuningBridgeApp:
             or self._wifi_scan_unlocked
             or self.pc_hotspot_active
             or self.pc_hotspot_busy
+            or self._mode_switch_busy
         ):
             return
 
@@ -1391,7 +1579,7 @@ class TuningBridgeApp:
         while keeping all Low-Latency Wi-Fi driver/power tweaks ON, then auto-relock on connect or timeout.
         No-op when Low-Latency Wi-Fi is OFF, PC Hotspot is ON/busy, or scan lock was disabled.
         """
-        if self.wifi_tuning_busy or self._wifi_reconnect_busy or self.pc_hotspot_busy:
+        if self.wifi_tuning_busy or self._wifi_reconnect_busy or self.pc_hotspot_busy or self._mode_switch_busy:
             return
         if self._wifi_scan_unlocked:
             # User clicked "Lock Wi-Fi Scan Now" -> end countdown immediately and relock
@@ -1513,12 +1701,12 @@ class TuningBridgeApp:
                     except Exception:
                         pass
 
-            if not (self.wifi_tuning_busy or self.pc_hotspot_busy):
+            if not (self.wifi_tuning_busy or self.pc_hotspot_busy or self._mode_switch_busy):
                 self.wifi_tuning_active = is_active
                 self._load_wifi_option_results_from_backup(backup_path)
                 self._safe_ui(self._update_wifi_tuning_btn_ui)
 
-            if check_startup_recovery and is_active and not (self.wifi_tuning_busy or self.pc_hotspot_busy):
+            if check_startup_recovery and is_active and not (self.wifi_tuning_busy or self.pc_hotspot_busy or self._mode_switch_busy):
                 def _prompt_recovery():
                     self.logger.warning(
                         "[Low-Latency Wi-Fi] Detected active Low-Latency Wi-Fi profile from a previous session.",
@@ -1537,12 +1725,12 @@ class TuningBridgeApp:
         threading.Thread(target=_query, daemon=True).start()
 
     def toggle_wifi_tuning_mode(self):
-        if self.wifi_tuning_busy or self.pc_hotspot_busy or self._wifi_reconnect_busy:
+        if self.wifi_tuning_busy or self.pc_hotspot_busy or self._wifi_reconnect_busy or self._mode_switch_busy:
             return
         self.set_wifi_tuning_mode(not self.wifi_tuning_active)
 
     def set_wifi_tuning_mode(self, target_enable, reapply=False):
-        if self.wifi_tuning_busy or self.pc_hotspot_busy or self._wifi_reconnect_busy:
+        if self.wifi_tuning_busy or self.pc_hotspot_busy or self._wifi_reconnect_busy or self._mode_switch_busy:
             return
         if getattr(self, '_wifi_scan_unlocked', False):
             self._abort_wifi_scan_unlock()
@@ -1692,31 +1880,7 @@ class TuningBridgeApp:
         threading.Thread(target=_worker, daemon=True).start()
 
     def _update_pc_hotspot_btn_ui(self):
-        if hasattr(self, 'pc_hotspot_btn') and self.pc_hotspot_btn:
-            if self.pc_hotspot_busy:
-                self.pc_hotspot_btn.config(
-                    text="PC Hotspot: Working...",
-                    bg=ACCENT_AMBER,
-                    activebackground=ACCENT_AMBER_ACTIVE,
-                    fg="white",
-                    state='disabled',
-                )
-            elif self.pc_hotspot_active:
-                self.pc_hotspot_btn.config(
-                    text="PC Hotspot: ON",
-                    bg=ACCENT_TEAL,
-                    activebackground=ACCENT_TEAL_ACTIVE,
-                    fg="white",
-                    state='normal',
-                )
-            else:
-                self.pc_hotspot_btn.config(
-                    text="PC Hotspot: OFF",
-                    bg=BTN_DARK_SLATE,
-                    activebackground="#334155",
-                    fg="white",
-                    state='normal',
-                )
+        self._update_net_mode_controls_ui()
         self._refresh_wifi_quick_actions_state()
         if hasattr(self, 'settings_dialog') and self.settings_dialog:
             self.settings_dialog.update_pc_hotspot_ui()
@@ -1954,6 +2118,10 @@ class TuningBridgeApp:
                         self.pc_hotspot_ssid_var.set(hs_info["ssid"])
                     if not self.pc_hotspot_pass_var.get().strip() and hs_info.get("pass"):
                         self.pc_hotspot_pass_var.set(hs_info["pass"])
+                if self.pc_hotspot_active:
+                    self.net_mode_var.set("hotspot")
+                elif self.wifi_tuning_active:
+                    self.net_mode_var.set("softap")
                 self._update_wifi_tuning_btn_ui()
                 self._update_pc_hotspot_btn_ui()
 
@@ -2005,12 +2173,12 @@ class TuningBridgeApp:
         threading.Thread(target=_worker, daemon=True).start()
 
     def toggle_pc_hotspot(self):
-        if self.pc_hotspot_busy or self.wifi_tuning_busy or self._wifi_reconnect_busy:
+        if self.pc_hotspot_busy or self.wifi_tuning_busy or self._wifi_reconnect_busy or self._mode_switch_busy:
             return
         self.set_pc_hotspot(not self.pc_hotspot_active)
 
     def set_pc_hotspot(self, target_enable: bool):
-        if self.pc_hotspot_busy or self.wifi_tuning_busy or self._wifi_reconnect_busy:
+        if self.pc_hotspot_busy or self.wifi_tuning_busy or self._wifi_reconnect_busy or self._mode_switch_busy:
             return
         if getattr(self, '_wifi_scan_unlocked', False):
             self._abort_wifi_scan_unlock()
@@ -2154,8 +2322,588 @@ class TuningBridgeApp:
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    def get_network_controller(self) -> NetworkController:
+        """Return the singleton NetworkController (preserving its operation lock) with up-to-date paths."""
+        if self._network_controller is None:
+            self._network_controller = NetworkController(
+                wifi_script_path=get_wifi_tuning_script_path() or "",
+                hotspot_script_path=get_pc_hotspot_script_path() or "",
+                wifi_backup_path=get_wifi_tuning_backup_path(),
+                hotspot_state_path=get_pc_hotspot_state_path(),
+                logger=self.logger,
+            )
+        else:
+            self._network_controller.wifi_script_path = get_wifi_tuning_script_path() or ""
+            self._network_controller.hotspot_script_path = get_pc_hotspot_script_path() or ""
+            self._network_controller.wifi_backup_path = get_wifi_tuning_backup_path()
+            self._network_controller.hotspot_state_path = get_pc_hotspot_state_path()
+        return self._network_controller
+
+    def _active_dialog_parent(self):
+        if (
+            hasattr(self, 'settings_dialog')
+            and getattr(self.settings_dialog, 'win', None)
+            and self.settings_dialog.win.winfo_exists()
+            and self.settings_dialog.win.winfo_viewable()
+        ):
+            return self.settings_dialog.win
+        return self.root
+
+    def _get_sta_rf_preset(self) -> dict:
+        return sanitize_rf_preset(
+            {
+                "phy": self.sta_preset_phy_var.get(),
+                "rate": self.sta_preset_rate_var.get(),
+                "power": self.sta_preset_power_var.get(),
+            },
+            for_mode="STA",
+        )
+
+    def _get_ap_rf_preset(self) -> dict:
+        return sanitize_rf_preset(
+            {
+                "phy": self.ap_preset_phy_var.get(),
+                "rate": self.ap_preset_rate_var.get(),
+                "power": self.ap_preset_power_var.get(),
+            },
+            for_mode="AP",
+        )
+
+    def _set_mode_switch_status(self, text: str):
+        self._safe_ui(lambda t=text: self.mode_switch_status_var.set(t))
+
+    def _reconnect_bridge_to_host(self, new_host: str, force_start: bool = False):
+        """Update target ESP host and restart (or start if `force_start`) the bridge engine."""
+        if not new_host:
+            return
+        self.esp_host_var.set(new_host)
+        self.save_gui_settings()
+        if self.engine is not None:
+            self._stop_bridge()
+            self._start_bridge()
+        elif force_start and self.mapped_port:
+            self._start_bridge()
+
+    def toggle_selected_net_mode(self):
+        """Main Activate/Deactivate/Switch button handler driven by the [Wi-Fi | Hotspot] switch."""
+        if self._mode_switch_busy or self.pc_hotspot_busy or self.wifi_tuning_busy or self._wifi_reconnect_busy:
+            return
+        selected = self.net_mode_var.get() if self.net_mode_var.get() in ("softap", "hotspot") else "softap"
+        active = self.get_active_net_mode()
+        if active and active == selected:
+            self.deactivate_net_mode()
+        elif selected == "hotspot":
+            self.switch_to_hotspot_mode()
+        else:
+            self.activate_wifi_softap_mode()
+
+    def activate_wifi_softap_mode(self):
+        """Activate Low-Latency Wi-Fi Mode on ESP SoftAP (auto-switching ESP to SoftAP + AP preset if needed)."""
+        if self._mode_switch_busy or self.pc_hotspot_busy or self.wifi_tuning_busy or self._wifi_reconnect_busy:
+            return
+        parent_win = self._active_dialog_parent()
+        if self.engine is not None and self.engine.running and self.strict_mode_var.get():
+            messagebox.showwarning(
+                "Strict Lossless Mode Active",
+                "Strict Lossless Mode is currently running on the bridge.\n"
+                "Stop the bridge before activating Low-Latency Wi-Fi Mode.",
+                parent=parent_win,
+            )
+            return
+
+        if getattr(self, '_wifi_scan_unlocked', False):
+            self._abort_wifi_scan_unlock()
+
+        ap_ssid = self.esp_ap_ssid_var.get().strip() or "ESP-01S_Bridge"
+        ap_pass = self.esp_ap_pass_var.get().strip()
+        ssid_err = validate_wifi_credential(ap_ssid, "SoftAP SSID", 1, 32)
+        if ssid_err:
+            messagebox.showwarning("Low-Latency Wi-Fi Mode", ssid_err, parent=parent_win)
+            return
+        if ap_pass and ap_pass.upper() != "NONE":
+            pass_err = validate_wifi_credential(ap_pass, "SoftAP password", 8, 63)
+            if pass_err:
+                messagebox.showwarning("Low-Latency Wi-Fi Mode", pass_err, parent=parent_win)
+                return
+
+        self.net_mode_var.set("softap")
+        self.save_gui_settings()
+        was_running = bool(self.engine is not None and self.engine.running)
+        auto_esp = bool(self.mode_switch_auto_esp_var.get())
+        ap_preset = self._get_ap_rf_preset()
+        ap_ch = self.esp_ap_channel_var.get().strip() or "11"
+        esp_host = self.esp_host_var.get().strip() or "192.168.4.1"
+        disabled_csv = self.get_disabled_wifi_options_csv()
+        active_engine = self.engine
+
+        hs_disk = _read_pc_hotspot_state_json(get_pc_hotspot_state_path())
+        hs_currently_active = bool(self.pc_hotspot_active or hs_disk.get("Active") or hs_disk.get("LoopbackTouched"))
+        ll_currently_active = bool(self.wifi_tuning_active)
+
+        self._mode_switch_busy = True
+        self.wifi_tuning_busy = True
+        if hs_currently_active:
+            self.pc_hotspot_busy = True
+        self._set_mode_switch_status("[1/3] Activating Low-Latency Wi-Fi (ESP SoftAP)...")
+        self._update_net_mode_controls_ui()
+        self._update_wifi_tuning_btn_ui()
+
+        def _pause_bridge_during_switch():
+            if was_running:
+                self._safe_ui(self._stop_bridge)
+
+        def _worker():
+            controller = self.get_network_controller()
+            res = None
+            err_exc = None
+            try:
+                self.logger.info(
+                    f"[Wi-Fi Mode] Activating Low-Latency Wi-Fi on '{ap_ssid}' (Preset={ap_preset['phy']}/{ap_preset['rate']}/PWR={ap_preset['power']})...",
+                    extra={"category": log_helpers.SYS},
+                )
+                res = controller.activate_wifi_softap_mode(
+                    ap_ssid=ap_ssid,
+                    ap_pass=ap_pass,
+                    ap_channel=ap_ch,
+                    esp_host=esp_host,
+                    ap_preset=ap_preset,
+                    auto_switch_esp=auto_esp,
+                    hotspot_currently_active=hs_currently_active,
+                    low_latency_currently_active=ll_currently_active,
+                    disabled_wifi_options_csv=disabled_csv,
+                    strict_mode_running=False,
+                    engine=active_engine,
+                    on_after_esp_config=_pause_bridge_during_switch,
+                    progress_cb=self._set_mode_switch_status,
+                )
+            except Exception as e:
+                err_exc = e
+                self.logger.error(f"[Wi-Fi Mode] Unexpected error: {e}", extra={"category": log_helpers.ERR})
+            finally:
+                def _finish_ui():
+                    if res is not None:
+                        self.pc_hotspot_active = bool(res.hotspot_active)
+                        self.wifi_tuning_active = bool(res.low_latency_active)
+                        if not self.pc_hotspot_active:
+                            self._stop_offline_ncsi_responder()
+                        elif res.loopback_touched and not self._ncsi_responder:
+                            self._start_offline_ncsi_responder()
+                        self._load_wifi_option_results_from_backup(get_wifi_tuning_backup_path())
+                        if res.ok:
+                            self.logger.info(f"[Wi-Fi Mode] {res.message}", extra={"category": log_helpers.SYS})
+                            target_ip = res.esp_ip or "192.168.4.1"
+                            self.mode_switch_status_var.set(f"Active: Wi-Fi ({target_ip})")
+                            if was_running:
+                                self._reconnect_bridge_to_host(target_ip, force_start=True)
+                            else:
+                                self.esp_host_var.set(target_ip)
+                                self.save_gui_settings()
+                        else:
+                            self.logger.error(f"[Wi-Fi Mode] {res.message}", extra={"category": log_helpers.ERR})
+                            self.mode_switch_status_var.set(f"Failed: {res.step_failed}")
+                            messagebox.showwarning("Low-Latency Wi-Fi Mode", res.message, parent=self._active_dialog_parent())
+                    elif err_exc is not None:
+                        self.mode_switch_status_var.set(f"Error: {err_exc}")
+
+                    self._mode_switch_busy = False
+                    self.pc_hotspot_busy = False
+                    self.wifi_tuning_busy = False
+                    self._update_wifi_tuning_btn_ui()
+                    if res is None:
+                        self.check_startup_network_modes(check_recovery=False)
+
+                self._safe_ui(_finish_ui)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def deactivate_net_mode(self):
+        """Deactivate whichever mode is active (Hotspot and/or Low-Latency Wi-Fi) and restore normal Wi-Fi."""
+        if self._mode_switch_busy or self.pc_hotspot_busy or self.wifi_tuning_busy or self._wifi_reconnect_busy:
+            return
+        parent_win = self._active_dialog_parent()
+        if self.engine is not None and self.engine.running and self.strict_mode_var.get():
+            messagebox.showwarning(
+                "Strict Lossless Mode Active",
+                "Strict Lossless Mode is currently running on the bridge.\n"
+                "Stop the bridge before deactivating Hotspot / Low-Latency Wi-Fi.",
+                parent=parent_win,
+            )
+            return
+
+        if getattr(self, '_wifi_scan_unlocked', False):
+            self._abort_wifi_scan_unlock()
+
+        hs_disk = _read_pc_hotspot_state_json(get_pc_hotspot_state_path())
+        need_hs = bool(self.pc_hotspot_active or hs_disk.get("Active") or hs_disk.get("LoopbackTouched"))
+        need_ll = bool(self.wifi_tuning_active)
+        if not need_ll and os.path.isfile(get_wifi_tuning_backup_path()):
+            try:
+                with open(get_wifi_tuning_backup_path(), "r", encoding="utf-8-sig") as f:
+                    wb_d = json.load(f)
+                if isinstance(wb_d, dict) and wb_d.get("Active") is True:
+                    need_ll = True
+            except Exception:
+                pass
+        if not need_hs and not need_ll:
+            self._update_net_mode_controls_ui()
+            return
+
+        self._mode_switch_busy = True
+        self.pc_hotspot_busy = need_hs
+        self.wifi_tuning_busy = need_ll
+        self._set_mode_switch_status("Deactivating & restoring normal Wi-Fi...")
+        self._update_wifi_tuning_btn_ui()
+
+        def _worker():
+            controller = self.get_network_controller()
+            res = None
+            err_exc = None
+            try:
+                res = controller.deactivate_network_mode(
+                    disable_hotspot=need_hs,
+                    disable_low_latency=need_ll,
+                    strict_mode_running=False,
+                    progress_cb=self._set_mode_switch_status,
+                )
+            except Exception as e:
+                err_exc = e
+                self.logger.error(f"[Deactivate] Unexpected error: {e}", extra={"category": log_helpers.ERR})
+            finally:
+                def _finish_ui():
+                    if res is not None:
+                        self.pc_hotspot_active = bool(res.hotspot_active)
+                        self.wifi_tuning_active = bool(res.low_latency_active)
+                        if not self.pc_hotspot_active:
+                            self._stop_offline_ncsi_responder()
+                        elif res.loopback_touched and not self._ncsi_responder:
+                            self._start_offline_ncsi_responder()
+                        if not self.wifi_tuning_active:
+                            self.wifi_tuning_opt_results = {k: "" for k, _, _ in LOW_LATENCY_WIFI_OPTIONS}
+                        if res.ok:
+                            self.logger.info(f"[Network Mode] {res.message}", extra={"category": log_helpers.SYS})
+                            self.mode_switch_status_var.set("Normal Wi-Fi restored")
+                        else:
+                            self.logger.error(f"[Network Mode] {res.message}", extra={"category": log_helpers.ERR})
+                            self.mode_switch_status_var.set("Deactivate failed")
+                            messagebox.showwarning("Deactivate Mode", res.message, parent=self._active_dialog_parent())
+                    elif err_exc is not None:
+                        self.mode_switch_status_var.set(f"Error: {err_exc}")
+
+                    self._mode_switch_busy = False
+                    self.pc_hotspot_busy = False
+                    self.wifi_tuning_busy = False
+                    self._update_wifi_tuning_btn_ui()
+                    if res is None:
+                        self.check_startup_network_modes(check_recovery=False)
+
+                self._safe_ui(_finish_ui)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def switch_to_hotspot_mode(self):
+        """1-Click switch: configure ESP STA + RF preset, apply Low-Latency Wi-Fi + 2.4 GHz PC Hotspot, discover ESP."""
+        if self._mode_switch_busy or self.pc_hotspot_busy or self.wifi_tuning_busy or self._wifi_reconnect_busy:
+            return
+        parent_win = self._active_dialog_parent()
+        if self.engine is not None and self.engine.running and self.strict_mode_var.get():
+            messagebox.showwarning(
+                "Strict Lossless Mode Active",
+                "Strict Lossless Mode is currently running on the bridge.\n"
+                "Stop the bridge before switching to PC Hotspot Mode.",
+                parent=parent_win,
+            )
+            return
+
+        if getattr(self, '_wifi_scan_unlocked', False):
+            self._abort_wifi_scan_unlock()
+
+        ssid = self.pc_hotspot_ssid_var.get().strip() or "UART_Bridge_PC"
+        pw = self.pc_hotspot_pass_var.get().strip() or "12345678"
+        for err in (
+            validate_wifi_credential(ssid, "Hotspot SSID", 1, 32),
+            validate_wifi_credential(pw, "Hotspot WPA2 password", 8, 63),
+        ):
+            if err:
+                messagebox.showwarning("PC Hotspot", err, parent=parent_win)
+                return
+        if not self.pc_hotspot_ssid_var.get().strip():
+            self.pc_hotspot_ssid_var.set(ssid)
+        if not self.pc_hotspot_pass_var.get().strip():
+            self.pc_hotspot_pass_var.set(pw)
+
+        self.net_mode_var.set("hotspot")
+        self.save_gui_settings()
+        was_running = bool(self.engine is not None and self.engine.running)
+        # Hotspot Mode ALWAYS uses Low-Latency Wi-Fi
+        enable_ll = True
+        auto_esp = bool(self.mode_switch_auto_esp_var.get())
+        sta_preset = self._get_sta_rf_preset()
+        disabled_csv = self.get_disabled_wifi_options_csv() if enable_ll else ""
+        esp_host = self.esp_host_var.get().strip() or "192.168.4.1"
+        active_engine = self.engine
+        ll_already_active = bool(self.wifi_tuning_active)
+
+        self._mode_switch_busy = True
+        self.pc_hotspot_busy = True
+        if enable_ll and not ll_already_active:
+            self.wifi_tuning_busy = True
+        self._set_mode_switch_status("[1/4] Preparing PC Hotspot Mode...")
+        self._update_pc_hotspot_btn_ui()
+        self._update_wifi_tuning_btn_ui()
+
+        def _pause_bridge_during_switch():
+            if was_running:
+                self._safe_ui(self._stop_bridge)
+
+        def _worker():
+            controller = self.get_network_controller()
+            res = None
+            err_exc = None
+            try:
+                self.logger.info(
+                    f"[1-Click Hotspot] Starting single-pass switch (SSID='{ssid}', Preset={sta_preset['phy']}/{sta_preset['rate']}/PWR={sta_preset['power']}, Low-Latency={'ON' if enable_ll else 'OFF'})...",
+                    extra={"category": log_helpers.SYS},
+                )
+                res = controller.switch_to_hotspot_mode(
+                    hotspot_ssid=ssid,
+                    hotspot_pass=pw,
+                    esp_host=esp_host,
+                    sta_preset=sta_preset,
+                    auto_switch_esp=auto_esp,
+                    enable_low_latency=enable_ll,
+                    low_latency_already_active=ll_already_active,
+                    disabled_wifi_options_csv=disabled_csv,
+                    strict_mode_running=False,
+                    engine=active_engine,
+                    on_after_esp_config=_pause_bridge_during_switch,
+                    progress_cb=self._set_mode_switch_status,
+                )
+            except Exception as e:
+                err_exc = e
+                self.logger.error(f"[1-Click Hotspot] Unexpected error: {e}", extra={"category": log_helpers.ERR})
+            finally:
+                def _finish_ui():
+                    if res is not None:
+                        self.pc_hotspot_active = bool(res.hotspot_active)
+                        self.wifi_tuning_active = bool(res.low_latency_active)
+                        if res.hotspot_ip:
+                            self.pc_hotspot_ip = res.hotspot_ip
+                        self._load_wifi_option_results_from_backup(get_wifi_tuning_backup_path())
+                        if res.hotspot_active and res.loopback_touched:
+                            self._start_offline_ncsi_responder()
+                        elif not res.hotspot_active:
+                            self._stop_offline_ncsi_responder()
+
+                        if res.ok:
+                            if res.esp_ip:
+                                self.logger.info(f"[1-Click Hotspot] {res.message}", extra={"category": log_helpers.SYS})
+                                self.mode_switch_status_var.set(f"Ready: ESP at {res.esp_ip}")
+                                if was_running:
+                                    self._reconnect_bridge_to_host(res.esp_ip, force_start=True)
+                                else:
+                                    self.esp_host_var.set(res.esp_ip)
+                                    self.save_gui_settings()
+                            else:
+                                self.logger.warning(f"[1-Click Hotspot] {res.message}", extra={"category": log_helpers.WARN})
+                                self.mode_switch_status_var.set("Hotspot ON — waiting for ESP (use Find ESP)")
+                        else:
+                            self.logger.error(f"[1-Click Hotspot] {res.message}", extra={"category": log_helpers.ERR})
+                            self.mode_switch_status_var.set(f"Failed: {res.step_failed}")
+                            messagebox.showwarning("1-Click PC Hotspot", res.message, parent=self._active_dialog_parent())
+                    elif err_exc is not None:
+                        self.mode_switch_status_var.set(f"Error: {err_exc}")
+
+                    self._mode_switch_busy = False
+                    self.pc_hotspot_busy = False
+                    self.wifi_tuning_busy = False
+                    self._update_pc_hotspot_btn_ui()
+                    self._update_wifi_tuning_btn_ui()
+                    if res is None:
+                        self.check_startup_network_modes(check_recovery=False)
+
+                self._safe_ui(_finish_ui)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def switch_to_softap_mode(self):
+        """1-Click switch back: ESP SoftAP + saved AP preset, teardown Hotspot/LL, connect laptop to ESP SoftAP."""
+        if self._mode_switch_busy or self.pc_hotspot_busy or self.wifi_tuning_busy or self._wifi_reconnect_busy:
+            return
+        parent_win = self._active_dialog_parent()
+        if self.engine is not None and self.engine.running and self.strict_mode_var.get():
+            messagebox.showwarning(
+                "Strict Lossless Mode Active",
+                "Strict Lossless Mode is currently running on the bridge.\n"
+                "Stop the bridge before switching to ESP SoftAP Mode.",
+                parent=parent_win,
+            )
+            return
+
+        if getattr(self, '_wifi_scan_unlocked', False):
+            self._abort_wifi_scan_unlock()
+
+        ap_ssid = self.esp_ap_ssid_var.get().strip() or "ESP-01S_Bridge"
+        ap_pass = self.esp_ap_pass_var.get().strip()  # Empty / "NONE" = open SoftAP (never overwrite!)
+        ssid_err = validate_wifi_credential(ap_ssid, "SoftAP SSID", 1, 32)
+        if ssid_err:
+            messagebox.showwarning("ESP SoftAP", ssid_err, parent=parent_win)
+            return
+        if ap_pass and ap_pass.upper() != "NONE":
+            pass_err = validate_wifi_credential(ap_pass, "SoftAP password", 8, 63)
+            if pass_err:
+                messagebox.showwarning("ESP SoftAP", pass_err, parent=parent_win)
+                return
+
+        self.save_gui_settings()
+        was_running = bool(self.engine is not None and self.engine.running)
+        auto_esp = bool(self.mode_switch_auto_esp_var.get())
+        ap_preset = self._get_ap_rf_preset()
+        ap_ch = self.esp_ap_channel_var.get().strip() or "11"
+        esp_host = self.esp_host_var.get().strip() or "192.168.4.1"
+        active_engine = self.engine
+
+        # Check both live flags and persisted state files so we never skip cleanup OR trigger unnecessary UAC
+        hs_disk = _read_pc_hotspot_state_json(get_pc_hotspot_state_path())
+        need_disable_hs = bool(self.pc_hotspot_active or hs_disk.get("Active") or hs_disk.get("LoopbackTouched"))
+        need_disable_ll = bool(self.wifi_tuning_active)
+        if not need_disable_ll and os.path.isfile(get_wifi_tuning_backup_path()):
+            try:
+                with open(get_wifi_tuning_backup_path(), "r", encoding="utf-8-sig") as f:
+                    wb_d = json.load(f)
+                if isinstance(wb_d, dict) and wb_d.get("Active") is True:
+                    need_disable_ll = True
+            except Exception:
+                pass
+
+        self._mode_switch_busy = True
+        self.pc_hotspot_busy = True
+        if need_disable_ll:
+            self.wifi_tuning_busy = True
+        self._set_mode_switch_status("[1/4] Switching back to ESP SoftAP Mode...")
+        self._update_pc_hotspot_btn_ui()
+        self._update_wifi_tuning_btn_ui()
+
+        def _pause_bridge_during_switch():
+            if was_running:
+                self._safe_ui(self._stop_bridge)
+
+        def _worker():
+            controller = self.get_network_controller()
+            res = None
+            err_exc = None
+            try:
+                self.logger.info(
+                    f"[1-Click SoftAP] Switching to ESP SoftAP '{ap_ssid}' (Preset={ap_preset['phy']}/{ap_preset['rate']}/PWR={ap_preset['power']})...",
+                    extra={"category": log_helpers.SYS},
+                )
+                res = controller.switch_to_softap_mode(
+                    ap_ssid=ap_ssid,
+                    ap_pass=ap_pass,
+                    ap_channel=ap_ch,
+                    esp_host=esp_host,
+                    ap_preset=ap_preset,
+                    auto_switch_esp=auto_esp,
+                    disable_hotspot=need_disable_hs,
+                    disable_low_latency=need_disable_ll,
+                    re_enable_low_latency_on_softap=False,
+                    strict_mode_running=False,
+                    engine=active_engine,
+                    on_after_esp_config=_pause_bridge_during_switch,
+                    progress_cb=self._set_mode_switch_status,
+                )
+            except Exception as e:
+                err_exc = e
+                self.logger.error(f"[1-Click SoftAP] Unexpected error: {e}", extra={"category": log_helpers.ERR})
+            finally:
+                def _finish_ui():
+                    if res is not None:
+                        self.pc_hotspot_active = bool(res.hotspot_active)
+                        self.wifi_tuning_active = bool(res.low_latency_active)
+                        if not self.pc_hotspot_active:
+                            self._stop_offline_ncsi_responder()
+                        elif res.loopback_touched and not self._ncsi_responder:
+                            self._start_offline_ncsi_responder()
+                        if not self.wifi_tuning_active:
+                            self.wifi_tuning_opt_results = {k: "" for k, _, _ in LOW_LATENCY_WIFI_OPTIONS}
+                        if res.ok:
+                            self.logger.info(f"[1-Click SoftAP] {res.message}", extra={"category": log_helpers.SYS})
+                            target_ip = res.esp_ip or "192.168.4.1"
+                            self.mode_switch_status_var.set(f"SoftAP Ready ({target_ip})")
+                            if was_running:
+                                self._reconnect_bridge_to_host(target_ip, force_start=True)
+                            else:
+                                self.esp_host_var.set(target_ip)
+                                self.save_gui_settings()
+                        else:
+                            self.logger.error(f"[1-Click SoftAP] {res.message}", extra={"category": log_helpers.ERR})
+                            self.mode_switch_status_var.set(f"Failed: {res.step_failed}")
+                            messagebox.showwarning("1-Click ESP SoftAP", res.message, parent=self._active_dialog_parent())
+                    elif err_exc is not None:
+                        self.mode_switch_status_var.set(f"Error: {err_exc}")
+
+                    self._mode_switch_busy = False
+                    self.pc_hotspot_busy = False
+                    self.wifi_tuning_busy = False
+                    self._update_pc_hotspot_btn_ui()
+                    self._update_wifi_tuning_btn_ui()
+                    if res is None:
+                        self.check_startup_network_modes(check_recovery=False)
+
+                self._safe_ui(_finish_ui)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def find_esp_on_hotspot_action(self):
+        """Fast 1-click ESP lookup on PC Hotspot (UDP 2424 + ARP/TCP:24 fallback) & reconnect if running."""
+        if self._mode_switch_busy or self.pc_hotspot_busy or self.wifi_tuning_busy or self._wifi_reconnect_busy:
+            return
+        self._mode_switch_busy = True
+        was_running = bool(self.engine is not None and self.engine.running)
+        self._set_mode_switch_status("Searching for ESP on 192.168.137.x...")
+        self._update_pc_hotspot_btn_ui()
+        self._update_wifi_tuning_btn_ui()
+
+        def _worker():
+            controller = self.get_network_controller()
+            found_ip = None
+            msg = ""
+            err_exc = None
+            try:
+                found_ip, msg = controller.find_esp_on_hotspot(
+                    timeout_s=15.0,
+                    subnet_prefix="192.168.137.",
+                    progress_cb=self._set_mode_switch_status,
+                )
+            except Exception as e:
+                err_exc = e
+                self.logger.error(f"[Find ESP] Error: {e}", extra={"category": log_helpers.ERR})
+            finally:
+                def _finish_ui():
+                    if found_ip:
+                        self.logger.info(f"[Find ESP] {msg}", extra={"category": log_helpers.SYS})
+                        self.mode_switch_status_var.set(f"Found ESP at {found_ip}")
+                        if was_running:
+                            self._reconnect_bridge_to_host(found_ip, force_start=True)
+                        else:
+                            self.esp_host_var.set(found_ip)
+                            self.save_gui_settings()
+                    elif err_exc is not None:
+                        self.mode_switch_status_var.set(f"Find error: {err_exc}")
+                    else:
+                        self.logger.warning(f"[Find ESP] {msg}", extra={"category": log_helpers.WARN})
+                        self.mode_switch_status_var.set("ESP not found on 192.168.137.x")
+                    self._mode_switch_busy = False
+                    self._update_pc_hotspot_btn_ui()
+                    self._update_wifi_tuning_btn_ui()
+
+                self._safe_ui(_finish_ui)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     def reset_all_settings_and_esp(self):
         """Factory-reset the connected ESP (first), disable Hotspot & Low-Latency Wi-Fi, and reset all PC preferences."""
+        if self._mode_switch_busy or self.pc_hotspot_busy or self.wifi_tuning_busy or self._wifi_reconnect_busy:
+            return
         parent_win = (
             self.settings_dialog.win
             if hasattr(self, 'settings_dialog') and getattr(self.settings_dialog, 'win', None) and self.settings_dialog.win.winfo_exists()
@@ -2291,6 +3039,16 @@ class TuningBridgeApp:
                 self._pc_hotspot_custom_saved = False
                 self.pc_hotspot_ssid_var.set('')
                 self.pc_hotspot_pass_var.set('')
+                self.net_mode_var.set('softap')
+                self.mode_switch_auto_esp_var.set(True)
+                self.mode_switch_enable_ll_var.set(True)
+                self.sta_preset_phy_var.set(DEFAULT_STA_PRESET["phy"])
+                self.sta_preset_rate_var.set(DEFAULT_STA_PRESET["rate"])
+                self.sta_preset_power_var.set(DEFAULT_STA_PRESET["power"])
+                self.ap_preset_phy_var.set(DEFAULT_AP_PRESET["phy"])
+                self.ap_preset_rate_var.set(DEFAULT_AP_PRESET["rate"])
+                self.ap_preset_power_var.set(DEFAULT_AP_PRESET["power"])
+                self.mode_switch_status_var.set("")
                 self.pc_hotspot_active = False
                 self.wifi_tuning_active = False
 
@@ -2985,6 +3743,7 @@ class TuningBridgeApp:
                             and not self._wifi_reconnect_busy
                             and not self._wifi_scan_unlocked
                             and not self.pc_hotspot_active
+                            and not self._mode_switch_busy
                             and (now_m - self._udp_disconnected_since) >= 3.0
                             and (now_m - self._last_auto_wifi_reconnect) >= 15.0
                         ):
@@ -3074,22 +3833,31 @@ class TuningBridgeApp:
             if var.get() and int(key) in (1, 2)
         }
 
-    def connect_to_com(self):
-        if self.connected_to_com:
+    def connect_to_com(self, auto_start: bool = False):
+        if self.connected_to_com and not auto_start:
             self.disconnect_com()
             return
 
         mode = self.port_mode.get()
         if mode == 'cng':
-            success = self._connect_cng_port()
+            success = self._connect_cng_port(auto_start=auto_start)
         else:
             success = self._connect_existing_port()
+            if success and auto_start:
+                self._start_bridge()
 
         if success:
             self.update_settings_window()
 
-    def _connect_cng_port(self):
-        self.connect_btn.config(state='disabled', text="Connecting...")
+    def _connect_cng_port(self, auto_start: bool = False):
+        self._bridge_starting = True
+        if hasattr(self, 'btn') and self.btn and self.btn.winfo_exists():
+            self.btn.config(
+                state='disabled',
+                text="Starting...",
+                bg=ACCENT_AMBER,
+                activebackground=ACCENT_AMBER_ACTIVE,
+            )
         self.port_info.config(text="Setting up virtual CNG1 port...", fg=ACCENT_AMBER)
         self.logger.debug("Requested: Ensure CNG1 (com0com) mapping", extra={"category": log_helpers.PORT})
         drv_key = self.get_selected_com0com_driver_key()
@@ -3103,26 +3871,31 @@ class TuningBridgeApp:
                 self.logger.error(f"Port setup error: {e}", extra={"category": log_helpers.ERR})
 
             def _done():
-                if not hasattr(self, 'connect_btn') or not self.connect_btn.winfo_exists():
+                self._bridge_starting = False
+                if getattr(self, '_exiting', False) or not hasattr(self, 'btn') or not self.btn.winfo_exists():
                     return
-                self.connect_btn.config(state='normal')
+                self.btn.config(state='normal')
                 if not (n and port):
-                    self.connect_btn.config(text="Connect to COM", bg=ACCENT_BLUE, activebackground=ACCENT_BLUE_ACTIVE)
+                    self.btn.config(text="START BRIDGE", bg=ACCENT_GREEN, activebackground=ACCENT_GREEN_ACTIVE)
                     self.port_info.config(text="Port: Not connected", fg=FG_ACCENT)
                     self._show_cng_error()
                     return
 
                 self.pair_id = n
                 self.mapped_port = r'\\.\CNG1'
+                self.mapped_port_display = f"{port} \u21c4 CNG1"
                 self.created_cng = created
                 self.use_com0com = True
                 self.connected_to_com = True
-                self.connect_btn.config(text="Disconnect COM", bg=ACCENT_AMBER, activebackground=ACCENT_AMBER_ACTIVE)
-                self.port_info.config(text=f"Port: {port} ⇄ CNG1 (Ready — Start bridge to use)", fg=ACCENT_GREEN)
+                self.port_info.config(text=f"Port: {port} \u21c4 CNG1", fg=ACCENT_GREEN)
                 inst_ver = port_manager.get_installed_driver_version() or drv_key
                 self.logger.info(f"Port Ready: {port} \u21c4 CNG1 (com0com {inst_ver})", extra={"category": log_helpers.PORT})
                 self.logger.debug(f"CNCB{n} mapped to {port} (created_now={created})", extra={"category": log_helpers.PORT})
                 self.update_settings_window()
+                if auto_start:
+                    self._start_bridge()
+                else:
+                    self.btn.config(text="START BRIDGE", bg=ACCENT_GREEN, activebackground=ACCENT_GREEN_ACTIVE)
 
             self._safe_ui(_done)
 
@@ -3141,16 +3914,19 @@ class TuningBridgeApp:
     def _connect_existing_port(self):
         com = self.selected_com.get()
         if not com:
-            messagebox.showwarning("Select port", "Please select an existing COM port from the list.")
+            messagebox.showwarning(
+                "Select COM Port",
+                "Please select an existing COM port in Settings \u2192 Connection (or switch to virtual CNG1).",
+            )
             return False
 
         self.mapped_port = com
+        self.mapped_port_display = com
         self.created_cng = False
         self.use_com0com = False
         self.connected_to_com = True
-        self.connect_btn.config(text="Disconnect COM", bg=ACCENT_AMBER, activebackground=ACCENT_AMBER_ACTIVE)
         self.logger.info(f"Using existing COM port: {com}", extra={"category": log_helpers.PORT})
-        self.port_info.config(text=f"Using existing port: {com}", fg=ACCENT_GREEN)
+        self.port_info.config(text=f"Port: {com}", fg=ACCENT_GREEN)
         return True
 
     def disconnect_com(self):
@@ -3158,7 +3934,8 @@ class TuningBridgeApp:
             eng = self.engine
             self.engine = None
             eng.stop()
-            self.btn.config(text="START BRIDGE", bg=ACCENT_GREEN, activebackground=ACCENT_GREEN_ACTIVE)
+            if hasattr(self, 'btn') and self.btn and self.btn.winfo_exists():
+                self.btn.config(text="START BRIDGE", bg=ACCENT_GREEN, activebackground=ACCENT_GREEN_ACTIVE, state='normal')
             self.logger.info("Bridge stopped", extra={"category": log_helpers.SYS})
 
         if self.created_cng and self.pair_id:
@@ -3171,17 +3948,39 @@ class TuningBridgeApp:
             self.pair_id = None
 
         self.mapped_port = None
+        self.mapped_port_display = None
         self.use_com0com = True
         self.connected_to_com = False
-        self.connect_btn.config(text="Connect to COM", bg=ACCENT_BLUE, activebackground=ACCENT_BLUE_ACTIVE)
-        self.port_info.config(text="Port: Not connected", fg=FG_ACCENT)
+        if hasattr(self, 'port_info') and self.port_info and self.port_info.winfo_exists():
+            self.port_info.config(text="Port: Not connected", fg=FG_ACCENT)
         self.update_settings_window()
 
     def toggle(self):
-        if not self.engine:
-            self._start_bridge()
-        else:
+        if self._bridge_starting:
+            return
+        if self.engine:
             self._stop_bridge()
+            return
+
+        mode = self.port_mode.get()
+        if mode == 'cng':
+            # Reuse active CNG1 pair if already connected; otherwise auto-create & start in 1 click
+            if self.connected_to_com and self.use_com0com and self.mapped_port:
+                self._start_bridge()
+            else:
+                if self.connected_to_com and not self.use_com0com:
+                    self.disconnect_com()
+                self._connect_cng_port(auto_start=True)
+        else:
+            desired_com = self.selected_com.get().strip()
+            if self.connected_to_com and (not self.use_com0com) and self.mapped_port == desired_com and desired_com:
+                self._start_bridge()
+            else:
+                if self.connected_to_com:
+                    self.disconnect_com()
+                if self._connect_existing_port():
+                    self.update_settings_window()
+                    self._start_bridge()
 
     def _start_bridge(self):
         if not self.mapped_port:
@@ -3354,11 +4153,11 @@ class TuningBridgeApp:
                                 if n and port:
                                     self.pair_id = n
                                     self.mapped_port = r'\\.\CNG1'
+                                    self.mapped_port_display = f"{port} \u21c4 CNG1"
                                     self.created_cng = created
                                     self.use_com0com = True
                                     self.connected_to_com = True
-                                    self.connect_btn.config(text="Disconnect COM", bg=ACCENT_AMBER, activebackground=ACCENT_AMBER_ACTIVE)
-                                    self.port_info.config(text=f"Port: {port} ⇄ CNG1 (Ready — Start bridge to use)")
+                                    self.port_info.config(text=f"Port: {port} \u21c4 CNG1", fg=ACCENT_GREEN)
                                     self.logger.info(f"Port Ready: {port} \u21c4 CNG1", extra={"category": log_helpers.PORT})
                                     self.update_settings_window()
                             except Exception as e:

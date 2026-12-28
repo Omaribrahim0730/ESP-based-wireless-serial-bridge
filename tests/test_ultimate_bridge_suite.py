@@ -561,9 +561,13 @@ class TestUltimateBridgeSuite(unittest.TestCase):
             daemon=True,
         )
         t_hb.start()
-        time.sleep(0.015)
+        deadline_hb = time.monotonic() + 0.5
+        while time.monotonic() < deadline_hb:
+            if self.engine._uart_pending and self.engine._uart_pending.get('seq') == 2:
+                break
+            time.sleep(0.005)
         stop_hb.set()
-        t_hb.join(timeout=0.2)
+        t_hb.join(timeout=0.5)
 
         # Verify safety net resent PKT_UART_SET at seq=2
         self.assertIsNotNone(self.engine._uart_pending)
@@ -2457,6 +2461,7 @@ class TestUltimateBridgeSuite(unittest.TestCase):
                     "Flush Buffers",
                     "Reset ESP",
                     "Query ESP",
+                    "Find & Connect ESP (PC Host)",
                 ],
             )
             self.assertEqual(
@@ -2473,12 +2478,17 @@ class TestUltimateBridgeSuite(unittest.TestCase):
                     "Query ESP",
                     "---",
                     "Strict Lossless Mode (ECU Flashing)",
+                    "---",
+                    "Find & Connect ESP (PC Host)",
                 ],
             )
             with patch.object(app1.settings_dialog, "query_esp_settings") as mock_q:
                 app1.quick_actions_menu.invoke("Query ESP")
                 mock_q.assert_called_once()
-            self.assertIn("Low-Latency Wi-Fi", app1.wifi_tuning_btn.cget("text"))
+            self.assertEqual(app1.mode_switch_wifi_btn.cget("text"), "ESP Host")
+            self.assertEqual(app1.mode_switch_hotspot_btn.cget("text"), "PC Host")
+            self.assertEqual(app1.mode_switch_hotspot_btn.cget("bg"), "#334155")
+            self.assertEqual(app1.net_mode_action_btn.cget("text"), "Activate")
 
             # 2. Verify 5 Settings tabs
             app1.settings_dialog.prebuild()
@@ -2615,9 +2625,11 @@ class TestUltimateBridgeSuite(unittest.TestCase):
             app = TuningBridgeApp(root, settings_file=tmp_settings)
             app.settings_dialog.prebuild()
 
-            # 1. Verify PC Hotspot button, Settings card, and Reset All footer button
-            self.assertTrue(hasattr(app, "pc_hotspot_btn"))
-            self.assertIn("PC Hotspot", app.pc_hotspot_btn.cget("text"))
+            # 1. Verify unified [ESP Host | PC Host] switch + Activate button, Settings card, and Reset All footer button
+            self.assertTrue(hasattr(app, "mode_switch_wifi_btn"))
+            self.assertTrue(hasattr(app, "mode_switch_hotspot_btn"))
+            self.assertTrue(hasattr(app, "net_mode_action_btn"))
+            self.assertEqual(app.mode_switch_hotspot_btn.cget("text"), "PC Host")
             self.assertTrue(hasattr(app.settings_dialog, "pc_hotspot_ssid_entry"))
             self.assertTrue(hasattr(app.settings_dialog, "pc_hotspot_pass_entry"))
             self.assertTrue(hasattr(app.settings_dialog, "copy_hotspot_sta_btn"))
@@ -2949,6 +2961,7 @@ class TestUltimateBridgeSuite(unittest.TestCase):
         Quick Actions Wi-Fi Scan Unlock / early relock and fast Reconnect behavior.
         """
         import gc
+        import json
         import logging
         import tkinter as tk
         from main_gui import TuningBridgeApp, get_wifi_tuning_script_path, get_pc_hotspot_script_path
@@ -3029,7 +3042,7 @@ class TestUltimateBridgeSuite(unittest.TestCase):
                     time.sleep(0.02)
                 self.assertIn("-UnlockScan", calls)
                 self.assertTrue(app._wifi_scan_unlocked)
-                self.assertIn("Scan (", app.wifi_tuning_btn.cget("text"))
+                self.assertIn("Scan (", app.net_mode_action_btn.cget("text"))
                 self.assertEqual(str(app.quick_actions_menu.entrycget(app._qa_reconnect_wifi_idx, "state")), "disabled")
                 app.reconnect_low_latency_wifi()  # No-op while scan unlocked
                 self.assertNotIn("-Reconnect", calls)
@@ -3042,13 +3055,13 @@ class TestUltimateBridgeSuite(unittest.TestCase):
                     if (
                         "-LockScan" in calls
                         and not app._wifi_scan_unlocked
-                        and app.wifi_tuning_btn.cget("text") == "Low-Latency Wi-Fi: ON"
+                        and app.net_mode_action_btn.cget("text") == "Deactivate"
                     ):
                         break
                     time.sleep(0.02)
                 self.assertIn("-LockScan", calls)
                 self.assertFalse(app._wifi_scan_unlocked)
-                self.assertEqual(app.wifi_tuning_btn.cget("text"), "Low-Latency Wi-Fi: ON")
+                self.assertEqual(app.net_mode_action_btn.cget("text"), "Deactivate")
 
                 # (e) Aborting mid-countdown (e.g., turning Hotspot ON or Low-Latency OFF) NEVER calls -LockScan
                 calls.clear()
@@ -3098,6 +3111,7 @@ class TestUltimateBridgeSuite(unittest.TestCase):
         integrates cleanly with Settings 'Apply Live (No Reboot)' and Quick Actions -> Live Data Rate.
         """
         import gc
+        import json
         import logging
         import tkinter as tk
         from main_gui import TuningBridgeApp
@@ -4181,6 +4195,7 @@ class TestUltimateBridgeSuite(unittest.TestCase):
 
         # 3 & 4. Test OTA auto-restart gating + on_exit() worker-thread non-reentrant teardown
         import gc
+        import json
         import logging
         import tkinter as tk
         from unittest.mock import MagicMock
@@ -5767,6 +5782,7 @@ try {
         logging is already enabled, without auto-enabling it when disabled.
         """
         import gc
+        import json
         import logging
         import tkinter as tk
         import main_gui
@@ -6155,6 +6171,474 @@ try {
         self.assertIn("Stop-Service -Name 'SSDPSRV'", ps_txt)
         self.assertIn("Start-Service -Name 'SSDPSRV'", ps_txt)
         self.assertIn("Start-Service -Name 'upnphost'", ps_txt)
+
+    def test_b54_esp_delayed_restart_cancel_and_fallback_ap_idle_station_recovery(self):
+        """Native C++ verification of Option C ESP firmware upgrades:
+        1. RESTART <delay_s> (1..30 s) delays reboot until exact deadline; CANCEL_RESTART aborts it.
+        2. Invalid RESTART arguments are rejected cleanly; plain RESTART remains 100% backwards-compatible.
+        3. FALLBACK_AP with an idle SoftAP station (WiFi.softAPgetStationNum()==1) scans every 15s when
+           no UDP/TCP bridge traffic is active, and pauses scans while TCP control client is connected.
+        """
+        fw = NativeEspFirmware()
+
+        # 1. Invalid delayed restart args rejected
+        for bad in ("RESTART 99", "RESTART abc", "RESTART -5", "RESTART 8x"):
+            rep = fw.send_ctrl_command(bad)
+            self.assertIn("ERR RESTART_DELAY_INVALID", rep, f"Expected reject for {bad}, got {rep}")
+            self.assertFalse(fw.restart_scheduled)
+
+        # 2. Delayed RESTART 8 -> waits 8000 ms, then reboots cleanly
+        fw.clear_esp_was_reset()
+        rep = fw.send_ctrl_command("RESTART 8")
+        self.assertIn("OK RESTARTING IN 8S", rep)
+        self.assertTrue(fw.restart_scheduled)
+        self.assertEqual(fw.restart_delay_ms, 8000)
+
+        fw.advance_time_ms(7500)
+        fw.loop_once()
+        self.assertFalse(fw.esp_was_reset, "Must not restart before 8s delay elapses")
+
+        fw.advance_time_ms(600)
+        fw.loop_once()
+        self.assertTrue(fw.esp_was_reset, "Must execute ESP.restart() once 8s delay elapses")
+
+        # 3. CANCEL_RESTART cancels a pending delayed restart cleanly
+        fw.reset()
+        rep_none = fw.send_ctrl_command("CANCEL_RESTART")
+        self.assertIn("OK NO_RESTART_PENDING", rep_none)
+        rep_sched = fw.send_ctrl_command("RESTART 10")
+        self.assertIn("OK RESTARTING IN 10S", rep_sched)
+        rep_cancel = fw.send_ctrl_command("CANCEL_RESTART")
+        self.assertIn("OK RESTART_CANCELLED", rep_cancel)
+        self.assertFalse(fw.restart_scheduled)
+        fw.advance_time_ms(12000)
+        fw.loop_once()
+        self.assertFalse(fw.esp_was_reset)
+
+        # 4. Backwards-compatible plain RESTART still reboots after 100 ms
+        fw.reset()
+        rep_now = fw.send_ctrl_command("RESTART")
+        self.assertIn("OK RESTARTING", rep_now)
+        self.assertNotIn(" IN ", rep_now)
+        self.assertEqual(fw.restart_delay_ms, 100)
+        fw.advance_time_ms(120)
+        fw.loop_once()
+        self.assertTrue(fw.esp_was_reset)
+
+        # 4b. Pending delayed RESTART is cleared when OTA_START begins (never reboots mid-OTA!)
+        fw.reset()
+        fw.clear_esp_was_reset()
+        self.assertIn("OK RESTARTING IN 5S", fw.send_ctrl_command("RESTART 5"))
+        self.assertTrue(fw.restart_scheduled)
+        self.assertIn("OK OTA_READY", fw.send_ctrl_command("OTA_START 1024"))
+        self.assertFalse(fw.restart_scheduled, "OTA_START must cancel any pending delayed restart")
+        fw.advance_time_ms(6000)
+        fw.loop_once()
+        self.assertFalse(fw.esp_was_reset, "Must never reboot mid-OTA")
+
+        # 4c. SET_AP_CFG empty password clears ap_password; >63-char password rejected
+        fw.reset()
+        self.assertIn("OK AP_CFG", fw.send_ctrl_command('SET_AP_CFG "OpenAP" "" 6'))
+        self.assertIn('AP_PASS=""', fw.send_ctrl_command("QUERY"))
+        self.assertIn("ERR PASS_INVALID", fw.send_ctrl_command('SET_AP_CFG "OpenAP" "' + ("A" * 64) + '" 6'))
+        self.assertIn("ERR PASS_INVALID", fw.send_ctrl_command('SET_STA_CFG "MySta" "' + ("B" * 64) + '" "DHCP"'))
+
+        # 5. FALLBACK_AP idle-station 15s periodic scan recovery
+        fw.reset()
+        fw.send_ctrl_command('SET_STA_CFG "UART_Bridge_PC" "12345678" "DHCP"')
+        fw.send_ctrl_command("SET_WIFI_MODE STA")
+        fw.set_active_wifi_mode(1)  # MODE_STA
+        fw.set_fallback_ap(True)
+        fw.set_mock_scan_ssid("UART_Bridge_PC")
+        fw.lib.fw_disconnect_ctrl_client()
+
+        # First loop initializes fallbackProbeInited without scanning immediately
+        fw.loop_once()
+        scans_0 = fw.scan_start_count
+
+        # After 10 s with an idle station attached, must NOT scan yet (15 s idle-station floor)
+        fw.advance_time_ms(10000)
+        fw.loop_once()
+        self.assertEqual(fw.scan_start_count, scans_0, "Idle-station fallback must wait >= 15s before scanning")
+
+        # After 15.2 s total with zero UDP/TCP traffic, MUST scan and recover from FALLBACK_AP -> STA
+        # Use non-zero async scan delay ticks (3) so delay(80) advancing millis() verifies zero
+        # unsigned-underflow stall abort on the start tick!
+        fw.set_scan_delay_ticks(3)
+        fw.advance_time_ms(5200)
+        fw.loop_once()
+        self.assertGreater(fw.scan_start_count, scans_0, "FALLBACK_AP must trigger periodic scan even with idle SoftAP station")
+        # Async scan remains pending across 2 poll ticks (must NOT underflow-abort on tick 0)
+        for _ in range(2):
+            fw.advance_time_ms(200)
+            fw.loop_once()
+            self.assertTrue(fw.is_fallback_ap, "FALLBACK_AP must stay active while async scan is still in progress")
+        # 3rd poll tick completes async scan and reconnects STA
+        fw.advance_time_ms(200)
+        fw.loop_once()
+        self.assertFalse(fw.is_fallback_ap, "ESP should exit FALLBACK_AP once target Hotspot SSID is found")
+
+    def test_b55_win_net_csharp_helper_and_driver_cache_scripts(self):
+        """Verify scripts/bridge_win_net.cs compiles cleanly, exposes Bindings/DeviceControl/OfflineNcsiResponderV2,
+        and both PS1 scripts + build.bat wire the shared Win32 helper and driver property cache cleanly.
+        """
+        from main_gui import get_wifi_tuning_script_path, get_pc_hotspot_script_path
+
+        cs_path = os.path.join(_PROJECT_ROOT, "scripts", "bridge_win_net.cs")
+        self.assertTrue(os.path.isfile(cs_path), "Missing scripts/bridge_win_net.cs")
+
+        # 1. Verify C# helper compiles with zero errors and DeviceControl.FindNetDevices runs cleanly
+        with tempfile.TemporaryDirectory(prefix="wsb_cs_") as td:
+            out_dll = os.path.join(td, "bridge_win_net_test.dll")
+            ps_test = (
+                f"$src = Get-Content -Path '{cs_path}' -Raw -Encoding UTF8; "
+                f"Add-Type -TypeDefinition $src -Language CSharp -OutputAssembly '{out_dll}' -OutputType Library -ErrorAction Stop; "
+                f"Add-Type -Path '{out_dll}' -ErrorAction Stop; "
+                "$devs = [WirelessBridgeNet.DeviceControl]::FindNetDevices('', '', $true); "
+                "$bType = [WirelessBridgeNet.Bindings]; "
+                "$nType = [WirelessBridgeNet.OfflineNcsiResponderV2]; "
+                "Write-Output ('OK_COUNT=' + $devs.Count + ';TYPES=' + $bType.Name + ',' + $nType.Name)"
+            )
+            proc = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_test],
+                capture_output=True, text=True, timeout=20,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+            )
+            self.assertEqual(proc.returncode, 0, f"C# helper compile/load failed: {proc.stderr}\n{proc.stdout}")
+            self.assertIn("TYPES=Bindings,OfflineNcsiResponderV2", proc.stdout)
+
+        # 2. Verify PS1 helper integration & build.bat precompilation hooks
+        with open(get_pc_hotspot_script_path(), "r", encoding="utf-8") as f:
+            hs_txt = f.read()
+        with open(get_wifi_tuning_script_path(), "r", encoding="utf-8") as f:
+            wt_txt = f.read()
+        with open(os.path.join(_PROJECT_ROOT, "build.bat"), "r", encoding="utf-8") as f:
+            bat_txt = f.read()
+
+        self.assertIn("Ensure-BridgeWinNetHelper", hs_txt)
+        self.assertIn("[switch]$ExternalNcsi", hs_txt)
+        self.assertIn("[switch]$DisconnectClientWifi", hs_txt)
+        self.assertIn("LoopbackInstanceId", hs_txt)
+
+        self.assertIn("Ensure-BridgeWinNetHelper", wt_txt)
+        self.assertIn("[switch]$HotspotHostMode", wt_txt)
+        self.assertIn("driver_prop_cache.json", wt_txt)
+        self.assertIn("Get-AdvPropsCached", wt_txt)
+        self.assertIn("Restart-WifiAdapterFast", wt_txt)
+
+        self.assertIn("bridge_win_net.cs", bat_txt)
+        self.assertIn("bridge_win_net.dll", bat_txt)
+
+    def test_b56_network_controller_one_click_mode_switcher_and_gui_presets(self):
+        """Verify unified NetworkController 1-click Hotspot <-> SoftAP orchestration, Strict Mode guard,
+        ARP fallback discovery, CANCEL_RESTART rollback, and GUI preset persistence.
+        """
+        import gc
+        import json
+        import logging
+        import tkinter as tk
+        from core.network_controller import (
+            NetworkController,
+            sanitize_rf_preset,
+            parse_arp_subnet_ips,
+        )
+        from main_gui import TuningBridgeApp
+
+        # 1. Preset sanitization & ARP parsing
+        self.assertEqual(sanitize_rf_preset({"phy": "11N", "rate": "MCS1", "power": "82"}, "STA"),
+                         {"phy": "11N", "rate": "MCS1", "power": "82"})
+        # SoftAP must reject 11N and clamp cleanly to 11G/12M
+        self.assertEqual(sanitize_rf_preset({"phy": "11N", "rate": "MCS1", "power": "82"}, "AP"),
+                         {"phy": "11G", "rate": "12M", "power": "82"})
+
+        sample_arp = (
+            "Interface: 192.168.137.1 --- 0x12\n"
+            "  192.168.137.1         02-00-00-00-00-01     static\n"
+            "  192.168.137.42        aa-bb-cc-dd-ee-ff     dynamic\n"
+            "  192.168.137.255       ff-ff-ff-ff-ff-ff     static\n"
+            "  192.168.137.42        aa-bb-cc-dd-ee-ff     dynamic\n"
+        )
+        self.assertEqual(parse_arp_subnet_ips(sample_arp), ["192.168.137.42"])
+
+        with tempfile.TemporaryDirectory(prefix="wsb_nc_") as td:
+            hs_state = os.path.join(td, "pc_hotspot_state.json")
+            wt_bak = os.path.join(td, "wifi_tuning_backup.json")
+            with open(hs_state, "w", encoding="utf-8") as f:
+                json.dump({"Active": True, "HotspotIp": "192.168.137.1", "LoopbackTouched": True}, f)
+
+            sent_cmds = []
+            ps_calls = []
+
+            def _fake_esp_cmd(host, cmd, timeout=2.5):
+                sent_cmds.append((host, cmd))
+                if cmd == "QUERY":
+                    if host == "192.168.4.1":
+                        return '+STATUS:MODE=AP,IP=192.168.4.1,PHY=11G,RATE=12M,POWER=82'
+                    if host == "192.168.137.42":
+                        return '+STATUS:MODE=STA,IP=192.168.137.42,PHY=11N,RATE=MCS1,POWER=82'
+                if cmd.startswith("RESTART "):
+                    return f"OK RESTARTING IN {cmd.split()[1]}S"
+                return "OK"
+
+            def _fake_ps(body, timeout_s):
+                ps_calls.append(body)
+                return 0, "MC_WT_RC=0\nMC_HS_RC=0\nHOTSPOT_IP: 192.168.137.1\nFINAL_STATE: ACTIVE"
+
+            ctrl = NetworkController(
+                wifi_script_path="C:\\fake\\wifi_tuning_mode.ps1",
+                hotspot_script_path="C:\\fake\\pc_hotspot_mode.ps1",
+                wifi_backup_path=wt_bak,
+                hotspot_state_path=hs_state,
+                command_runner=_fake_ps,
+                esp_cmd_sender=_fake_esp_cmd,
+                esp_discoverer=lambda timeout=1.0: [],  # Force ARP fallback!
+                arp_reader=lambda: sample_arp,
+                wifi_info_reader=lambda: {"connected": True, "ssid": "ESP-01S_Bridge", "band": "2.4 GHz", "iface": "Wi-Fi"},
+                admin_checker=lambda: True,
+            )
+
+            # 2. Strict Mode active guard refuses switch cleanly
+            res_strict = ctrl.switch_to_hotspot_mode("UART_Bridge_PC", "12345678", strict_mode_running=True)
+            self.assertFalse(res_strict.ok)
+            self.assertEqual(res_strict.step_failed, "strict_mode_guard")
+            self.assertEqual(sent_cmds, [])
+
+            # 3. Single-pass Hotspot switch + ARP fallback discovery
+            res_hs = ctrl.switch_to_hotspot_mode(
+                hotspot_ssid="UART_Bridge_PC",
+                hotspot_pass="12345678",
+                esp_host="192.168.4.1",
+                sta_preset={"phy": "11N", "rate": "MCS1", "power": "82"},
+                auto_switch_esp=True,
+                enable_low_latency=True,
+                discover_timeout_s=5.0,
+            )
+            self.assertTrue(res_hs.ok, res_hs.message)
+            self.assertEqual(res_hs.esp_ip, "192.168.137.42")
+            self.assertTrue(res_hs.hotspot_active)
+            self.assertTrue(res_hs.low_latency_active)
+            self.assertTrue(res_hs.loopback_touched)
+            self.assertEqual(len(ps_calls), 1, "Must run Low-Latency + Hotspot in ONE PowerShell invocation")
+            self.assertIn("-HotspotHostMode -SkipHotspotRestart", ps_calls[0])
+            self.assertIn("-DisconnectClientWifi", ps_calls[0])
+            cmds_only = [c for _, c in sent_cmds]
+            self.assertIn('SET_STA_CFG "UART_Bridge_PC" "12345678" "DHCP"', cmds_only)
+            self.assertIn("SET_WIFI_MODE STA", cmds_only)
+            self.assertIn("SET_PHY 11N 82 MCS1", cmds_only)
+            self.assertIn("SAVE_CONFIG", cmds_only)
+            self.assertIn("RESTART 10", cmds_only)
+
+            # 3b. When Low-Latency Wi-Fi is ALREADY active, switch_to_hotspot_mode uses tighter RESTART 7
+            sent_cmds.clear()
+            res_hs_warm = ctrl.switch_to_hotspot_mode(
+                hotspot_ssid="UART_Bridge_PC",
+                hotspot_pass="12345678",
+                esp_host="192.168.4.1",
+                sta_preset={"phy": "11N", "rate": "MCS1", "power": "82"},
+                auto_switch_esp=True,
+                enable_low_latency=True,
+                low_latency_already_active=True,
+                discover_timeout_s=5.0,
+            )
+            self.assertTrue(res_hs_warm.ok, res_hs_warm.message)
+            self.assertIn("RESTART 7", [c for _, c in sent_cmds])
+
+            # 4. Hotspot failure after Low-Latency apply rolls back Low-Latency AND sends CANCEL_RESTART
+            #    to the actual fallback host (192.168.4.1) even when esp_host started as stale 192.168.137.99!
+            sent_cmds.clear()
+            fail_ps_calls = []
+
+            def _fake_ps_fail_then_rb(body, t):
+                fail_ps_calls.append(body)
+                if "-Disable" in body:
+                    return 0, "FINAL_STATE: INACTIVE"
+                return 1, "MC_WT_RC=0\nMC_HS_RC=1\n[ERROR] Simulated Hotspot failure"
+
+            ctrl_fail = NetworkController(
+                wifi_script_path="C:\\fake\\wifi_tuning_mode.ps1",
+                hotspot_script_path="C:\\fake\\pc_hotspot_mode.ps1",
+                wifi_backup_path=wt_bak,
+                hotspot_state_path=hs_state,
+                command_runner=_fake_ps_fail_then_rb,
+                esp_cmd_sender=_fake_esp_cmd,
+                esp_discoverer=lambda timeout=1.0: [],
+                arp_reader=lambda: "",
+                admin_checker=lambda: True,
+            )
+            res_fail = ctrl_fail.switch_to_hotspot_mode("UART_Bridge_PC", "12345678", esp_host="192.168.137.99")
+            self.assertFalse(res_fail.ok)
+            self.assertEqual(res_fail.step_failed, "hotspot_start")
+            self.assertIn(("192.168.4.1", "CANCEL_RESTART"), sent_cmds)
+            self.assertTrue(any("-Disable -SkipHotspotRestart" in c for c in fail_ps_calls), "Must roll back Low-Latency on Hotspot fail")
+
+            # 4b. Credentials containing quotes or newlines are rejected up front
+            res_bad_cred = ctrl.switch_to_hotspot_mode('Bad"SSID', "12345678")
+            self.assertFalse(res_bad_cred.ok)
+            self.assertEqual(res_bad_cred.step_failed, "validation")
+
+            # 4c. Teardown failure in switch_to_softap_mode must return ok=False (never false 'SoftAP Ready')
+            ctrl_td_fail = NetworkController(
+                wifi_script_path="C:\\fake\\wifi_tuning_mode.ps1",
+                hotspot_script_path="C:\\fake\\pc_hotspot_mode.ps1",
+                wifi_backup_path=wt_bak,
+                hotspot_state_path=hs_state,
+                command_runner=lambda body, t: (1, "TD_WT_RC=1\nTD_HS_RC=1"),
+                esp_cmd_sender=_fake_esp_cmd,
+                esp_discoverer=lambda timeout=1.0: [],
+                arp_reader=lambda: "",
+                admin_checker=lambda: True,
+            )
+            res_td_fail = ctrl_td_fail.switch_to_softap_mode(auto_switch_esp=False, disable_hotspot=True, disable_low_latency=True)
+            self.assertFalse(res_td_fail.ok)
+            self.assertEqual(res_td_fail.step_failed, "teardown")
+
+            # 4d. BridgeEngine.running property works accurately
+            eng_chk = BridgeEngine(serial_port="MOCK", use_com0com=False, enable_wlan_diag=False)
+            self.assertFalse(eng_chk.running)
+
+            # 5. Single-pass switch back to SoftAP mode (including open SoftAP pass="")
+            sent_cmds.clear()
+            ps_calls.clear()
+            res_ap = ctrl.switch_to_softap_mode(
+                ap_ssid="ESP-01S_Bridge",
+                ap_pass="",
+                ap_channel="11",
+                esp_host="192.168.137.42",
+                ap_preset={"phy": "11G", "rate": "12M", "power": "82"},
+                auto_switch_esp=True,
+                disable_hotspot=True,
+                disable_low_latency=True,
+            )
+            self.assertTrue(res_ap.ok)
+            self.assertEqual(res_ap.esp_ip, "192.168.4.1")
+            self.assertIn('SET_AP_CFG "ESP-01S_Bridge" "NONE" 11', [c for _, c in sent_cmds])
+            self.assertEqual(len(ps_calls), 1)
+            self.assertIn("-Disable -SkipHotspotRestart", ps_calls[0])
+            self.assertIn("SET_WIFI_MODE AP", [c for _, c in sent_cmds])
+            self.assertIn("SET_PHY 11G 82 12M", [c for _, c in sent_cmds])
+
+            # 5b. Unified activate_wifi_softap_mode (from OFF) & deactivate_network_mode
+            sent_cmds.clear()
+            ps_calls.clear()
+            with open(wt_bak, "w", encoding="utf-8") as f:
+                json.dump({"Active": True}, f)
+            res_wifi = ctrl.activate_wifi_softap_mode(
+                ap_ssid="ESP-01S_Bridge",
+                ap_pass="12345678",
+                ap_channel="11",
+                esp_host="192.168.4.1",
+                ap_preset={"phy": "11G", "rate": "12M", "power": "82"},
+                auto_switch_esp=True,
+                hotspot_currently_active=False,
+            )
+            self.assertTrue(res_wifi.ok, res_wifi.message)
+            self.assertTrue(res_wifi.low_latency_active)
+            self.assertFalse(res_wifi.hotspot_active)
+            self.assertEqual(res_wifi.esp_ip, "192.168.4.1")
+            self.assertIn("-Enable -Ssid 'ESP-01S_Bridge'", ps_calls[0])
+
+            ps_calls.clear()
+            with open(wt_bak, "w", encoding="utf-8") as f:
+                json.dump({"Active": False}, f)
+            with open(hs_state, "w", encoding="utf-8") as f:
+                json.dump({"Active": False, "LoopbackTouched": False}, f)
+            res_off = ctrl.deactivate_network_mode(disable_hotspot=True, disable_low_latency=True)
+            self.assertTrue(res_off.ok)
+            self.assertFalse(res_off.hotspot_active)
+            self.assertFalse(res_off.low_latency_active)
+            self.assertEqual(len(ps_calls), 1)
+            self.assertIn("-Disable -SkipHotspotRestart", ps_calls[0])
+
+            # 6. GUI unified [Wi-Fi | Hotspot] switch, action button labels & preset persistence
+            cfg_path = os.path.join(td, "gui_settings.json")
+            logger = logging.getLogger("tuning_bridge")
+            orig_handlers = list(logger.handlers)
+            root = tk.Tk()
+            root.withdraw()
+            try:
+                app = TuningBridgeApp(root, settings_file=cfg_path)
+                app.settings_dialog.prebuild()
+                self.assertTrue(hasattr(app, "mode_switch_wifi_btn"))
+                self.assertTrue(hasattr(app, "mode_switch_hotspot_btn"))
+                self.assertTrue(hasattr(app, "net_mode_action_btn"))
+                self.assertTrue(hasattr(app.settings_dialog, "find_esp_hotspot_btn"))
+                self.assertEqual(app.net_mode_action_btn.cget("text"), "Activate")
+
+                # Verify switch states when active vs flipped to opposite mode (with ● active marker)
+                app.select_net_mode("hotspot")
+                self.assertEqual(app.net_mode_var.get(), "hotspot")
+                app.pc_hotspot_active = True
+                app.wifi_tuning_active = True
+                app._update_net_mode_controls_ui()
+                self.assertEqual(app.mode_switch_hotspot_btn.cget("text"), "\u25cf PC Host")
+                self.assertEqual(app.net_mode_action_btn.cget("text"), "Deactivate")
+                app.select_net_mode("softap")
+                self.assertEqual(app.mode_switch_hotspot_btn.cget("text"), "\u25cf PC Host")
+                self.assertEqual(app.mode_switch_hotspot_btn.cget("bg"), "#334155")
+                self.assertEqual(app.net_mode_action_btn.cget("text"), "Switch \u2192 ESP Host")
+                app.select_net_mode("hotspot")
+                self.assertEqual(app.net_mode_action_btn.cget("text"), "Deactivate")
+
+                # Verify unified 1-click START BRIDGE (no separate Connect to COM button on main bar):
+                # auto-initializes CNG1 on START BRIDGE and keeps COM port alive on STOP BRIDGE.
+                self.assertFalse(hasattr(app, "connect_btn"))
+                with patch("port_manager.ensure_cng_port", return_value=(1, "COM31", True)) as mock_cng, \
+                     patch.object(app, "_start_bridge") as mock_start:
+                    app.toggle()
+                    for _ in range(40):
+                        app.process_log_queue()
+                        root.update()
+                        if mock_start.called:
+                            break
+                        time.sleep(0.01)
+                    mock_cng.assert_called_once()
+                    mock_start.assert_called_once()
+                    self.assertTrue(app.connected_to_com)
+                    self.assertEqual(app.mapped_port, r"\\.\CNG1")
+                    # Second toggle when port is already attached reuses CNG1 directly (zero duplicate ensure_cng_port)
+                    app.toggle()
+                    self.assertEqual(mock_cng.call_count, 1)
+                    self.assertEqual(mock_start.call_count, 2)
+
+                app.sta_preset_phy_var.set("11G")
+                app.sta_preset_rate_var.set("18M")
+                app.sta_preset_power_var.set("68")
+                app.mode_switch_auto_esp_var.set(False)
+                app.save_gui_settings()
+                if getattr(app, "_log_poll_after_id", None):
+                    try:
+                        root.after_cancel(app._log_poll_after_id)
+                    except Exception:
+                        pass
+            finally:
+                try:
+                    root.destroy()
+                except Exception:
+                    pass
+                gc.collect()
+                logger.handlers[:] = orig_handlers
+
+            root2 = tk.Tk()
+            root2.withdraw()
+            try:
+                app2 = TuningBridgeApp(root2, settings_file=cfg_path)
+                self.assertEqual(app2.net_mode_var.get(), "hotspot")
+                self.assertEqual(app2.sta_preset_phy_var.get(), "11G")
+                self.assertEqual(app2.sta_preset_rate_var.get(), "18M")
+                self.assertEqual(app2.sta_preset_power_var.get(), "68")
+                self.assertFalse(app2.mode_switch_auto_esp_var.get())
+                if getattr(app2, "_log_poll_after_id", None):
+                    try:
+                        root2.after_cancel(app2._log_poll_after_id)
+                    except Exception:
+                        pass
+            finally:
+                try:
+                    root2.destroy()
+                except Exception:
+                    pass
+                gc.collect()
+                logger.handlers[:] = orig_handlers
 
 
 if __name__ == "__main__":
