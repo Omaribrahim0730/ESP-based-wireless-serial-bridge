@@ -22,6 +22,13 @@ import log_helpers
 
 from core.protocol import APP_VERSION, ESP_BAUD_MIN, ESP_BAUD_MAX
 from core.esp_control import send_esp_control_command, get_embedded_firmware_path
+from core.data_capture import (
+    DataCaptureRecorder,
+    CAPTURE_FORMATS,
+    DEFAULT_CAPTURE_FORMAT,
+    normalize_capture_format,
+    generate_capture_path,
+)
 from config import LOW_LATENCY_WIFI_OPTIONS
 from bridge_engine import BridgeEngine
 from gui.theme import (
@@ -163,6 +170,11 @@ def get_pc_hotspot_state_path():
 def get_gui_settings_path():
     """Return persistent path in %LOCALAPPDATA%\\WirelessSerialBridgeV6\\gui_settings.json."""
     return os.path.join(get_app_data_dir(), "gui_settings.json")
+
+
+def get_default_capture_dir():
+    """Return default folder for 1-click Raw Hex & UART captures."""
+    return os.path.join(get_app_data_dir(), "captures")
 
 
 def _read_pc_hotspot_state_json(state_path: str) -> dict:
@@ -563,6 +575,13 @@ class TuningBridgeApp:
         self._data_paused = False
         self.verbose_logging_var = tk.BooleanVar(value=False)
         self.data_paused_var = tk.BooleanVar(value=False)
+        self.capture_dir = get_default_capture_dir()
+        self.capture_format_var = tk.StringVar(value=DEFAULT_CAPTURE_FORMAT)
+        self.capture_auto_start_var = tk.BooleanVar(value=False)
+        self.capture_include_ascii_var = tk.BooleanVar(value=False)
+        self._data_capture = None
+        self._capture_auto_started = False
+        self._last_capture_btn_text = ""
         self.verbose_logging_var.trace_add(
             "write", lambda *_: setattr(self, "_verbose_logging_enabled", bool(self.verbose_logging_var.get()))
         )
@@ -678,6 +697,14 @@ class TuningBridgeApp:
                 self.log_file_path = data["log_file_path"].strip()
             if "verbose_logging" in data:
                 self.verbose_logging_var.set(bool(data["verbose_logging"]))
+            if isinstance(data.get("capture_dir"), str) and data["capture_dir"].strip():
+                self.capture_dir = data["capture_dir"].strip()
+            if isinstance(data.get("capture_format"), str) and data["capture_format"].strip():
+                self.capture_format_var.set(normalize_capture_format(data["capture_format"]))
+            if "capture_auto_start" in data:
+                self.capture_auto_start_var.set(bool(data["capture_auto_start"]))
+            if "capture_include_ascii" in data:
+                self.capture_include_ascii_var.set(bool(data["capture_include_ascii"]))
         except Exception:
             pass
 
@@ -716,6 +743,10 @@ class TuningBridgeApp:
                 },
                 "log_file_path": self.log_file_path or "",
                 "verbose_logging": bool(self.verbose_logging_var.get()),
+                "capture_dir": self.capture_dir or get_default_capture_dir(),
+                "capture_format": normalize_capture_format(self.capture_format_var.get()),
+                "capture_auto_start": bool(self.capture_auto_start_var.get()),
+                "capture_include_ascii": bool(self.capture_include_ascii_var.get()),
             }
             with open(self._settings_file, "w", encoding="utf-8") as f:
                 json.dump(payload, f, indent=2)
@@ -819,6 +850,8 @@ class TuningBridgeApp:
         clear_data_btn.pack(side='right', padx=(0, 6))
         self.data_pause_btn = self._make_btn(data_ctrl_bar, "Pause", self.toggle_data_pause, kind="secondary", font=FONT_SMALL_BOLD, padx=8, pady=1)
         self.data_pause_btn.pack(side='right', padx=(0, 6))
+        self.data_record_btn = self._make_btn(data_ctrl_bar, "● Record", self.toggle_data_capture, kind="secondary", font=FONT_SMALL_BOLD, padx=8, pady=1)
+        self.data_record_btn.pack(side='right', padx=(0, 6))
 
         self.data_log_area = scrolledtext.ScrolledText(
             data_frame, height=9, font=FONT_MONO, bg=BG_INPUT, fg=FG_PRIMARY,
@@ -2218,6 +2251,13 @@ class TuningBridgeApp:
                     self.toggle_file_logging()
                 self.log_file_path = None
                 self.verbose_logging_var.set(False)
+                self.stop_data_capture(silent=True)
+                self.capture_dir = get_default_capture_dir()
+                self.capture_format_var.set(DEFAULT_CAPTURE_FORMAT)
+                self.capture_auto_start_var.set(False)
+                self.capture_include_ascii_var.set(False)
+                if hasattr(self, 'settings_dialog') and hasattr(self.settings_dialog, 'refresh_capture_settings_ui'):
+                    self.settings_dialog.refresh_capture_settings_ui()
                 self.data_paused_var.set(False)
                 self._update_data_pause_btn_ui()
                 self.sys_autoscroll_var.set(True)
@@ -2585,6 +2625,146 @@ class TuningBridgeApp:
             self.engine.log_hex_traffic = not paused
         self._update_data_pause_btn_ui()
 
+    @staticmethod
+    def _format_byte_size(nbytes: int) -> str:
+        if nbytes < 1024:
+            return f"{nbytes} B"
+        if nbytes < 1024 * 1024:
+            return f"{nbytes / 1024.0:.1f} KB"
+        return f"{nbytes / (1024.0 * 1024.0):.2f} MB"
+
+    def _update_data_record_btn_ui(self):
+        btn = getattr(self, 'data_record_btn', None)
+        if btn is None:
+            return
+        try:
+            if not btn.winfo_exists():
+                return
+            rec = self._data_capture
+            if rec is not None and rec.is_active:
+                st = rec.get_stats()
+                warn_tag = f" !{st['integrity_warnings']}" if st['integrity_warnings'] else ""
+                txt = f"■ Rec ({st['frames']} | {self._format_byte_size(st['bytes'])}{warn_tag})"
+                if txt != self._last_capture_btn_text:
+                    self._last_capture_btn_text = txt
+                    btn.config(
+                        text=txt,
+                        bg=ACCENT_RED,
+                        activebackground=ACCENT_RED_ACTIVE,
+                        fg="white",
+                        activeforeground="white",
+                    )
+            else:
+                txt = "● Record"
+                if txt != self._last_capture_btn_text:
+                    self._last_capture_btn_text = txt
+                    btn.config(
+                        text=txt,
+                        bg=BTN_SLATE_BG,
+                        activebackground=BTN_SLATE_ACTIVE,
+                        fg=FG_PRIMARY,
+                        activeforeground=FG_PRIMARY,
+                    )
+        except Exception:
+            pass
+
+    def start_data_capture(self, auto_started: bool = False) -> bool:
+        """Start 1-click non-blocking Raw Hex + UART framing capture to a timestamped file."""
+        if self._data_capture is not None and self._data_capture.is_active:
+            return True
+        folder = (self.capture_dir or "").strip() or get_default_capture_dir()
+        fmt = normalize_capture_format(self.capture_format_var.get())
+        include_ascii = bool(self.capture_include_ascii_var.get())
+        try:
+            path = generate_capture_path(folder, fmt=fmt)
+            meta = {
+                "version": APP_VERSION,
+                "com_port": self.mapped_port or self.selected_com.get() or "n/a",
+                "esp_host": self.esp_host_var.get().strip() or "192.168.4.1",
+                "strict_mode": bool(self.strict_mode_var.get()),
+            }
+            rec = DataCaptureRecorder(path, fmt=fmt, include_ascii=include_ascii, metadata=meta)
+            rec.start()
+        except OSError as e:
+            self.logger.error(f"Could not start hex capture in '{folder}': {e}", extra={"category": log_helpers.ERR})
+            if not auto_started:
+                messagebox.showerror("Capture Error", f"Could not create capture file in:\n{folder}\n\n{e}")
+            return False
+
+        self._data_capture = rec
+        self._capture_auto_started = bool(auto_started)
+        if self.engine is not None:
+            self.engine.set_data_capture(rec)
+        self._last_capture_btn_text = ""
+        self._update_data_record_btn_ui()
+        mode_tag = " (auto-started)" if auto_started else ""
+        self.logger.info(f"Raw Hex & UART capture started{mode_tag}: {path}", extra={"category": log_helpers.SYS})
+        return True
+
+    def stop_data_capture(self, silent: bool = False):
+        """Stop active Raw Hex + UART capture, flush all queued frames, and close the file."""
+        rec = self._data_capture
+        self._data_capture = None
+        self._capture_auto_started = False
+        if self.engine is not None:
+            try:
+                self.engine.set_data_capture(None)
+            except Exception:
+                pass
+        if rec is None:
+            self._last_capture_btn_text = ""
+            self._update_data_record_btn_ui()
+            return None
+        stats = rec.stop()
+        self._last_capture_btn_text = ""
+        self._update_data_record_btn_ui()
+        if not silent:
+            warn_part = f", {stats['integrity_warnings']} integrity warning(s)" if stats['integrity_warnings'] else ""
+            drop_part = f", {stats['dropped_events']} dropped" if stats['dropped_events'] else ""
+            self.logger.info(
+                f"Raw Hex & UART capture saved: {stats['file_path']} "
+                f"({stats['frames']} frames, {self._format_byte_size(stats['bytes'])}{warn_part}{drop_part})",
+                extra={"category": log_helpers.SYS},
+            )
+        return stats
+
+    def toggle_data_capture(self):
+        if self._data_capture is not None and self._data_capture.is_active:
+            self.stop_data_capture()
+        else:
+            self.start_data_capture(auto_started=False)
+
+    def browse_capture_dir(self):
+        parent_win = (
+            self.settings_dialog.win
+            if hasattr(self, 'settings_dialog') and getattr(self.settings_dialog, 'win', None) and self.settings_dialog.win.winfo_exists()
+            else self.root
+        )
+        initial = self.capture_dir if (self.capture_dir and os.path.isdir(self.capture_dir)) else get_app_data_dir()
+        folder = filedialog.askdirectory(
+            parent=parent_win,
+            title="Select Folder for Raw Hex & UART Captures",
+            initialdir=initial,
+        )
+        if folder:
+            self.capture_dir = folder
+            self.save_gui_settings()
+            if hasattr(self, 'settings_dialog') and hasattr(self.settings_dialog, 'refresh_capture_settings_ui'):
+                self.settings_dialog.refresh_capture_settings_ui()
+            self.logger.info(f"Raw hex capture folder set to: {folder}", extra={"category": log_helpers.SYS})
+
+    def open_capture_dir(self):
+        folder = (self.capture_dir or "").strip() or get_default_capture_dir()
+        try:
+            os.makedirs(folder, exist_ok=True)
+            os.startfile(folder)
+        except Exception as e:
+            self.logger.error(f"Could not open capture folder '{folder}': {e}", extra={"category": log_helpers.ERR})
+
+    def on_capture_settings_changed(self):
+        self.capture_format_var.set(normalize_capture_format(self.capture_format_var.get()))
+        self.save_gui_settings()
+
     def clear_sys_log(self):
         try:
             if hasattr(self, 'sys_log_area') and tk.Text.winfo_exists(self.sys_log_area):
@@ -2726,6 +2906,7 @@ class TuningBridgeApp:
                 if need_telem_refresh:
                     self._last_telem_ui_t = now_m
                     self._last_telem_engine_key = eng_key
+                    self._update_data_record_btn_ui()
                     if is_conn:
                         self._udp_disconnected_since = 0.0
                         t = eng.get_telemetry()
@@ -3024,6 +3205,8 @@ class TuningBridgeApp:
         target_esp_host = self.esp_host_var.get().strip() or '192.168.4.1'
         self._strict_abort_banner = None
         self.save_gui_settings()
+        if self.capture_auto_start_var.get() and not (self._data_capture and self._data_capture.is_active):
+            self.start_data_capture(auto_started=True)
         engine_ref = []
         new_engine = BridgeEngine(
             serial_port=self.mapped_port,
@@ -3039,6 +3222,7 @@ class TuningBridgeApp:
             esp_host=target_esp_host,
             auto_discover=self.esp_auto_discover_var.get(),
             strict_mode=bool(self.strict_mode_var.get()),
+            data_capture=self._data_capture,
             on_esp_discovered=lambda ip: self._safe_ui(lambda ip=ip: self.esp_host_var.set(ip)),
             on_esp_status=self._handle_esp_status,
             on_session_connected=self._on_bridge_session_connected,
@@ -3060,6 +3244,8 @@ class TuningBridgeApp:
             eng = self.engine
             self.engine = None
             eng.stop()
+            if self._data_capture is not None and self._capture_auto_started:
+                self.stop_data_capture()
             self.btn.config(text="START BRIDGE", bg=ACCENT_GREEN, activebackground=ACCENT_GREEN_ACTIVE)
             self.logger.info("Bridge stopped", extra={"category": log_helpers.SYS})
 
@@ -3088,6 +3274,8 @@ class TuningBridgeApp:
             self.engine = None
             if eng is not None:
                 threading.Thread(target=eng.stop, daemon=True).start()
+            if self._data_capture is not None and self._capture_auto_started:
+                self.stop_data_capture()
             self._strict_abort_banner = f"STRICT ABORT: {reason} — Bridge halted"
             self._last_telem_ui_state = None
             try:
@@ -3275,6 +3463,7 @@ class TuningBridgeApp:
             self._log_poll_after_id = None
         self._abort_wifi_scan_unlock()
         self._stop_offline_ncsi_responder()
+        self.stop_data_capture(silent=True)
         self._stop_async_file_logging()
         self.save_gui_settings()
 

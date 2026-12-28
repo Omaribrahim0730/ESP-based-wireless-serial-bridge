@@ -230,7 +230,7 @@ class BridgeEngine:
         self.adaptive_arq_enabled = bool(kwargs.get('adaptive_arq_enabled', True))
         self._srtt_s = 0.004
         self._rttvar_s = 0.0015
-        self._adaptive_base_rto_s = 0.010
+        self._adaptive_base_rto_s = 0.012
         self.arq_retries = 0
         self.esp_arq_retries = 0
         self.dup_acks = 0
@@ -265,6 +265,8 @@ class BridgeEngine:
         self._recent_dup_times = collections.deque(maxlen=12)
         self.log_hex_traffic = bool(kwargs.get('log_hex_traffic', True))
         self.verbose_logging = bool(kwargs.get('verbose_logging', False))
+        # Independent non-blocking raw hex + UART framing disk recorder (decoupled from GUI Pause)
+        self._data_capture = kwargs.get('data_capture')
         self._last_wlan_poll_t = 0.0
         self._cached_wlan_snap = None
         self._enable_wlan_diag = bool(kwargs.get('enable_wlan_diag', "unittest" not in sys.modules))
@@ -383,7 +385,7 @@ class BridgeEngine:
             self._esp_mac_last_raw = None
             self._srtt_s = 0.004
             self._rttvar_s = 0.0015
-            self._adaptive_base_rto_s = 0.010
+            self._adaptive_base_rto_s = 0.012
             self._drain_serial_queue_locked()
             t = threading.Thread(target=self.run_bridge, name="BridgeMain", daemon=True)
             self._main_thread_ref = t
@@ -1221,7 +1223,7 @@ class BridgeEngine:
             self._last_ack_progress = 0.0
             self._srtt_s = 0.004
             self._rttvar_s = 0.0015
-            self._adaptive_base_rto_s = 0.010
+            self._adaptive_base_rto_s = 0.012
 
     @staticmethod
     def _pack_uart_cfg(settings: dict) -> bytes:
@@ -1352,6 +1354,9 @@ class BridgeEngine:
                 extra={"category": log_helpers.WARN},
             )
         self.logger.info(f"UART {fmt_str}", extra={"category": log_helpers.DATA_UART})
+        cap = self._data_capture
+        if cap is not None:
+            cap.record_uart(confirmed_cfg, reason="initial", purge=False)
 
         udp_sock.settimeout(0.25)
         now = time.time()
@@ -1388,6 +1393,10 @@ class BridgeEngine:
             self.strict_aborted = True
             self.strict_abort_reason = detail
             self.health_strict_aborts += 1
+
+        cap = self._data_capture
+        if cap is not None:
+            cap.record_integrity_warning("STRICT_ABORT", f"{detail} — session halted to prevent silent corruption")
 
         with self._udp_lock:
             if send_rst:
@@ -1532,7 +1541,7 @@ class BridgeEngine:
             err = max(-0.008, min(0.008, raw_err))
             self._srtt_s = max(0.001, self._srtt_s + 0.125 * err)
             self._rttvar_s = max(0.001, self._rttvar_s + 0.25 * (abs(err) - self._rttvar_s))
-            self._adaptive_base_rto_s = max(0.010, min(0.028, self._srtt_s + 4.5 * self._rttvar_s))
+            self._adaptive_base_rto_s = max(0.012, min(0.028, self._srtt_s + 4.5 * self._rttvar_s))
         if rtt_ms > self.max_rtt_ms:
             self.max_rtt_ms = rtt_ms
         if self.on_telemetry and (now_m - self._last_telem_cb_t) >= 0.25:
@@ -1543,11 +1552,11 @@ class BridgeEngine:
                 pass
 
     def _compute_live_arq_rto(self, retries: int) -> float:
-        """Return live ARQ timeout: adaptive [10..28 ms] base or static 12 ms.
+        """Return live ARQ timeout: adaptive [12..28 ms] base or static 12 ms.
 
-        Retry #1 and Retry #2 both use 1.0x base (e.g. 10 ms -> 20 ms -> 34 ms cumulative)
-        so 1-drop and 2-drop RF bursts recover faster on clean links while still adapting
-        smoothly up to 28 ms under 2.4 GHz congestion.
+        Retry #1 and Retry #2 both use 1.0x base (e.g. 12 ms -> 24 ms -> 40.8 ms cumulative)
+        so a 12 ms floor avoids spurious duplicates during 802.11 MAC retries while still
+        adapting smoothly up to 28 ms under 2.4 GHz congestion.
         """
         if not self.adaptive_arq_enabled:
             return compute_arq_rto(retries)
@@ -1751,6 +1760,9 @@ class BridgeEngine:
             sys_msg = f"UART: {prev_fmt} → {new_fmt}" if prev_fmt else f"UART: {new_fmt}"
             self.logger.info(sys_msg, extra={"category": log_helpers.PORT_CFG})
             self.logger.info(f"UART {new_fmt}", extra={"category": log_helpers.DATA_UART})
+            cap = self._data_capture
+            if cap is not None:
+                cap.record_uart(norm_settings, reason="change", purge=True)
         except Exception as e:
             self.logger.error(f"UART config sync error: {e}", extra={"category": log_helpers.ERR})
             self._session_down.set()
@@ -1831,6 +1843,23 @@ class BridgeEngine:
             self.logger.error(f"Restart request failed: {e}", extra={"category": log_helpers.ERR})
             return None
 
+    def get_active_uart_settings(self):
+        """Return a snapshot dict of the currently active UART framing settings, if known."""
+        with self._udp_lock:
+            if self._uart_pending is not None and isinstance(self._uart_pending.get('settings'), dict):
+                return dict(self._uart_pending['settings'])
+            if isinstance(self._confirmed_settings, dict):
+                return dict(self._confirmed_settings)
+        return None
+
+    def set_data_capture(self, recorder):
+        """Attach or detach an independent DataCaptureRecorder live without interrupting traffic."""
+        self._data_capture = recorder
+        if recorder is not None:
+            cfg = self.get_active_uart_settings()
+            if cfg is not None:
+                recorder.record_uart(cfg, reason="active", purge=False)
+
     def send_data(self, payload: bytes):
         """Send raw serial bytes to the ESP via ULL-RUDP. Returns True on success."""
         if self._app_open is False and payload:
@@ -1848,6 +1877,9 @@ class BridgeEngine:
                 chunk = payload[offset:offset + MAX_UDP_PAYLOAD]
                 self._queue_and_send_sequenced(PKT_DATA, chunk)
 
+            cap = self._data_capture
+            if cap is not None:
+                cap.record_tx(payload)
             if self.log_hex_traffic and self.logger.isEnabledFor(logging.DEBUG):
                 preview = format_hex_snippet(payload)
                 self.logger.debug(f"{len(payload):>3d} B | {preview}",
@@ -2056,6 +2088,9 @@ class BridgeEngine:
                 self.logger.debug(f"Discarding {len(chunk)} B ESP->PC (app observed closed)",
                                   extra={"category": log_helpers.SYS})
             return False
+        cap = self._data_capture
+        if cap is not None:
+            cap.record_rx(chunk)
         if self.log_hex_traffic and self.logger.isEnabledFor(logging.DEBUG):
             preview = format_hex_snippet(chunk)
             self.logger.debug(f"{len(chunk):>3d} B | {preview}",
@@ -2065,6 +2100,11 @@ class BridgeEngine:
             return True
         except queue.Full:
             self.health_serial_drops += 1
+            if cap is not None:
+                cap.record_integrity_warning(
+                    "SERIAL_DROP",
+                    f"PC serial delivery queue full ({SERIAL_DELIVERY_QUEUE_MAXSIZE}); dropped {len(chunk)} B — RX DATA LOST",
+                )
             now = time.time()
             if not self._ser_tx_stalled or (now - self._last_ser_stall_log) >= SERIAL_STALL_LOG_INTERVAL_S:
                 self._last_ser_stall_log = now
@@ -2230,6 +2270,12 @@ class BridgeEngine:
                                     if rx_ovr_raw > 0:
                                         self.esp_rx_overruns += rx_ovr_raw
                                         self.health_rx_overruns += rx_ovr_raw
+                                        cap = self._data_capture
+                                        if cap is not None:
+                                            cap.record_integrity_warning(
+                                                "ESP_RX_OVERRUN",
+                                                f"ESP UART0 RX buffer overflow ({rx_ovr_raw} event(s)) — RX DATA MAY BE LOST/CORRUPTED",
+                                            )
                                         self.logger.error(
                                             f"ESP UART0 RX buffer overflow detected ({rx_ovr_raw} overrun event(s)) — bytes lost on ESP RX!",
                                             extra={"category": log_helpers.ERR},
@@ -2247,6 +2293,12 @@ class BridgeEngine:
                                     if delta_ovr > 0:
                                         self.esp_rx_overruns += delta_ovr
                                         self.health_rx_overruns += delta_ovr
+                                        cap = self._data_capture
+                                        if cap is not None:
+                                            cap.record_integrity_warning(
+                                                "ESP_RX_OVERRUN",
+                                                f"+{delta_ovr} ESP UART0 RX buffer overrun (total={self.esp_rx_overruns}) — RX DATA MAY BE LOST/CORRUPTED",
+                                            )
                                         self.logger.error(
                                             f"ESP UART0 RX buffer overflow! +{delta_ovr} overrun event(s) (total={self.esp_rx_overruns}) — target streamed faster than Wi-Fi drained",
                                             extra={"category": log_helpers.ERR},
@@ -2447,6 +2499,12 @@ class BridgeEngine:
                             )
                             break
                         self.health_seq_skips += 1
+                        cap = self._data_capture
+                        if cap is not None:
+                            cap.record_integrity_warning(
+                                "GAP_SKIP",
+                                f"Gross RX sequence desync (seq={seq}, expected={old_exp}, diff={diff}) — RX DATA MAY BE MISSING/CORRUPTED",
+                            )
                         self.logger.warning(
                             f"Gross sequence desynchronization: seq={seq}, expected={old_exp}, "
                             f"diff={diff} > {GROSS_DESYNC_DIFF}; resetting reorder buffer and fast-forwarding to {new_exp}",
@@ -2684,6 +2742,12 @@ class BridgeEngine:
                 if gap_skip_log is not None:
                     self.health_seq_skips += 1
                     old_exp, low_seq, skipped_cnt, g_age = gap_skip_log
+                    cap = self._data_capture
+                    if cap is not None:
+                        cap.record_integrity_warning(
+                            "GAP_SKIP",
+                            f"Reorder gap timeout ({g_age * 1000.0:.1f}ms): skipped {skipped_cnt} packet(s) [seq {old_exp}..{(low_seq - 1) & 0xFFFF}] — RX DATA MISSING/CORRUPTED",
+                        )
                     self.logger.warning(
                         f"Reorder gap timeout ({g_age * 1000.0:.1f}ms >= {self.desync_gap_timeout_s * 1000.0:.1f}ms): "
                         f"skipping seq hole [{old_exp}..{(low_seq - 1) & 0xFFFF}] ({skipped_cnt} pkts), "

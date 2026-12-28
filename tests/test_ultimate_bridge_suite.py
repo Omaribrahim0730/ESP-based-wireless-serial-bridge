@@ -4069,13 +4069,13 @@ class TestUltimateBridgeSuite(unittest.TestCase):
         # 5. Verify PC-side Outlier-Clamped Jacobson/Karels Adaptive Fast-ARQ RTO [10..28 ms] in BridgeEngine
         eng = BridgeEngine(serial_port="MOCK", use_com0com=False, enable_wlan_diag=False)
         self.assertTrue(eng.adaptive_arq_enabled)
-        self.assertAlmostEqual(eng._compute_live_arq_rto(0), 0.010, places=5)
+        self.assertAlmostEqual(eng._compute_live_arq_rto(0), 0.012, places=5)
         for _ in range(10):
             eng._update_rtt_sample(3.0, had_retry=False)
-        self.assertAlmostEqual(eng._compute_live_arq_rto(0), 0.010, places=5)
+        self.assertAlmostEqual(eng._compute_live_arq_rto(0), 0.012, places=5)
         # Isolated >=60ms dwell outlier must be ignored completely; single 45ms tail must NOT slam RTO to 28ms
         eng._update_rtt_sample(110.0, had_retry=False)
-        self.assertAlmostEqual(eng._compute_live_arq_rto(0), 0.010, places=5)
+        self.assertAlmostEqual(eng._compute_live_arq_rto(0), 0.012, places=5)
         eng._update_rtt_sample(45.0, had_retry=False)
         self.assertLess(eng._compute_live_arq_rto(0), 0.018)
         for sample in (5.0, 22.0, 6.0, 24.0, 8.0, 26.0, 7.0, 25.0):
@@ -4085,7 +4085,7 @@ class TestUltimateBridgeSuite(unittest.TestCase):
         self.assertLessEqual(adapted, 0.028)
         self.assertAlmostEqual(eng._compute_live_arq_rto(6), ARQ_RTO_MAX_S, places=5)
         eng._reset_ull_state()
-        self.assertAlmostEqual(eng._compute_live_arq_rto(0), 0.010, places=5)
+        self.assertAlmostEqual(eng._compute_live_arq_rto(0), 0.012, places=5)
 
         eng_static = BridgeEngine(serial_port="MOCK", use_com0com=False, enable_wlan_diag=False, adaptive_arq_enabled=False)
         self.assertAlmostEqual(eng_static._compute_live_arq_rto(0), compute_arq_rto(0), places=5)
@@ -4165,10 +4165,10 @@ class TestUltimateBridgeSuite(unittest.TestCase):
         """
         # 1. Tighter PC ARQ schedule (1.0x, 1.0x, 1.4x, 2.0x, 3.0x -> 10, 10, 14, 20, 30 ms at baseline)
         eng = BridgeEngine(serial_port="MOCK", use_com0com=False, enable_wlan_diag=False)
-        self.assertAlmostEqual(eng._compute_live_arq_rto(0), 0.010, places=5)
-        self.assertAlmostEqual(eng._compute_live_arq_rto(1), 0.010, places=5)
-        self.assertAlmostEqual(eng._compute_live_arq_rto(2), 0.014, places=5)
-        self.assertAlmostEqual(eng._compute_live_arq_rto(3), 0.020, places=5)
+        self.assertAlmostEqual(eng._compute_live_arq_rto(0), 0.012, places=5)
+        self.assertAlmostEqual(eng._compute_live_arq_rto(1), 0.012, places=5)
+        self.assertAlmostEqual(eng._compute_live_arq_rto(2), 0.0168, places=5)
+        self.assertAlmostEqual(eng._compute_live_arq_rto(3), 0.024, places=5)
         self.assertAlmostEqual(eng._compute_live_arq_rto(6), ARQ_RTO_MAX_S, places=5)
 
         # 2. Verify wifi_tuning_mode.ps1 matches RegistryKeyword before DisplayName
@@ -5911,6 +5911,250 @@ try {
         )
         self.assertIn("baudrate", changed3)
         self.assertEqual(p3.current_settings["baudrate"], 38400)
+
+    def test_b51_data_capture_recorder_formats_and_integrity_markers(self):
+        """Verify DataCaptureRecorder writes 100% untruncated >32B hex payloads, UART framing
+        changes, optional ASCII preview, and corruption/loss markers across .log, .jsonl, and .csv.
+        """
+        import csv
+        import json
+        import tempfile
+        from core.data_capture import (
+            DataCaptureRecorder,
+            DEFAULT_CAPTURE_FORMAT,
+            generate_capture_path,
+        )
+
+        self.assertEqual(DEFAULT_CAPTURE_FORMAT, "log")
+        tmpdir = tempfile.mkdtemp(prefix="wsb_cap_test_")
+        try:
+            # 64-byte payload (>32 B snippet limit) to verify zero truncation
+            payload_tx = bytes(range(64))
+            payload_rx = b"ECU_OK:" + bytes(range(0x80, 0xA8))
+            expected_tx_hex = payload_tx.hex(" ").upper()
+            expected_rx_hex = payload_rx.hex(" ").upper()
+
+            # 1. Default .log format with ASCII preview
+            p_log = generate_capture_path(tmpdir, fmt="log")
+            self.assertTrue(p_log.endswith(".log"))
+            rec = DataCaptureRecorder(
+                p_log,
+                fmt="log",
+                include_ascii=True,
+                metadata={"version": "7.0.8", "com_port": r"\\.\CNG1", "esp_host": "192.168.4.1"},
+            )
+            rec.start()
+            rec.record_uart({"baudrate": 115200, "bytesize": 8, "parity": "N", "stopbits": 1}, reason="initial")
+            rec.record_tx(payload_tx)
+            rec.record_uart({"baudrate": 9600, "bytesize": 8, "parity": "E", "stopbits": 2}, reason="change", purge=True)
+            rec.record_rx(payload_rx)
+            rec.record_integrity_warning("GAP_SKIP", "Skipped 2 packet(s) — RX DATA MISSING")
+            rec.record_integrity_warning("ESP_RX_OVERRUN", "+1 ESP UART0 RX buffer overflow")
+            stats = rec.stop()
+
+            self.assertEqual(stats["frames"], 2)
+            self.assertEqual(stats["tx_bytes"], len(payload_tx))
+            self.assertEqual(stats["rx_bytes"], len(payload_rx))
+            self.assertEqual(stats["uart_changes"], 2)
+            self.assertEqual(stats["integrity_warnings"], 2)
+            self.assertEqual(stats["dropped_events"], 0)
+
+            log_txt = open(p_log, "r", encoding="utf-8").read()
+            self.assertIn("[UART] 115200 8N1 (initial)", log_txt)
+            self.assertIn("[UART] 9600 8E2 (change, purge=1)", log_txt)
+            self.assertIn(f"[TX   64 B | 115200 8N1] {expected_tx_hex}", log_txt)
+            self.assertIn(f"[RX   47 B | 9600 8E2] {expected_rx_hex}", log_txt)
+            self.assertIn("|ECU_OK:", log_txt)
+            self.assertIn("[WARN:GAP_SKIP]", log_txt)
+            self.assertIn("[WARN:ESP_RX_OVERRUN]", log_txt)
+            self.assertNotIn("RTT", log_txt)
+
+            # Collision-safe second path in same second
+            p_log2 = generate_capture_path(tmpdir, fmt="log")
+            self.assertNotEqual(p_log2, p_log)
+
+            # 2. .jsonl format
+            p_jsonl = os.path.join(tmpdir, "cap.jsonl")
+            rec_j = DataCaptureRecorder(p_jsonl, fmt="jsonl", include_ascii=False)
+            rec_j.start()
+            rec_j.record_uart({"baudrate": 57600, "bytesize": 7, "parity": "O", "stopbits": 1}, reason="initial")
+            rec_j.record_tx(payload_tx)
+            rec_j.record_integrity_warning("STRICT_ABORT", "RX gap timeout")
+            rec_j.stop()
+
+            j_rows = [json.loads(line) for line in open(p_jsonl, "r", encoding="utf-8").read().splitlines() if line.strip()]
+            j_types = [r["type"] for r in j_rows]
+            self.assertEqual(j_types, ["SESSION_START", "UART", "TX", "INTEGRITY_WARN", "SESSION_END"])
+            self.assertEqual(j_rows[2]["hex"], expected_tx_hex)
+            self.assertEqual(j_rows[2]["baud"], 57600)
+            self.assertEqual(j_rows[2]["framing"], "7O1")
+            self.assertEqual(j_rows[3]["code"], "STRICT_ABORT")
+
+            # 3. .csv format
+            p_csv = os.path.join(tmpdir, "cap.csv")
+            rec_c = DataCaptureRecorder(p_csv, fmt="csv", include_ascii=True)
+            rec_c.start()
+            rec_c.record_uart({"baudrate": 38400, "bytesize": 8, "parity": "N", "stopbits": 1}, reason="initial")
+            rec_c.record_rx(payload_rx)
+            rec_c.stop()
+
+            with open(p_csv, "r", encoding="utf-8", newline="") as f:
+                c_rows = list(csv.reader(f))
+            self.assertEqual(c_rows[0], ["timestamp", "t_ms", "dt_ms", "type", "baud", "framing", "len", "hex", "note"])
+            rx_row = [r for r in c_rows if r[3] == "RX"][0]
+            self.assertEqual(rx_row[4], "38400")
+            self.assertEqual(rx_row[5], "8N1")
+            self.assertEqual(rx_row[7], expected_rx_hex)
+        finally:
+            for fn in os.listdir(tmpdir):
+                try:
+                    os.remove(os.path.join(tmpdir, fn))
+                except Exception:
+                    pass
+            try:
+                os.rmdir(tmpdir)
+            except Exception:
+                pass
+
+    def test_b52_data_capture_engine_and_gui_one_click_wiring(self):
+        """Verify BridgeEngine records full TX/RX hex + UART framing + integrity warnings even when
+        GUI Data Traffic is Paused (log_hex_traffic=False), and TuningBridgeApp 1-click Record works
+        and persists capture settings in gui_settings.json.
+        """
+        import gc
+        import json
+        import logging
+        import tempfile
+        import tkinter as tk
+        from core.data_capture import DataCaptureRecorder
+        from main_gui import TuningBridgeApp
+
+        tmpdir = tempfile.mkdtemp(prefix="wsb_cap_gui_")
+        settings_path = os.path.join(tmpdir, "gui_settings.json")
+        cap_file = os.path.join(tmpdir, "eng_cap.log")
+
+        # 1. Engine hook works even with log_hex_traffic=False (simulating GUI Pause)
+        eng = BridgeEngine(serial_port="COM99", use_com0com=False, esp_host="127.0.0.1", auto_discover=False)
+        eng.log_hex_traffic = False
+        eng._connected.set()
+        eng.sock = MagicMock()
+        eng._confirmed_settings = {"baudrate": 115200, "bytesize": 8, "parity": "N", "stopbits": 1}
+
+        rec = DataCaptureRecorder(cap_file, fmt="log")
+        rec.start()
+        eng.set_data_capture(rec)
+
+        big_tx = bytes([0xAA, 0x55] * 25)  # 50 bytes (>32 B)
+        big_rx = bytes([0xDE, 0xAD] * 20)  # 40 bytes (>32 B)
+        with patch.object(eng, "_queue_and_send_sequenced"):
+            self.assertTrue(eng.send_data(big_tx))
+        eng._deliver_rx_bytes(big_rx)
+        with patch.object(eng, "_send_uart_set_locked"):
+            eng.apply_uart_config({"baudrate": 19200, "bytesize": 8, "parity": "E", "stopbits": 1})
+        eng._trigger_strict_abort(0x01, "Simulated strict abort", send_rst=False)
+        stats = rec.stop()
+
+        self.assertEqual(stats["frames"], 2)
+        self.assertEqual(stats["tx_bytes"], 50)
+        self.assertEqual(stats["rx_bytes"], 40)
+        self.assertEqual(stats["uart_changes"], 2)  # initial active + change
+        self.assertEqual(stats["integrity_warnings"], 1)
+        txt = open(cap_file, "r", encoding="utf-8").read()
+        self.assertIn("[UART] 115200 8N1 (active)", txt)
+        self.assertIn(big_tx.hex(" ").upper(), txt)
+        self.assertIn(big_rx.hex(" ").upper(), txt)
+        self.assertIn("[UART] 19200 8E1 (change, purge=1)", txt)
+        self.assertIn("[WARN:STRICT_ABORT]", txt)
+
+        # 2. GUI 1-click Record + Settings persistence
+        logger = logging.getLogger("tuning_bridge")
+        orig_handlers = list(logger.handlers)
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            app = TuningBridgeApp(root, settings_file=settings_path)
+            app.settings_dialog.prebuild()
+            app.capture_dir = tmpdir
+            app.capture_format_var.set("log")
+            app.capture_include_ascii_var.set(True)
+            app.capture_auto_start_var.set(True)
+            app.save_gui_settings()
+
+            # Verify 1-click toggle starts & stops cleanly
+            app.toggle_data_capture()
+            self.assertIsNotNone(app._data_capture)
+            self.assertTrue(app._data_capture.is_active)
+            created_path = app._data_capture.file_path
+            self.assertTrue(created_path.startswith(tmpdir))
+            self.assertTrue(created_path.endswith(".log"))
+            self.assertIn("Rec", app.data_record_btn.cget("text"))
+
+            app._data_capture.record_tx(b"\x01\x02\x03\x04")
+            app.toggle_data_capture()
+            self.assertIsNone(app._data_capture)
+            self.assertEqual(app.data_record_btn.cget("text"), "● Record")
+            self.assertTrue(os.path.isfile(created_path))
+            self.assertIn("01 02 03 04", open(created_path, "r", encoding="utf-8").read())
+
+            # Verify settings persisted to gui_settings.json
+            saved = json.loads(open(settings_path, "r", encoding="utf-8").read())
+            self.assertEqual(saved["capture_dir"], tmpdir)
+            self.assertEqual(saved["capture_format"], "log")
+            self.assertTrue(saved["capture_include_ascii"])
+            self.assertTrue(saved["capture_auto_start"])
+
+            app._stop_async_file_logging()
+            app = None
+        finally:
+            try:
+                root.destroy()
+            except Exception:
+                pass
+            gc.collect()
+            for h in list(logger.handlers):
+                if h not in orig_handlers:
+                    try:
+                        logger.removeHandler(h)
+                        h.close()
+                    except Exception:
+                        pass
+            for fn in os.listdir(tmpdir):
+                try:
+                    os.remove(os.path.join(tmpdir, fn))
+                except Exception:
+                    pass
+            try:
+                os.rmdir(tmpdir)
+            except Exception:
+                pass
+
+    def test_b53_sniffer_proven_arq_12ms_ssdp_and_hotspot_guard(self):
+        """Verify the 3 over-the-air sniffer-proven fixes:
+        1. PC adaptive ARQ floor raised from 10 ms -> 12 ms (12 -> 12 -> 16.8 -> 24 -> 36 -> 80 ms)
+        2. wifi_tuning_mode.ps1 snapshots, stops, and cleanly restores SSDPSRV (and dependent upnphost)
+        3. wifi_tuning_mode.ps1 ignores stale client Wi-Fi SSID when PC Mobile Hotspot is active (-not $Ssid)
+        """
+        from main_gui import get_wifi_tuning_script_path
+
+        eng = BridgeEngine(serial_port="MOCK", use_com0com=False, enable_wlan_diag=False)
+        self.assertAlmostEqual(eng._adaptive_base_rto_s, 0.012, places=5)
+        for _ in range(15):
+            eng._update_rtt_sample(2.0, had_retry=False)
+        self.assertAlmostEqual(eng._compute_live_arq_rto(0), 0.012, places=5)
+        self.assertAlmostEqual(eng._compute_live_arq_rto(1), 0.012, places=5)
+        self.assertAlmostEqual(eng._compute_live_arq_rto(2), 0.0168, places=5)
+        self.assertAlmostEqual(eng._compute_live_arq_rto(3), 0.024, places=5)
+        self.assertAlmostEqual(eng._compute_live_arq_rto(4), 0.036, places=5)
+
+        ps_txt = open(get_wifi_tuning_script_path(), "r", encoding="utf-8").read()
+        self.assertIn("if ($pcHotspotActive -and -not $Ssid)", ps_txt)
+        self.assertIn("SSDPSRV", ps_txt)
+        self.assertIn("SsdpRunning", ps_txt)
+        self.assertIn("SsdpStartType", ps_txt)
+        self.assertIn("UpnpRunning", ps_txt)
+        self.assertIn("Stop-Service -Name 'SSDPSRV'", ps_txt)
+        self.assertIn("Start-Service -Name 'SSDPSRV'", ps_txt)
+        self.assertIn("Start-Service -Name 'upnphost'", ps_txt)
 
 
 if __name__ == "__main__":

@@ -116,7 +116,7 @@ IOCTL_SERIAL_LSRMST_INSERT: int = 0x1B007C
 LOW_LATENCY_WIFI_OPTIONS = (
     ("wlan_autoconfig_lock", "Lock WLAN AutoConfig background roaming scans (autoconfig=no)", "scans"),
     ("wifi_direct", "Disable Microsoft Wi-Fi Direct virtual adapters (P2P scans)", "scans"),
-    ("bg_services", "Stop Geolocation (lfsvc), Connect Now (wcncsvc) & Intel ZeroConfig scan services", "scans"),
+    ("bg_services", "Stop Geolocation (lfsvc), Connect Now (wcncsvc), Intel ZeroConfig & SSDP (SSDPSRV) services", "scans"),
     ("packet_coalescing", "Disable Packet Coalescing & Receive Segment Coalescing (RSC)", "driver"),
     ("throughput_booster", "Disable Throughput Booster / Frame Aggregation", "driver"),
     ("mimo_power_save", "Disable MIMO Power Save (No SMPS)", "driver"),

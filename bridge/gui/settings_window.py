@@ -552,6 +552,105 @@ class SettingsWindow:
             command=app.toggle_verbose_logging,
         ).pack(side='left')
 
+        # --- Raw Hex & UART Data Capture (1-Click Record) ---
+        ttk.Separator(log_frame, orient='horizontal').pack(fill=tk.X, pady=(8, 6))
+
+        tk.Label(
+            log_frame,
+            text="Raw Hex & UART Data Capture (1-Click Record in Data Traffic Bar)",
+            font=FONT_SMALL_BOLD, fg=FG_PRIMARY, bg=BG_CARD, anchor='w',
+        ).pack(fill=tk.X, pady=(0, 3))
+
+        cap_row1 = tk.Frame(log_frame, bg=BG_CARD)
+        cap_row1.pack(fill=tk.X, pady=2)
+        tk.Label(cap_row1, text="Capture Folder:", font=FONT_SMALL, fg=FG_SECONDARY, bg=BG_CARD).pack(side='left')
+        self.capture_dir_label = tk.Label(
+            cap_row1, text=app.capture_dir,
+            font=FONT_SMALL_BOLD, fg=FG_ACCENT, bg=BG_CARD, anchor='w',
+        )
+        self.capture_dir_label.pack(side='left', padx=6, fill=tk.X, expand=True)
+        self._make_btn(
+            cap_row1, "Open Folder", app.open_capture_dir,
+            kind="secondary", font=FONT_SMALL, padx=8, pady=2,
+        ).pack(side='right', padx=(4, 0))
+        self._make_btn(
+            cap_row1, "Browse...", app.browse_capture_dir,
+            kind="secondary", font=FONT_SMALL, padx=8, pady=2,
+        ).pack(side='right')
+
+        cap_row2 = tk.Frame(log_frame, bg=BG_CARD)
+        cap_row2.pack(fill=tk.X, pady=(3, 0))
+        tk.Label(cap_row2, text="Format:", font=FONT_SMALL, fg=FG_SECONDARY, bg=BG_CARD).pack(side='left')
+        self._cap_fmt_labels = {
+            "log": "Hex Log (.log) [Default]",
+            "jsonl": "JSON Lines (.jsonl)",
+            "csv": "CSV (.csv)",
+        }
+        self._cap_label_to_key = {v: k for k, v in self._cap_fmt_labels.items()}
+        cur_fmt = str(app.capture_format_var.get() or "log").lower()
+        self._cap_fmt_combo_var = tk.StringVar(
+            value=self._cap_fmt_labels.get(cur_fmt, self._cap_fmt_labels["log"])
+        )
+        self.capture_format_combo = ttk.Combobox(
+            cap_row2,
+            textvariable=self._cap_fmt_combo_var,
+            values=list(self._cap_fmt_labels.values()),
+            state="readonly",
+            width=24,
+            font=FONT_SMALL,
+        )
+        self.capture_format_combo.pack(side='left', padx=(6, 12))
+
+        def _on_cap_fmt_selected(_ev=None):
+            key = self._cap_label_to_key.get(self._cap_fmt_combo_var.get(), "log")
+            app.capture_format_var.set(key)
+            app.on_capture_settings_changed()
+
+        self.capture_format_combo.bind("<<ComboboxSelected>>", _on_cap_fmt_selected)
+
+        ttk.Checkbutton(
+            cap_row2,
+            text="Include ASCII preview",
+            variable=app.capture_include_ascii_var,
+            style="CardSmall.TCheckbutton",
+            command=app.on_capture_settings_changed,
+        ).pack(side='left')
+
+        cap_row3 = tk.Frame(log_frame, bg=BG_CARD)
+        cap_row3.pack(fill=tk.X, pady=(3, 0))
+        ttk.Checkbutton(
+            cap_row3,
+            text="Auto-start capture when Bridge starts (auto-saves on Stop)",
+            variable=app.capture_auto_start_var,
+            style="CardSmall.TCheckbutton",
+            command=app.on_capture_settings_changed,
+        ).pack(side='left')
+
+        tk.Label(
+            log_frame,
+            text=(
+                "Stores 100% untruncated TX/RX hex + UART framing (baud, bits, parity, stop bits) + "
+                "overrun/gap-skip corruption markers (no RTT/Wi-Fi noise). Continues even if GUI Data Traffic is paused."
+            ),
+            font=FONT_SMALL,
+            fg=FG_SECONDARY,
+            bg=BG_CARD,
+            anchor='w',
+            justify='left',
+            wraplength=scale_px(580, self._dpi_scale()),
+        ).pack(fill=tk.X, pady=(3, 0))
+
+    def refresh_capture_settings_ui(self):
+        app = self.app
+        try:
+            if hasattr(self, 'capture_dir_label') and self.capture_dir_label.winfo_exists():
+                self.capture_dir_label.config(text=app.capture_dir)
+            if hasattr(self, '_cap_fmt_combo_var') and hasattr(self, '_cap_fmt_labels'):
+                cur_fmt = str(app.capture_format_var.get() or "log").lower()
+                self._cap_fmt_combo_var.set(self._cap_fmt_labels.get(cur_fmt, self._cap_fmt_labels["log"]))
+        except Exception:
+            pass
+
     def _build_esp_host_settings(self, parent):
         app = self.app
         host_frame = self._make_card(parent, "ESP Address & Discovery", padx=10, pady=6)

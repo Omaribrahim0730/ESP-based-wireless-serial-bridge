@@ -5,6 +5,43 @@ Format: Newest changes at the top. EVERY code, firmware, script, or config
 change MUST be logged here briefly — even when VERSION is not bumped.
 ================================================================================
 
+[v7.0.9] - 2026-12-28
+- Over-the-Air 802.11 Sniffer-Proven Latency & Reliability Fixes (`bridge/bridge_engine.py`,
+  `scripts/wifi_tuning_mode.ps1`, `bridge/config.py`, `tests/test_ultimate_bridge_suite.py`):
+  - **Raised PC Adaptive ARQ Floor from `10 ms` -> `12 ms` (`bridge/bridge_engine.py`):**
+    Monitor-mode captures showed ~98% of non-scan PC-ARQ resends at `10.0-11.5 ms` returned
+    `FLAG_DUP_ACK` while 802.11 MAC retries were still finishing. Raising the floor to `12 ms`
+    (`12 -> 12 -> 16.8 -> 24 -> 36 -> 80 ms`) cuts premature duplicate airtime pollution while
+    keeping 2-retry recovery tight at `24 ms`.
+  - **Silenced & Restored Windows SSDP Discovery (`SSDPSRV` + `upnphost`) in Low-Latency Wi-Fi
+    Mode (`scripts/wifi_tuning_mode.ps1`, `bridge/config.py`):** Stops `SSDPSRV` under
+    `bg_services` (snapshotting & restoring both `SSDPSRV` and dependent `upnphost` on `-Disable`)
+    to eliminate repeatable `19-21 ms` ESP SoftAP post-Beacon SSDP multicast reflection bursts.
+  - **Fixed Low-Latency Wi-Fi Rollback When PC Mobile Hotspot Is Already Active
+    (`scripts/wifi_tuning_mode.ps1`):** When `$pcHotspotActive` is true (and no explicit `-Ssid`
+    was requested), ignores any stale client Wi-Fi association (e.g. vanished `ESP-01S_Bridge`
+    SoftAP after switching ESP to STA mode) instead of failing post-restart client verification
+    and rolling back Low-Latency Wi-Fi.
+  - Added regression test `test_b53_sniffer_proven_arq_12ms_ssdp_and_hotspot_guard` (and updated
+    `test_b31`/`test_b33` to the `12 ms` floor).
+- Added 1-Click Raw Hex & UART Framing Data Capture (`bridge/core/data_capture.py`,
+  `bridge/bridge_engine.py`, `bridge/main_gui.py`, `bridge/gui/settings_window.py`,
+  `tests/test_ultimate_bridge_suite.py`):
+  - Added dedicated non-blocking `DataCaptureRecorder` (`bridge/core/data_capture.py`) running on a
+    background writer thread (bounded 16,384-item queue, 0.5 s flush) so disk writes add zero
+    latency to real-time serial/UDP threads.
+  - Records 100% untruncated TX/RX hex payloads (no 32-byte limit), UART framing changes (baudrate,
+    data bits, parity, stop bits, purge), inter-frame `+Δms` gaps, optional ASCII preview, and
+    data-integrity corruption/loss markers ONLY (`ESP_RX_OVERRUN`, `GAP_SKIP`, `SERIAL_DROP`,
+    `STRICT_ABORT`, `CAPTURE_OVERFLOW`) with zero RTT/Wi-Fi clutter.
+  - Supports Hex Log (`.log`, default), JSON Lines (`.jsonl`), and CSV (`.csv`), completely
+    decoupled from GUI Data Traffic `Pause`.
+  - Added 1-click `● Record` / `■ Rec (frames | size)` toggle button in the main `Data Traffic`
+    toolbar (auto-timestamped files, zero modal dialog friction) plus persistent Capture Folder /
+    `Open Folder` / Format / ASCII preview / Auto-start controls in `Settings -> Logging & Diagnostics`.
+  - Added regression tests `test_b51_data_capture_recorder_formats_and_integrity_markers` and
+    `test_b52_data_capture_engine_and_gui_one_click_wiring`.
+
 [v7.0.8] - 2026-12-25
 - Added One-Command Release Automation (`tools/ship_release.py`, `CONTRIBUTING.md`):
   - Automates SemVer bump (`tools/bump_version.py`), `[Unreleased ...]` changelog promotion &

@@ -824,7 +824,18 @@ if ($Mode -eq 'Apply') {
     $targetSsid = if ($Ssid) { $Ssid } else { $initialConn.Ssid }
     $targetProfile = if ($initialConn.Profile) { $initialConn.Profile } else { $targetSsid }
     $currentBand = $initialConn.Band
+    # When PC Mobile Hotspot is active (unless caller explicitly pinned a client -Ssid),
+    # operate in pure Hotspot host mode so a stale client association (e.g. vanished ESP SoftAP
+    # right after switching ESP to STA mode) cannot cause a false rollback on adapter reload.
     $hasClientSsid = ($initialConn.State -eq 'connected' -and [bool]$targetSsid)
+    if ($pcHotspotActive -and -not $Ssid) {
+        if ($hasClientSsid) {
+            Write-Host "  [INFO] PC Mobile Hotspot is active; ignoring stale client Wi-Fi SSID '$targetSsid' during Low-Latency apply." -ForegroundColor Cyan
+        }
+        $hasClientSsid = $false
+        $targetSsid = ''
+        $targetProfile = ''
+    }
 
     if (-not $hasClientSsid -and -not $pcHotspotActive) {
         Write-Host "[ERROR] Wi-Fi is not currently connected to any network (State: $($initialConn.State))." -ForegroundColor Red
@@ -889,12 +900,14 @@ if ($Mode -eq 'Apply') {
         }
 
         $svcMap = @{}
-        foreach ($sObj in (Get-Service -Name 'lfsvc','wcncsvc','ZeroConfigService' -ErrorAction SilentlyContinue)) {
+        foreach ($sObj in (Get-Service -Name 'lfsvc','wcncsvc','ZeroConfigService','SSDPSRV','upnphost' -ErrorAction SilentlyContinue)) {
             $svcMap[$sObj.Name.ToLower()] = $sObj
         }
         $lfSvcObj = $svcMap['lfsvc']
         $wcnSvcObj = $svcMap['wcncsvc']
         $zeroCfgObj = $svcMap['zeroconfigservice']
+        $ssdpSvcObj = $svcMap['ssdpsrv']
+        $upnpSvcObj = $svcMap['upnphost']
         $ncsiProps = Get-ItemProperty $ncsiKey -ErrorAction SilentlyContinue
         $mmcssProps = Get-ItemProperty $mmcssKey -ErrorAction SilentlyContinue
         $wlanPwr = Get-PowerCfgIndices '19cbb8fa-5279-450e-9fac-8a3d5fedd0c1' '12bbebe6-58d6-4636-95bb-3217ef867c1a' 0 2
@@ -939,6 +952,9 @@ if ($Mode -eq 'Apply') {
             WcncsvcStartType         = if ($existingBackup -and $existingBackup.Active -and $existingBackup.WcncsvcStartType) { [string]$existingBackup.WcncsvcStartType } elseif ($wcnSvcObj) { [string]$wcnSvcObj.StartType } else { 'Manual' }
             ZeroConfigRunning        = if ($existingBackup -and $existingBackup.Active -and $null -ne $existingBackup.ZeroConfigRunning) { [bool]$existingBackup.ZeroConfigRunning } elseif ($zeroCfgObj) { $zeroCfgObj.Status -eq 'Running' } else { $false }
             ZeroConfigStartType      = if ($existingBackup -and $existingBackup.Active -and $existingBackup.ZeroConfigStartType) { [string]$existingBackup.ZeroConfigStartType } elseif ($zeroCfgObj) { [string]$zeroCfgObj.StartType } else { 'Automatic' }
+            SsdpRunning              = if ($existingBackup -and $existingBackup.Active -and $null -ne $existingBackup.SsdpRunning) { [bool]$existingBackup.SsdpRunning } elseif ($ssdpSvcObj) { $ssdpSvcObj.Status -eq 'Running' } else { $false }
+            SsdpStartType            = if ($existingBackup -and $existingBackup.Active -and $existingBackup.SsdpStartType) { [string]$existingBackup.SsdpStartType } elseif ($ssdpSvcObj) { [string]$ssdpSvcObj.StartType } else { 'Manual' }
+            UpnpRunning              = if ($existingBackup -and $existingBackup.Active -and $null -ne $existingBackup.UpnpRunning) { [bool]$existingBackup.UpnpRunning } elseif ($upnpSvcObj) { $upnpSvcObj.Status -eq 'Running' } else { $false }
             NcsiEnableActiveProbing  = if ($existingBackup -and $existingBackup.Active -and $null -ne $existingBackup.NcsiEnableActiveProbing) { $existingBackup.NcsiEnableActiveProbing } elseif ($ncsiProps -and $null -ne $ncsiProps.EnableActiveProbing) { $ncsiProps.EnableActiveProbing } else { 1 }
             NetworkThrottlingIndex   = if ($existingBackup -and $existingBackup.Active -and $null -ne $existingBackup.NetworkThrottlingIndex) { $existingBackup.NetworkThrottlingIndex } elseif ($mmcssProps -and $null -ne $mmcssProps.NetworkThrottlingIndex) { $mmcssProps.NetworkThrottlingIndex } else { 10 }
             SystemResponsiveness     = if ($existingBackup -and $existingBackup.Active -and $null -ne $existingBackup.SystemResponsiveness) { $existingBackup.SystemResponsiveness } elseif ($mmcssProps -and $null -ne $mmcssProps.SystemResponsiveness) { $mmcssProps.SystemResponsiveness } else { 20 }
@@ -978,12 +994,14 @@ if ($Mode -eq 'Apply') {
         $lfObj = Get-Service -Name 'lfsvc' -ErrorAction SilentlyContinue
         $wcObj = Get-Service -Name 'wcncsvc' -ErrorAction SilentlyContinue
         $zcObj = Get-Service -Name 'ZeroConfigService' -ErrorAction SilentlyContinue
-        if (-not $lfObj -and -not $wcObj -and -not $zcObj) {
+        $ssdpObj = Get-Service -Name 'SSDPSRV' -ErrorAction SilentlyContinue
+        if (-not $lfObj -and -not $wcObj -and -not $zcObj -and -not $ssdpObj) {
             Set-OptResult 'bg_services' 'Not supported'
         } else {
             $needStop = ($lfObj -and ($lfObj.Status -eq 'Running' -or $lfObj.StartType -ne 'Disabled')) -or
                         ($wcObj -and ($wcObj.Status -eq 'Running' -or $wcObj.StartType -ne 'Disabled')) -or
-                        ($zcObj -and ($zcObj.Status -eq 'Running' -or $zcObj.StartType -ne 'Disabled'))
+                        ($zcObj -and ($zcObj.Status -eq 'Running' -or $zcObj.StartType -ne 'Disabled')) -or
+                        ($ssdpObj -and ($ssdpObj.Status -eq 'Running' -or $ssdpObj.StartType -ne 'Disabled'))
             if ($needStop) {
                 if ($lfObj -and ($lfObj.Status -eq 'Running' -or $lfObj.StartType -ne 'Disabled')) {
                     Step "Stop & temporarily disable Windows Geolocation Service 'lfsvc' (prevents Trigger-Start BSSID scans)" {
@@ -1003,13 +1021,19 @@ if ($Mode -eq 'Apply') {
                         Stop-Service -Name 'ZeroConfigService' -Force -ErrorAction SilentlyContinue
                     }
                 }
+                if ($ssdpObj -and ($ssdpObj.Status -eq 'Running' -or $ssdpObj.StartType -ne 'Disabled')) {
+                    Step "Stop & temporarily disable SSDP Discovery 'SSDPSRV' (stops 239.255.255.250 multicast bursts reflected by ESP SoftAP)" {
+                        Set-Service -Name 'SSDPSRV' -StartupType Disabled -ErrorAction SilentlyContinue
+                        Stop-Service -Name 'SSDPSRV' -Force -ErrorAction SilentlyContinue
+                    }
+                }
                 Set-OptResult 'bg_services' 'Applied'
             } else {
                 Set-OptResult 'bg_services' 'Already set'
             }
         }
     } else {
-        Write-Host "  [SKIP] Background scan services 'lfsvc'/'wcncsvc'/'ZeroConfigService' (disabled by user)" -ForegroundColor DarkGray
+        Write-Host "  [SKIP] Background scan/discovery services 'lfsvc'/'wcncsvc'/'ZeroConfigService'/'SSDPSRV' (disabled by user)" -ForegroundColor DarkGray
         Set-OptResult 'bg_services' 'Skipped (OFF)'
     }
 
@@ -1576,9 +1600,9 @@ else {
         }
     }
 
-    Step "Restore Windows Geolocation ('lfsvc'), Connect Now ('wcncsvc') & Intel PROSet ('ZeroConfigService')" {
+    Step "Restore Windows Geolocation ('lfsvc'), Connect Now ('wcncsvc'), Intel PROSet ('ZeroConfigService') & SSDP ('SSDPSRV')" {
         $revSvcMap = @{}
-        foreach ($sObj in (Get-Service -Name 'lfsvc','wcncsvc','ZeroConfigService' -ErrorAction SilentlyContinue)) {
+        foreach ($sObj in (Get-Service -Name 'lfsvc','wcncsvc','ZeroConfigService','SSDPSRV','upnphost' -ErrorAction SilentlyContinue)) {
             $revSvcMap[$sObj.Name.ToLower()] = $sObj
         }
         $lfRev = $revSvcMap['lfsvc']
@@ -1600,6 +1624,18 @@ else {
             if ((($backup -and $backup.ZeroConfigRunning) -or (-not $backup -and $zcStart -eq 'Automatic')) -and $zcRev.Status -ne 'Running') {
                 Start-Service -Name 'ZeroConfigService' -ErrorAction SilentlyContinue
             }
+        }
+        $ssdpRev = $revSvcMap['ssdpsrv']
+        if ($ssdpRev) {
+            $ssdpStart = if ($backup -and $backup.SsdpStartType -and $backup.SsdpStartType -ne 'Disabled') { [string]$backup.SsdpStartType } elseif ($ssdpRev.StartType -eq 'Disabled') { 'Manual' } else { $null }
+            if ($ssdpStart -and $ssdpRev.StartType -ne $ssdpStart) { Set-Service -Name 'SSDPSRV' -StartupType $ssdpStart -ErrorAction SilentlyContinue }
+            if ($backup -and $backup.SsdpRunning -and $ssdpRev.Status -ne 'Running') {
+                Start-Service -Name 'SSDPSRV' -ErrorAction SilentlyContinue
+            }
+        }
+        $upnpRev = $revSvcMap['upnphost']
+        if ($upnpRev -and $backup -and $backup.UpnpRunning -and $upnpRev.Status -ne 'Running') {
+            Start-Service -Name 'upnphost' -ErrorAction SilentlyContinue
         }
     }
 
