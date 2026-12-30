@@ -39,6 +39,12 @@ from .theme import (
     FONT_SMALL_BOLD,
     FONT_SMALL_ITALIC,
     FONT_MONO_BOLD,
+    get_palette,
+    normalize_theme_mode,
+    apply_theme_to_widget_tree,
+    apply_windows_titlebar_theme,
+    tag_widget_role,
+    get_windows_work_area,
     make_styled_button,
     scale_px,
 )
@@ -103,33 +109,49 @@ class SettingsWindow:
         self._scanned_ssids_map = {}
         self.wifi_opt_badge_labels = {}
 
+    def _palette(self) -> dict:
+        if hasattr(self.app, "get_active_theme_palette"):
+            return self.app.get_active_theme_palette()
+        return get_palette()
+
     def _make_btn(self, parent, text, command, kind="secondary", font=FONT_UI_BOLD, padx=10, pady=3, width=None):
         return make_styled_button(parent, text, command, kind=kind, font=font, padx=padx, pady=pady, width=width)
 
     def _make_card(self, parent, title, padx=8, pady=4):
         scale = self._dpi_scale()
+        p = self._palette()
         return tk.LabelFrame(
             parent,
             text=f" {title} ",
             font=FONT_CARD_TITLE,
-            fg=FG_PRIMARY,
-            bg=BG_CARD,
+            fg=p["fg_primary"],
+            bg=p["bg_card"],
             bd=1,
-            relief="groove",
+            relief="solid" if p["is_dark"] else "groove",
+            highlightbackground=p["border"],
+            highlightcolor=p["border"],
             padx=scale_px(padx, scale),
             pady=scale_px(pady, scale),
         )
 
     def _make_subcard(self, parent, title, padx=6, pady=4):
         scale = self._dpi_scale()
-        return tk.LabelFrame(
-            parent,
-            text=f" {title} ",
-            font=FONT_SMALL_BOLD,
-            bg=BG_CARD,
-            fg=FG_SECONDARY,
-            padx=scale_px(padx, scale),
-            pady=scale_px(pady, scale),
+        p = self._palette()
+        return tag_widget_role(
+            tk.LabelFrame(
+                parent,
+                text=f" {title} ",
+                font=FONT_SMALL_BOLD,
+                bg=p["bg_card"],
+                fg=p["fg_secondary"],
+                bd=1,
+                relief="solid" if p["is_dark"] else "groove",
+                highlightbackground=p["border"],
+                highlightcolor=p["border"],
+                padx=scale_px(padx, scale),
+                pady=scale_px(pady, scale),
+            ),
+            "subcard",
         )
 
     def _dpi_scale(self) -> float:
@@ -148,9 +170,9 @@ class SettingsWindow:
         return base_w
 
     def _compute_active_height(self) -> int:
-        """Calculate the exact window height needed to fit the currently active tab without bottom whitespace."""
+        """Calculate one consistent height that cleanly fits ALL 5 tabs without jumping between tabs."""
         scale = self._dpi_scale()
-        fallback_h = scale_px(480, scale)
+        fallback_h = scale_px(520, scale)
         if not self.win or not tk.Toplevel.winfo_exists(self.win):
             return fallback_h
         try:
@@ -160,45 +182,49 @@ class SettingsWindow:
                 return fallback_h
             tab_widgets = [self.notebook.nametowidget(t) for t in tabs]
             max_tab_h = max(w.winfo_reqheight() for w in tab_widgets)
-            nb_hdr_h = max(scale_px(32, scale), self.notebook.winfo_reqheight() - max_tab_h)
-            win_extra_h = max(scale_px(52, scale), self.win.winfo_reqheight() - self.notebook.winfo_reqheight())
-            sel = self.notebook.select()
-            active_tab = self.notebook.nametowidget(sel) if sel else tab_widgets[0]
-            return active_tab.winfo_reqheight() + nb_hdr_h + win_extra_h
+            nb_hdr_h = max(scale_px(34, scale), self.notebook.winfo_reqheight() - max_tab_h)
+            win_extra_h = max(scale_px(56, scale), self.win.winfo_reqheight() - self.notebook.winfo_reqheight())
+            desired_h = max_tab_h + nb_hdr_h + win_extra_h
+            _, _, _, wa_h = get_windows_work_area(self.root)
+            return min(desired_h, max(scale_px(440, scale), int(wa_h * 0.92)))
         except Exception:
             return fallback_h
 
     def _adjust_window_height(self, event=None):
-        """Resize the Settings window height to fit the active tab while keeping its current (x, y) position."""
+        """Ensure the Settings window remains at its consistent height (never jumps across tabs)."""
         if not self.win or not tk.Toplevel.winfo_exists(self.win):
             return
         try:
             w = self._scaled_window_width()
             h = self._compute_active_height()
-            self.win.geometry(f"{w}x{h}")
+            cur_w = self.win.winfo_width()
+            cur_h = self.win.winfo_height()
+            if abs(cur_w - w) > 4 or abs(cur_h - h) > 4:
+                self.win.geometry(f"{w}x{h}")
         except Exception:
             pass
 
     def _reset_to_default_position(self):
-        """Reset the Settings window to its default position (centered over the main GUI window) and size."""
+        """Reset the Settings window centered over the main GUI and clamped inside the screen work area."""
         if not self.win or not tk.Toplevel.winfo_exists(self.win):
             return
         try:
             w = self._scaled_window_width()
             h = self._compute_active_height()
+            wa_l, wa_t, wa_w, wa_h = get_windows_work_area(self.root)
             self.root.update_idletasks()
             rx = self.root.winfo_rootx()
             ry = self.root.winfo_rooty()
             rw = self.root.winfo_width()
             rh = self.root.winfo_height()
             if rw > 100 and rh > 100:
-                x = max(0, rx + (rw - w) // 2)
-                y = max(0, ry + (rh - h) // 2)
+                x = rx + (rw - w) // 2
+                y = ry + (rh - h) // 2
             else:
-                sw = self.win.winfo_screenwidth()
-                sh = self.win.winfo_screenheight()
-                x = max(0, (sw - w) // 2)
-                y = max(0, (sh - h) // 2)
+                x = wa_l + (wa_w - w) // 2
+                y = wa_t + (wa_h - h) // 2
+            x = max(wa_l, min(x, wa_l + max(0, wa_w - w)))
+            y = max(wa_t, min(y, wa_t + max(0, wa_h - h)))
             self.win.geometry(f"{w}x{h}+{x}+{y}")
         except Exception:
             pass
@@ -212,9 +238,11 @@ class SettingsWindow:
     def show(self):
         """Open the settings window at its default position, or bring it to front if already open."""
         if self.win and tk.Toplevel.winfo_exists(self.win):
+            self.apply_theme(self._palette())
             self.update_view()
             self._reset_to_default_position()
             self.win.deiconify()
+            apply_windows_titlebar_theme(self.win, self._palette()["is_dark"])
             self.win.lift()
             self.win.focus_force()
             return
@@ -267,8 +295,8 @@ class SettingsWindow:
 
         self.notebook.add(tab_conn, text=" Connection ")
         self.notebook.add(tab_framing, text=" Serial Framing ")
-        self.notebook.add(tab_esp_rf, text=" ESP Wi-Fi & RF ")
-        self.notebook.add(tab_diag_ota, text=" Diagnostics & Firmware ")
+        self.notebook.add(tab_esp_rf, text=" ESP Wi-Fi & OTA ")
+        self.notebook.add(tab_diag_ota, text=" Diagnostics & Logs ")
         self.notebook.add(tab_wifi_opt, text=" Low-Latency Wi-Fi ")
         self.notebook.bind("<<NotebookTabChanged>>", self._adjust_window_height)
 
@@ -277,17 +305,38 @@ class SettingsWindow:
         self._build_pc_hotspot_settings(tab_conn)
         self._build_policy_settings(tab_framing)
         self._build_esp_wifi_rf_settings(tab_esp_rf)
+        self._build_ota_settings(tab_esp_rf)
         self._build_vcc_diagnostics_settings(tab_diag_ota)
         self._build_logging_settings(tab_diag_ota)
-        self._build_ota_settings(tab_diag_ota)
         self._build_low_latency_wifi_settings(tab_wifi_opt)
 
+        self.apply_theme(self._palette())
         self.update_view()
         self._reset_to_default_position()
         if show:
             win.deiconify()
+            apply_windows_titlebar_theme(win, self._palette()["is_dark"])
             win.lift()
             win.focus_force()
+
+    def apply_theme(self, palette: dict = None):
+        """Repaint the Settings window and all 5 tabs live when theme switches."""
+        if not self.win or not tk.Toplevel.winfo_exists(self.win):
+            return
+        p = palette or self._palette()
+        try:
+            apply_theme_to_widget_tree(self.win, p)
+            apply_windows_titlebar_theme(self.win, p["is_dark"])
+            if hasattr(self, "port_status_label") and self.port_status_label.winfo_exists():
+                if self.app.connected_to_com and self.app.mapped_port:
+                    self.port_status_label.config(fg=p["status_ok"], bg=p["bg_card"])
+                else:
+                    self.port_status_label.config(fg=p["fg_accent"], bg=p["bg_card"])
+            self.update_vcc_status_ui()
+            self.refresh_wifi_tuning_tab()
+            self.update_pc_hotspot_ui()
+        except Exception:
+            pass
 
     def _build_port_settings(self, parent):
         app = self.app
@@ -346,7 +395,7 @@ class SettingsWindow:
         )
         self.combobox.pack(side='right', padx=6)
 
-        drv_sep = tk.Frame(port_frame, bg="#CBD5E1", height=1)
+        drv_sep = tag_widget_role(tk.Frame(port_frame, bg=self._palette()["divider"], height=1), "divider")
         drv_sep.pack(fill=tk.X, pady=(6, 5))
 
         drv_row = tk.Frame(port_frame, bg=BG_CARD)
@@ -812,6 +861,7 @@ class SettingsWindow:
 
     def update_pc_hotspot_ui(self):
         app = self.app
+        p = self._palette()
         try:
             any_busy = bool(
                 app.pc_hotspot_busy
@@ -821,19 +871,21 @@ class SettingsWindow:
             )
             if hasattr(self, 'pc_hotspot_status_lbl') and self.pc_hotspot_status_lbl.winfo_exists():
                 if any_busy:
-                    self.pc_hotspot_status_lbl.config(text="Mode: Working...", fg=ACCENT_AMBER)
+                    self.pc_hotspot_status_lbl.config(text="Mode: Working...", fg=p["status_warn"], bg=p["bg_card"])
                 elif app.pc_hotspot_active:
                     self.pc_hotspot_status_lbl.config(
                         text=f"Active: PC Host ({app.pc_hotspot_ip} - 2.4 GHz)",
-                        fg=ACCENT_GREEN,
+                        fg=p["status_ok"],
+                        bg=p["bg_card"],
                     )
                 elif app.wifi_tuning_active:
                     self.pc_hotspot_status_lbl.config(
                         text="Active: ESP Host (192.168.4.1)",
-                        fg=ACCENT_GREEN,
+                        fg=p["status_ok"],
+                        bg=p["bg_card"],
                     )
                 else:
-                    self.pc_hotspot_status_lbl.config(text="Mode: OFF (Normal Wi-Fi)", fg=FG_SECONDARY)
+                    self.pc_hotspot_status_lbl.config(text="Mode: OFF (Normal Wi-Fi)", fg=p["fg_secondary"], bg=p["bg_card"])
             btn_state = 'disabled' if any_busy else 'normal'
             if hasattr(self, 'find_esp_hotspot_btn') and self.find_esp_hotspot_btn.winfo_exists():
                 self.find_esp_hotspot_btn.config(state=btn_state)
@@ -1039,10 +1091,11 @@ class SettingsWindow:
         try:
             if not self.vcc_diag_status_lbl.winfo_exists():
                 return
+            p = self._palette()
             if self.app.vcc_monitor_var.get():
-                self.vcc_diag_status_lbl.config(text="Active (2 Hz idle)", fg=ACCENT_GREEN)
+                self.vcc_diag_status_lbl.config(text="Active (2 Hz idle)", fg=p["status_ok"], bg=p["bg_card"])
             else:
-                self.vcc_diag_status_lbl.config(text="Disabled (0 jitter)", fg=FG_SECONDARY)
+                self.vcc_diag_status_lbl.config(text="Disabled (0 jitter)", fg=p["fg_secondary"], bg=p["bg_card"])
         except Exception:
             pass
 
@@ -1177,14 +1230,15 @@ class SettingsWindow:
 
     def refresh_wifi_tuning_tab(self):
         app = self.app
+        p = self._palette()
         try:
             if hasattr(self, 'wifi_opt_state_lbl') and self.wifi_opt_state_lbl.winfo_exists():
                 if app.wifi_tuning_busy:
-                    self.wifi_opt_state_lbl.config(text="Profile State: Applying / Restoring...", fg=ACCENT_AMBER)
+                    self.wifi_opt_state_lbl.config(text="Profile State: Applying / Restoring...", fg=p["status_warn"], bg=p["bg_card"])
                 elif app.wifi_tuning_active:
-                    self.wifi_opt_state_lbl.config(text="Profile State: ACTIVE", fg=ACCENT_GREEN)
+                    self.wifi_opt_state_lbl.config(text="Profile State: ACTIVE", fg=p["status_ok"], bg=p["bg_card"])
                 else:
-                    self.wifi_opt_state_lbl.config(text="Profile State: OFF (Normal Wi-Fi)", fg=FG_SECONDARY)
+                    self.wifi_opt_state_lbl.config(text="Profile State: OFF (Normal Wi-Fi)", fg=p["fg_secondary"], bg=p["bg_card"])
 
             if hasattr(self, 'wifi_reapply_btn') and self.wifi_reapply_btn.winfo_exists():
                 can_reapply = bool(app.wifi_tuning_active and not app.wifi_tuning_busy)
@@ -1196,17 +1250,17 @@ class SettingsWindow:
                     continue
                 status = results.get(opt_key, "")
                 if not status:
-                    badge.config(text="—", fg=FG_SECONDARY)
+                    badge.config(text="—", fg=p["fg_secondary"], bg=p["bg_card"])
                 elif status == "Applied":
-                    badge.config(text="Applied", fg=ACCENT_GREEN)
+                    badge.config(text="Applied", fg=p["status_ok"], bg=p["bg_card"])
                 elif status in ("Already set", "Protected (Hotspot)"):
-                    badge.config(text=status, fg=ACCENT_TEAL)
+                    badge.config(text=status, fg=p["status_teal"], bg=p["bg_card"])
                 elif status == "Not supported":
-                    badge.config(text="Not supported", fg=ACCENT_AMBER)
+                    badge.config(text="Not supported", fg=p["status_warn"], bg=p["bg_card"])
                 elif status == "Skipped (OFF)":
-                    badge.config(text="Skipped (OFF)", fg=FG_SECONDARY)
+                    badge.config(text="Skipped (OFF)", fg=p["fg_secondary"], bg=p["bg_card"])
                 else:
-                    badge.config(text=status, fg=FG_SECONDARY)
+                    badge.config(text=status, fg=p["fg_secondary"], bg=p["bg_card"])
         except Exception:
             pass
 
@@ -1741,11 +1795,12 @@ class SettingsWindow:
 
         app = self.app
         try:
+            p = self._palette()
             if hasattr(self, 'port_status_label'):
                 if app.connected_to_com and app.mapped_port:
-                    self.port_status_label.config(text=f"Connected: {app.mapped_port}", fg=ACCENT_GREEN)
+                    self.port_status_label.config(text=f"Connected: {app.mapped_port}", fg=p["status_ok"], bg=p["bg_card"])
                 else:
-                    self.port_status_label.config(text="Current port: Not connected", fg=FG_ACCENT)
+                    self.port_status_label.config(text="Current port: Not connected", fg=p["fg_accent"], bg=p["bg_card"])
             if hasattr(self, 'log_file_label'):
                 self.log_file_label.config(text=app.log_file_path or "No file selected")
             if hasattr(self, 'parity_menu'):

@@ -68,6 +68,18 @@ from gui.theme import (
     FONT_SMALL_BOLD,
     FONT_MONO,
     FONT_MONO_BOLD,
+    DEFAULT_THEME_MODE,
+    VALID_THEME_MODES,
+    normalize_theme_mode,
+    resolve_theme_mode,
+    set_active_palette,
+    get_palette,
+    configure_ttk_styles,
+    apply_theme_to_widget_tree,
+    apply_windows_titlebar_theme,
+    style_tk_menu,
+    tag_widget_role,
+    get_windows_work_area,
     make_styled_button,
     attach_tooltip,
     enable_windows_dpi_awareness,
@@ -454,18 +466,21 @@ class TuningBridgeApp:
                 self.root.iconbitmap(default=_ico)
             except Exception:
                 pass
-        sw = self.root.winfo_screenwidth()
-        sh = self.root.winfo_screenheight()
-        init_w = min(scale_px(840, self.dpi_scale), int(sw * 0.92))
-        init_h = min(scale_px(660, self.dpi_scale), int(sh * 0.90))
-        min_w = min(scale_px(740, self.dpi_scale), init_w)
+        wa_l, wa_t, wa_w, wa_h = get_windows_work_area(self.root)
+        init_w = min(scale_px(840, self.dpi_scale), int(wa_w * 0.92))
+        init_h = min(scale_px(660, self.dpi_scale), int(wa_h * 0.88))
+        min_w = min(scale_px(650, self.dpi_scale), init_w)
         min_h = min(scale_px(500, self.dpi_scale), init_h)
-        self.root.geometry(f"{init_w}x{init_h}")
+        init_x = wa_l + max(0, (wa_w - init_w) // 2)
+        init_y = wa_t + max(0, (wa_h - init_h) // 2)
+        self.root.geometry(f"{init_w}x{init_h}+{init_x}+{init_y}")
         self.root.minsize(min_w, min_h)
-        self.root.configure(bg=BG_WINDOW)
+
+        self._init_state()
+        self._theme_palette = set_active_palette(resolve_theme_mode(self.theme_mode_var.get()))
+        self.root.configure(bg=self._theme_palette["bg_window"])
 
         self._configure_ttk_theme()
-        self._init_state()
         self._init_logging()
         self._build_status_bar(root)
         self._build_log_area(root)
@@ -475,6 +490,7 @@ class TuningBridgeApp:
         self.settings_window = None  # Aliased dynamically
         self.telemetry_graph = TelemetryGraphWindow(self)
 
+        self.apply_theme(persist=False)
         self.root.protocol("WM_DELETE_WINDOW", self.on_exit)
 
         self.logger.info(
@@ -488,26 +504,8 @@ class TuningBridgeApp:
 
     def _configure_ttk_theme(self):
         try:
-            style = ttk.Style(self.root)
-            available = style.theme_names()
-            if 'vista' in available:
-                style.theme_use('vista')
-            elif 'clam' in available:
-                style.theme_use('clam')
-
-            style.configure("TNotebook", background=BG_WINDOW, borderwidth=0)
-            style.configure(
-                "TNotebook.Tab",
-                font=FONT_UI_BOLD,
-                padding=(scale_px(9, self.dpi_scale), scale_px(5, self.dpi_scale)),
-            )
-            style.configure("TFrame", background=BG_WINDOW)
-            style.configure("Card.TCheckbutton", background=BG_CARD, foreground=FG_PRIMARY, font=FONT_UI)
-            style.configure("CardSmall.TCheckbutton", background=BG_CARD, foreground=FG_PRIMARY, font=FONT_SMALL)
-            style.configure("Card.TRadiobutton", background=BG_CARD, foreground=FG_PRIMARY, font=FONT_UI)
-            style.map("Card.TCheckbutton", background=[("active", BG_CARD)])
-            style.map("CardSmall.TCheckbutton", background=[("active", BG_CARD)])
-            style.map("Card.TRadiobutton", background=[("active", BG_CARD)])
+            p = getattr(self, "_theme_palette", None) or get_palette()
+            configure_ttk_styles(self.root, p, dpi_scale=self.dpi_scale)
         except Exception:
             pass
 
@@ -515,17 +513,128 @@ class TuningBridgeApp:
         return make_styled_button(parent, text, command, kind=kind, font=font, padx=padx, pady=pady, width=width)
 
     def _make_card(self, parent, title, padx=8, pady=4):
+        p = getattr(self, "_theme_palette", None) or get_palette()
         return tk.LabelFrame(
             parent,
             text=f" {title} ",
             font=FONT_CARD_TITLE,
-            fg=FG_PRIMARY,
-            bg=BG_CARD,
+            fg=p["fg_primary"],
+            bg=p["bg_card"],
             bd=1,
-            relief="groove",
+            relief="solid" if p["is_dark"] else "groove",
+            highlightbackground=p["border"],
+            highlightcolor=p["border"],
             padx=scale_px(padx, self.dpi_scale),
             pady=scale_px(pady, self.dpi_scale),
         )
+
+    def get_active_theme_palette(self) -> dict:
+        return getattr(self, "_theme_palette", None) or get_palette()
+
+    def _update_theme_toggle_btn_ui(self):
+        btn = getattr(self, "theme_toggle_btn", None)
+        if btn is None:
+            return
+        try:
+            if not btn.winfo_exists():
+                return
+            mode = normalize_theme_mode(self.theme_mode_var.get())
+            labels = {
+                "dark": "\u263d Dark",
+                "light": "\u2600 Light",
+                "system": "\u25d0 System",
+            }
+            btn.configure(text=labels.get(mode, "\u263d Dark"))
+        except Exception:
+            pass
+
+    def cycle_theme_mode(self):
+        """Cycle theme mode: Dark -> Light -> System -> Dark on each click."""
+        cur = normalize_theme_mode(self.theme_mode_var.get())
+        nxt = {"dark": "light", "light": "system", "system": "dark"}.get(cur, "dark")
+        self.set_theme_mode(nxt, persist=True)
+
+    def set_theme_mode(self, mode: str, persist: bool = True):
+        """Switch theme mode ('dark', 'light', or 'system') and repaint live."""
+        norm = normalize_theme_mode(mode)
+        self.theme_mode_var.set(norm)
+        self.apply_theme(persist=persist)
+
+    def apply_theme(self, persist: bool = False):
+        """Instantly repaint Main GUI, open Settings tabs, Telemetry Graph, menus, and log tags."""
+        resolved = resolve_theme_mode(self.theme_mode_var.get())
+        p = set_active_palette(resolved)
+        self._theme_palette = p
+
+        try:
+            configure_ttk_styles(self.root, p, dpi_scale=self.dpi_scale)
+        except Exception:
+            pass
+        try:
+            apply_theme_to_widget_tree(self.root, p)
+        except Exception:
+            pass
+        try:
+            apply_windows_titlebar_theme(self.root, p["is_dark"])
+        except Exception:
+            pass
+
+        # Re-color log and Data Traffic text tags for high contrast in the active theme
+        try:
+            if hasattr(self, "sys_log_area") and self.sys_log_area.winfo_exists():
+                self.sys_log_area.tag_configure("warn", foreground=p["log_warn"])
+                self.sys_log_area.tag_configure("err", foreground=p["log_err"])
+                self.sys_log_area.tag_configure("port", foreground=p["log_port"])
+                self.sys_log_area.tag_configure("dbg", foreground=p["log_dbg"])
+            if hasattr(self, "data_log_area") and self.data_log_area.winfo_exists():
+                self.data_log_area.tag_configure("tx", foreground=p["data_tx"])
+                self.data_log_area.tag_configure("rx", foreground=p["data_rx"])
+                self.data_log_area.tag_configure("uart", foreground=p["data_uart"], font=FONT_MONO_BOLD)
+        except Exception:
+            pass
+
+        # Style popup menus
+        style_tk_menu(getattr(self, "quick_actions_menu", None), p)
+        style_tk_menu(getattr(self, "live_rate_menu", None), p)
+        style_tk_menu(getattr(self, "theme_menu", None), p)
+
+        # Refresh dynamic widgets & buttons
+        self._update_theme_toggle_btn_ui()
+        self._update_net_mode_controls_ui()
+        self._update_data_pause_btn_ui()
+        self._last_capture_btn_text = ""
+        self._update_data_record_btn_ui()
+        self._last_telem_ui_state = None
+        try:
+            if hasattr(self, "port_info") and self.port_info.winfo_exists():
+                if self.connected_to_com:
+                    self.port_info.config(fg=p["status_ok"], bg=p["bg_card"])
+                else:
+                    self.port_info.config(fg=p["fg_accent"], bg=p["bg_card"])
+            if hasattr(self, "telemetry_label") and self.telemetry_label.winfo_exists():
+                if self._strict_abort_banner:
+                    self.telemetry_label.config(fg=p["status_err"], bg=p["bg_input"])
+                elif self.engine is None:
+                    self.telemetry_label.config(fg=p["fg_secondary"], bg=p["bg_input"])
+                else:
+                    self.telemetry_label.config(bg=p["bg_input"])
+        except Exception:
+            pass
+
+        # Propagate live repaint to Settings window and Telemetry Graph window
+        if hasattr(self, "settings_dialog") and self.settings_dialog is not None:
+            try:
+                self.settings_dialog.apply_theme(p)
+            except Exception:
+                pass
+        if hasattr(self, "telemetry_graph") and self.telemetry_graph is not None:
+            try:
+                self.telemetry_graph.apply_theme(p)
+            except Exception:
+                pass
+
+        if persist:
+            self.save_gui_settings()
 
     def _init_state(self):
         self.pair_id = None
@@ -568,6 +677,7 @@ class TuningBridgeApp:
         self._ncsi_responder = None
         self.vcc_monitor_var = tk.BooleanVar(value=False)
         self.strict_mode_var = tk.BooleanVar(value=False)
+        self.theme_mode_var = tk.StringVar(value=DEFAULT_THEME_MODE)
         self._strict_abort_banner = None
         self.wifi_tuning_opt_vars = {
             k: tk.BooleanVar(value=True) for k, _, _ in LOW_LATENCY_WIFI_OPTIONS
@@ -711,6 +821,8 @@ class TuningBridgeApp:
                 self.vcc_monitor_var.set(vcc_val)
             if "strict_mode" in data:
                 self.strict_mode_var.set(bool(data["strict_mode"]))
+            if data.get("theme_mode") in VALID_THEME_MODES:
+                self.theme_mode_var.set(normalize_theme_mode(data["theme_mode"]))
             opts_data = data.get("low_latency_wifi_options")
             if not isinstance(opts_data, dict):
                 opts_data = data.get("wifi_tuning_options")
@@ -791,6 +903,7 @@ class TuningBridgeApp:
                 "pc_hotspot_pass": self.pc_hotspot_pass_var.get().strip() if self._pc_hotspot_custom_saved else "",
                 "vcc_monitor_enabled": bool(self.vcc_monitor_var.get()),
                 "strict_mode": bool(self.strict_mode_var.get()),
+                "theme_mode": normalize_theme_mode(self.theme_mode_var.get()),
                 "low_latency_wifi_options": {
                     k: bool(v.get()) for k, v in self.wifi_tuning_opt_vars.items()
                 },
@@ -839,74 +952,134 @@ class TuningBridgeApp:
         self.logger.info(f"=== Log Session Started: {today_str} ===", extra={"category": log_helpers.SYS})
 
     def _build_status_bar(self, root):
+        p = self.get_active_theme_palette()
         header_card = self._make_card(root, f"Wireless UART Bridge v{APP_VERSION} — Live Status & Telemetry", padx=10, pady=6)
         header_card.pack(fill=tk.X, padx=10, pady=(8, 4))
 
-        top_row = tk.Frame(header_card, bg=BG_CARD)
+        top_row = tag_widget_role(tk.Frame(header_card, bg=p["bg_card"]), "card")
         top_row.pack(fill=tk.X, pady=(0, 4))
 
-        self.port_info = tk.Label(
-            top_row,
-            text="Port: Not connected",
-            font=FONT_UI_BOLD,
-            fg=FG_ACCENT,
-            bg=BG_CARD,
-            anchor='w',
+        self.port_info = tag_widget_role(
+            tk.Label(
+                top_row,
+                text="Port: Not connected",
+                font=FONT_UI_BOLD,
+                fg=p["fg_accent"],
+                bg=p["bg_card"],
+                anchor='w',
+            ),
+            "status_dynamic",
         )
         self.port_info.pack(side='left', fill=tk.X, expand=True)
 
-        target_badge_frame = tk.Frame(top_row, bg=BG_CARD)
+        target_badge_frame = tag_widget_role(tk.Frame(top_row, bg=p["bg_card"]), "card")
         target_badge_frame.pack(side='right')
-        tk.Label(target_badge_frame, text="Target ESP:", font=FONT_SMALL, fg=FG_SECONDARY, bg=BG_CARD).pack(side='left', padx=(0, 4))
-        tk.Label(target_badge_frame, textvariable=self.esp_host_var, font=FONT_MONO_BOLD, fg=FG_ACCENT, bg=BG_CARD).pack(side='left')
+        tag_widget_role(
+            tk.Label(target_badge_frame, text="Target ESP:", font=FONT_SMALL, fg=p["fg_secondary"], bg=p["bg_card"]),
+            "fg_secondary",
+        ).pack(side='left', padx=(0, 4))
+        tag_widget_role(
+            tk.Label(target_badge_frame, textvariable=self.esp_host_var, font=FONT_MONO_BOLD, fg=p["fg_accent"], bg=p["bg_card"]),
+            "fg_accent",
+        ).pack(side='left', padx=(0, 8))
 
-        tel_box = tk.Frame(header_card, bg=BG_INPUT, bd=1, relief="solid", padx=8, pady=3)
+        self.theme_toggle_btn = self._make_btn(
+            target_badge_frame,
+            "\u263d Dark",
+            self.cycle_theme_mode,
+            kind="secondary",
+            font=FONT_SMALL_BOLD,
+            padx=7,
+            pady=1,
+        )
+        self.theme_toggle_btn.pack(side='left')
+        attach_tooltip(self.theme_toggle_btn, "Click to cycle theme: Dark \u2192 Light \u2192 Follow Windows System")
+
+        tel_box = tag_widget_role(
+            tk.Frame(
+                header_card,
+                bg=p["bg_input"],
+                bd=0 if p["is_dark"] else 1,
+                relief="flat" if p["is_dark"] else "solid",
+                highlightthickness=1,
+                highlightbackground=p["border"],
+                padx=8,
+                pady=3,
+            ),
+            "input_box",
+        )
         tel_box.pack(fill=tk.X)
-        self.telemetry_label = tk.Label(
-            tel_box,
-            text="UDP Telemetry: Standby",
-            font=FONT_MONO_BOLD,
-            fg=FG_SECONDARY,
-            bg=BG_INPUT,
-            anchor='w',
-            cursor='hand2',
+        self.telemetry_label = tag_widget_role(
+            tk.Label(
+                tel_box,
+                text="UDP Telemetry: Standby",
+                font=FONT_MONO_BOLD,
+                fg=p["fg_secondary"],
+                bg=p["bg_input"],
+                anchor='w',
+                cursor='hand2',
+            ),
+            "status_dynamic",
         )
         self.telemetry_label.pack(fill=tk.X)
         self.telemetry_label.bind("<Button-1>", lambda _e: self.open_telemetry_graph())
 
     def _build_log_area(self, root):
+        p = self.get_active_theme_palette()
         self.paned_window = ttk.PanedWindow(root, orient=tk.VERTICAL)
         self.paned_window.pack(padx=10, pady=4, fill=tk.BOTH, expand=True)
 
         sys_frame = self._make_card(self.paned_window, "System & Event Log", padx=6, pady=4)
-        sys_ctrl_bar = tk.Frame(sys_frame, bg=BG_CARD)
+        sys_ctrl_bar = tag_widget_role(tk.Frame(sys_frame, bg=p["bg_card"]), "card")
         sys_ctrl_bar.pack(fill=tk.X, pady=(0, 3))
 
-        tk.Label(sys_ctrl_bar, text="Bridge lifecycle, discovery, and Wi-Fi diagnostics", font=FONT_SMALL, fg=FG_SECONDARY, bg=BG_CARD).pack(side='left')
+        tag_widget_role(
+            tk.Label(sys_ctrl_bar, text="Bridge lifecycle, discovery, and Wi-Fi diagnostics", font=FONT_SMALL, fg=p["fg_secondary"], bg=p["bg_card"]),
+            "fg_secondary",
+        ).pack(side='left')
         ttk.Checkbutton(sys_ctrl_bar, text="Auto-scroll", variable=self.sys_autoscroll_var, style="CardSmall.TCheckbutton").pack(side='right')
         clear_sys_btn = self._make_btn(sys_ctrl_bar, "Clear", self.clear_sys_log, kind="secondary", font=FONT_SMALL, padx=8, pady=1)
         clear_sys_btn.pack(side='right', padx=(0, 6))
 
-        self.sys_log_area = scrolledtext.ScrolledText(
-            sys_frame, height=9, font=FONT_MONO, bg=BG_INPUT, fg=FG_PRIMARY,
-            state='disabled', wrap=tk.WORD, bd=1, relief="solid"
+        sys_text_wrap = tag_widget_role(
+            tk.Frame(sys_frame, bg=p["bg_terminal"], highlightthickness=1, highlightbackground=p["border"], bd=0),
+            "input_box",
         )
-        self.sys_log_area.tag_configure("warn", foreground="#b45309")
-        self.sys_log_area.tag_configure("err", foreground="#dc2626")
-        self.sys_log_area.tag_configure("port", foreground="#0f766e")
-        self.sys_log_area.tag_configure("dbg", foreground="#64748b")
-        self.sys_log_area.pack(fill=tk.BOTH, expand=True)
+        sys_text_wrap.pack(fill=tk.BOTH, expand=True)
+        sys_vbar = ttk.Scrollbar(sys_text_wrap, orient=tk.VERTICAL)
+        sys_vbar.pack(side=tk.RIGHT, fill=tk.Y)
+        self.sys_log_area = tk.Text(
+            sys_text_wrap, height=9, font=FONT_MONO, bg=p["bg_terminal"], fg=p["fg_primary"],
+            state='disabled', wrap=tk.WORD, bd=0, highlightthickness=0,
+            yscrollcommand=sys_vbar.set,
+        )
+        sys_vbar.config(command=self.sys_log_area.yview)
+        self.sys_log_area.tag_configure("warn", foreground=p["log_warn"])
+        self.sys_log_area.tag_configure("err", foreground=p["log_err"])
+        self.sys_log_area.tag_configure("port", foreground=p["log_port"])
+        self.sys_log_area.tag_configure("dbg", foreground=p["log_dbg"])
+        self.sys_log_area.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         self.paned_window.add(sys_frame, weight=1)
 
         data_frame = self._make_card(self.paned_window, "Data Traffic (COM ⇄ ESP)", padx=6, pady=4)
-        data_ctrl_bar = tk.Frame(data_frame, bg=BG_CARD)
+        data_ctrl_bar = tag_widget_role(tk.Frame(data_frame, bg=p["bg_card"]), "card")
         data_ctrl_bar.pack(fill=tk.X, pady=(0, 3))
 
-        tk.Label(
-            data_ctrl_bar,
-            text="TX \u25b8 PC\u2192ESP (blue)   RX \u25c2 ESP\u2192PC (green)   \u2500\u2500 UART framing (amber)",
-            font=FONT_SMALL, fg=FG_SECONDARY, bg=BG_CARD,
+        legend_bar = tag_widget_role(tk.Frame(data_ctrl_bar, bg=p["bg_card"]), "card")
+        legend_bar.pack(side='left')
+        tag_widget_role(
+            tk.Label(legend_bar, text="TX \u25b8 PC\u2192ESP", font=FONT_SMALL_BOLD, fg=p["data_tx"], bg=p["bg_card"]),
+            "legend_tx",
+        ).pack(side='left', padx=(0, 10))
+        tag_widget_role(
+            tk.Label(legend_bar, text="RX \u25c2 ESP\u2192PC", font=FONT_SMALL_BOLD, fg=p["data_rx"], bg=p["bg_card"]),
+            "legend_rx",
+        ).pack(side='left', padx=(0, 10))
+        tag_widget_role(
+            tk.Label(legend_bar, text="\u2500\u2500 UART framing", font=FONT_SMALL_BOLD, fg=p["data_uart"], bg=p["bg_card"]),
+            "legend_uart",
         ).pack(side='left')
+
         ttk.Checkbutton(data_ctrl_bar, text="Auto-scroll", variable=self.data_autoscroll_var, style="CardSmall.TCheckbutton").pack(side='right')
         clear_data_btn = self._make_btn(data_ctrl_bar, "Clear", self.clear_data_log, kind="secondary", font=FONT_SMALL, padx=8, pady=1)
         clear_data_btn.pack(side='right', padx=(0, 6))
@@ -915,22 +1088,44 @@ class TuningBridgeApp:
         self.data_record_btn = self._make_btn(data_ctrl_bar, "● Record", self.toggle_data_capture, kind="secondary", font=FONT_SMALL_BOLD, padx=8, pady=1)
         self.data_record_btn.pack(side='right', padx=(0, 6))
 
-        self.data_log_area = scrolledtext.ScrolledText(
-            data_frame, height=9, font=FONT_MONO, bg=BG_INPUT, fg=FG_PRIMARY,
-            state='disabled', wrap=tk.CHAR, bd=1, relief="solid"
+        data_text_wrap = tag_widget_role(
+            tk.Frame(data_frame, bg=p["bg_terminal"], highlightthickness=1, highlightbackground=p["border"], bd=0),
+            "input_box",
         )
-        self.data_log_area.tag_configure("tx", foreground="#1d4ed8")
-        self.data_log_area.tag_configure("rx", foreground="#047857")
-        self.data_log_area.tag_configure("uart", foreground="#b45309", font=FONT_MONO_BOLD)
-        self.data_log_area.pack(fill=tk.BOTH, expand=True)
+        data_text_wrap.pack(fill=tk.BOTH, expand=True)
+        data_vbar = ttk.Scrollbar(data_text_wrap, orient=tk.VERTICAL)
+        data_vbar.pack(side=tk.RIGHT, fill=tk.Y)
+        self.data_log_area = tk.Text(
+            data_text_wrap, height=9, font=FONT_MONO, bg=p["bg_terminal"], fg=p["fg_primary"],
+            state='disabled', wrap=tk.CHAR, bd=0, highlightthickness=0,
+            yscrollcommand=data_vbar.set,
+        )
+        data_vbar.config(command=self.data_log_area.yview)
+        self.data_log_area.tag_configure("tx", foreground=p["data_tx"])
+        self.data_log_area.tag_configure("rx", foreground=p["data_rx"])
+        self.data_log_area.tag_configure("uart", foreground=p["data_uart"], font=FONT_MONO_BOLD)
+        self.data_log_area.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         self.paned_window.add(data_frame, weight=1)
 
     def _build_bottom_controls(self, root):
         s = self.dpi_scale
-        bottom_card = tk.Frame(root, bg=BG_CARD, bd=1, relief="groove", padx=scale_px(8, s), pady=scale_px(6, s))
+        p = self.get_active_theme_palette()
+        bottom_card = tag_widget_role(
+            tk.Frame(
+                root,
+                bg=p["bg_card"],
+                bd=0 if p["is_dark"] else 1,
+                relief="flat" if p["is_dark"] else "groove",
+                highlightthickness=1,
+                highlightbackground=p["border"],
+                padx=scale_px(8, s),
+                pady=scale_px(6, s),
+            ),
+            "bottom_card",
+        )
         bottom_card.pack(fill=tk.X, padx=scale_px(10, s), pady=(scale_px(4, s), scale_px(8, s)))
 
-        left_frame = tk.Frame(bottom_card, bg=BG_CARD)
+        left_frame = tag_widget_role(tk.Frame(bottom_card, bg=p["bg_card"]), "card")
         left_frame.pack(side='left')
 
         self.settings_btn = self._make_btn(left_frame, "Settings", self.open_settings_window, kind="secondary", padx=12, pady=4)
@@ -983,12 +1178,41 @@ class TuningBridgeApp:
             command=self.on_strict_mode_toggled,
         )
         self.quick_actions_menu.add_separator()
-        # Group 4 — PC Host ESP Discovery Helper
+        # Group 4 — PC Host ESP Discovery Helper & Theme
         self.quick_actions_menu.add_command(
             label="Find & Connect ESP (PC Host)",
             command=self.find_esp_on_hotspot_action,
         )
         self._qa_find_esp_hotspot_idx = self.quick_actions_menu.index("end")
+        self.quick_actions_menu.add_separator()
+        self.theme_menu = tk.Menu(
+            self.quick_actions_menu,
+            tearoff=0,
+            font=FONT_UI,
+            bg=p["bg_card"],
+            fg=p["fg_primary"],
+            activebackground=p["accent_blue"],
+            activeforeground="white",
+        )
+        self.theme_menu.add_radiobutton(
+            label="Dark (Slate Midnight)",
+            variable=self.theme_mode_var,
+            value="dark",
+            command=lambda: self.set_theme_mode("dark", persist=True),
+        )
+        self.theme_menu.add_radiobutton(
+            label="Light (Slate Daylight)",
+            variable=self.theme_mode_var,
+            value="light",
+            command=lambda: self.set_theme_mode("light", persist=True),
+        )
+        self.theme_menu.add_radiobutton(
+            label="Follow Windows System",
+            variable=self.theme_mode_var,
+            value="system",
+            command=lambda: self.set_theme_mode("system", persist=True),
+        )
+        self.quick_actions_menu.add_cascade(label="Theme", menu=self.theme_menu)
         self._rebuild_live_rate_submenu()
 
         self.quick_actions_btn = self._make_btn(
@@ -999,7 +1223,7 @@ class TuningBridgeApp:
         center_frame = tk.Frame(bottom_card, bg=BG_CARD)
         center_frame.pack(side='left', expand=True)
 
-        self.btn = self._make_btn(center_frame, "START BRIDGE", self.toggle, kind="success", padx=18, pady=4)
+        self.btn = self._make_btn(center_frame, "START BRIDGE", self.toggle, kind="success", padx=16, pady=4, width=18)
         self.btn.pack(side='left', padx=5)
 
         right_frame = tk.Frame(bottom_card, bg=BG_CARD)
@@ -1016,7 +1240,19 @@ class TuningBridgeApp:
         )
         self.net_mode_action_btn.pack(side='right')
 
-        self.net_mode_switch_frame = tk.Frame(right_frame, bg="#1e293b", bd=0, relief="flat", padx=2, pady=2)
+        self.net_mode_switch_frame = tag_widget_role(
+            tk.Frame(
+                right_frame,
+                bg=p["switch_track_bg"],
+                bd=0,
+                relief="flat",
+                highlightthickness=1,
+                highlightbackground=p["switch_track_border"],
+                padx=2,
+                pady=2,
+            ),
+            "skip",
+        )
         self.net_mode_switch_frame.pack(side='right', padx=(0, 6))
 
         self.mode_switch_wifi_btn = tk.Button(
@@ -1322,19 +1558,28 @@ class TuningBridgeApp:
             or getattr(self, '_wifi_reconnect_busy', False)
         )
         sw_state = 'disabled' if busy else 'normal'
-        unselected_bg = "#334155"
-        unselected_hover = "#475569"
-        unselected_fg = "#cbd5e1"
-        active_dot_fg = "#5eead4"
+        p = self.get_active_theme_palette()
+        unselected_bg = p["switch_unselected_bg"]
+        unselected_hover = p["switch_unselected_hover"]
+        unselected_fg = p["switch_unselected_fg"]
+        active_dot_fg = p["switch_active_dot_fg"]
+        if hasattr(self, 'net_mode_switch_frame') and self.net_mode_switch_frame:
+            try:
+                self.net_mode_switch_frame.config(
+                    bg=p["switch_track_bg"],
+                    highlightbackground=p["switch_track_border"],
+                )
+            except Exception:
+                pass
 
         if hasattr(self, 'mode_switch_wifi_btn') and self.mode_switch_wifi_btn:
             wifi_sel = (selected == "softap")
             wifi_act = (active == "softap")
             wifi_lbl = "\u25cf ESP Host" if wifi_act else "ESP Host"
             if wifi_sel and wifi_act:
-                wifi_bg, wifi_abg, wifi_fg = ACCENT_TEAL, ACCENT_TEAL_ACTIVE, "white"
+                wifi_bg, wifi_abg, wifi_fg = p["accent_teal"], p["accent_teal_active"], "white"
             elif wifi_sel:
-                wifi_bg, wifi_abg, wifi_fg = ACCENT_BLUE, ACCENT_BLUE_ACTIVE, "white"
+                wifi_bg, wifi_abg, wifi_fg = p["accent_blue"], p["accent_blue_active"], "white"
             else:
                 wifi_bg, wifi_abg = unselected_bg, unselected_hover
                 wifi_fg = active_dot_fg if wifi_act else unselected_fg
@@ -1352,9 +1597,9 @@ class TuningBridgeApp:
             hs_act = (active == "hotspot")
             hs_lbl = "\u25cf PC Host" if hs_act else "PC Host"
             if hs_sel and hs_act:
-                hs_bg, hs_abg, hs_fg = ACCENT_TEAL, ACCENT_TEAL_ACTIVE, "white"
+                hs_bg, hs_abg, hs_fg = p["accent_teal"], p["accent_teal_active"], "white"
             elif hs_sel:
-                hs_bg, hs_abg, hs_fg = ACCENT_BLUE, ACCENT_BLUE_ACTIVE, "white"
+                hs_bg, hs_abg, hs_fg = p["accent_blue"], p["accent_blue_active"], "white"
             else:
                 hs_bg, hs_abg = unselected_bg, unselected_hover
                 hs_fg = active_dot_fg if hs_act else unselected_fg
@@ -1373,25 +1618,26 @@ class TuningBridgeApp:
                 busy_lbl = "Reconnecting..." if getattr(self, '_wifi_reconnect_busy', False) else "Working..."
                 self.net_mode_action_btn.config(
                     text=busy_lbl,
-                    bg=ACCENT_AMBER,
-                    activebackground=ACCENT_AMBER_ACTIVE,
+                    bg=p["accent_amber"],
+                    activebackground=p["accent_amber_active"],
                     fg="white",
+                    disabledforeground="white",
                     state='disabled',
                 )
             elif active == "softap" and selected == "softap" and getattr(self, '_wifi_scan_unlocked', False):
                 rem = max(0, int(getattr(self, '_wifi_scan_unlock_remaining', 0)))
                 self.net_mode_action_btn.config(
                     text=f"Scan ({rem}s)",
-                    bg=ACCENT_AMBER,
-                    activebackground=ACCENT_AMBER_ACTIVE,
+                    bg=p["accent_amber"],
+                    activebackground=p["accent_amber_active"],
                     fg="white",
                     state='normal',
                 )
             elif active and active == selected:
                 self.net_mode_action_btn.config(
                     text="Deactivate",
-                    bg=ACCENT_TEAL,
-                    activebackground=ACCENT_TEAL_ACTIVE,
+                    bg=p["accent_teal"],
+                    activebackground=p["accent_teal_active"],
                     fg="white",
                     state='normal',
                 )
@@ -1399,16 +1645,16 @@ class TuningBridgeApp:
                 lbl = "Switch \u2192 PC Host" if selected == "hotspot" else "Switch \u2192 ESP Host"
                 self.net_mode_action_btn.config(
                     text=lbl,
-                    bg=ACCENT_BLUE,
-                    activebackground=ACCENT_BLUE_ACTIVE,
+                    bg=p["accent_blue"],
+                    activebackground=p["accent_blue_active"],
                     fg="white",
                     state='normal',
                 )
             else:
                 self.net_mode_action_btn.config(
                     text="Activate",
-                    bg=BTN_DARK_SLATE,
-                    activebackground="#334155",
+                    bg=p["btn_dark_bg"],
+                    activebackground=p["btn_dark_active"],
                     fg="white",
                     state='normal',
                 )
@@ -3358,21 +3604,11 @@ class TuningBridgeApp:
             if not btn.winfo_exists():
                 return
             if self.data_paused_var.get():
-                btn.config(
-                    text="Resume (Paused)",
-                    bg=ACCENT_AMBER,
-                    activebackground=ACCENT_AMBER_ACTIVE,
-                    fg="white",
-                    activeforeground="white",
-                )
+                btn.set_kind("warning")
+                btn.config(text="Resume (Paused)")
             else:
-                btn.config(
-                    text="Pause",
-                    bg=BTN_SLATE_BG,
-                    activebackground=BTN_SLATE_ACTIVE,
-                    fg=FG_PRIMARY,
-                    activeforeground=FG_PRIMARY,
-                )
+                btn.set_kind("secondary")
+                btn.config(text="Pause")
         except Exception:
             pass
 
@@ -3405,24 +3641,14 @@ class TuningBridgeApp:
                 txt = f"■ Rec ({st['frames']} | {self._format_byte_size(st['bytes'])}{warn_tag})"
                 if txt != self._last_capture_btn_text:
                     self._last_capture_btn_text = txt
-                    btn.config(
-                        text=txt,
-                        bg=ACCENT_RED,
-                        activebackground=ACCENT_RED_ACTIVE,
-                        fg="white",
-                        activeforeground="white",
-                    )
+                    btn.set_kind("danger")
+                    btn.config(text=txt)
             else:
                 txt = "● Record"
                 if txt != self._last_capture_btn_text:
                     self._last_capture_btn_text = txt
-                    btn.config(
-                        text=txt,
-                        bg=BTN_SLATE_BG,
-                        activebackground=BTN_SLATE_ACTIVE,
-                        fg=FG_PRIMARY,
-                        activeforeground=FG_PRIMARY,
-                    )
+                    btn.set_kind("secondary")
+                    btn.config(text=txt)
         except Exception:
             pass
 
@@ -3703,16 +3929,17 @@ class TuningBridgeApp:
                         elif ram_warn:
                             ram_part = f" | RAM LOW: {heap_now / 1024.0:.1f}KB"
                         ovr_part = f" | RX OVR: {rx_ovr}" if rx_ovr > 0 else ""
+                        p_cur = self.get_active_theme_palette()
                         if avg_ms < 20.0 and p99_ms < 40.0:
-                            color = ACCENT_GREEN
+                            color = p_cur["status_ok"]
                         elif avg_ms < 40.0 and p99_ms < 80.0:
-                            color = ACCENT_AMBER
+                            color = p_cur["status_warn"]
                         else:
-                            color = ACCENT_RED
+                            color = p_cur["status_err"]
                         if ram_crit or rx_ovr > 0:
-                            color = ACCENT_RED
-                        elif ram_warn and color == ACCENT_GREEN:
-                            color = ACCENT_AMBER
+                            color = p_cur["status_err"]
+                        elif ram_warn and color == p_cur["status_ok"]:
+                            color = p_cur["status_warn"]
                         strict_part = " [STRICT]" if strict_on else ""
                         new_text = (
                             f"UDP Active{strict_part} | RTT: {last_ms:4.1f} ms "
@@ -3724,13 +3951,15 @@ class TuningBridgeApp:
                             self._last_telem_ui_state = new_state
                             self.telemetry_label.config(text=new_text, fg=color)
                     elif eng is not None and getattr(eng, 'strict_aborted', False):
+                        p_cur = self.get_active_theme_palette()
                         reason_s = getattr(eng, 'strict_abort_reason', None) or 'Unrecoverable byte loss'
-                        new_state = (f"STRICT ABORT: {reason_s} — Bridge halted", ACCENT_RED)
+                        new_state = (f"STRICT ABORT: {reason_s} — Bridge halted", p_cur["status_err"])
                         if new_state != self._last_telem_ui_state:
                             self._last_telem_ui_state = new_state
                             self.telemetry_label.config(text=new_state[0], fg=new_state[1])
                     elif eng is not None:
-                        new_state = ("UDP Telemetry: Handshaking with ESP...", ACCENT_AMBER)
+                        p_cur = self.get_active_theme_palette()
+                        new_state = ("UDP Telemetry: Handshaking with ESP...", p_cur["status_warn"])
                         if new_state != self._last_telem_ui_state:
                             self._last_telem_ui_state = new_state
                             self.telemetry_label.config(text=new_state[0], fg=new_state[1])
@@ -3750,11 +3979,12 @@ class TuningBridgeApp:
                             self._last_auto_wifi_reconnect = now_m
                             self.reconnect_low_latency_wifi(auto=True)
                     else:
+                        p_cur = self.get_active_theme_palette()
                         self._udp_disconnected_since = 0.0
                         if self._strict_abort_banner:
-                            new_state = (self._strict_abort_banner, ACCENT_RED)
+                            new_state = (self._strict_abort_banner, p_cur["status_err"])
                         else:
-                            new_state = ("UDP Telemetry: Standby", FG_SECONDARY)
+                            new_state = ("UDP Telemetry: Standby", p_cur["fg_secondary"])
                         if new_state != self._last_telem_ui_state:
                             self._last_telem_ui_state = new_state
                             self.telemetry_label.config(text=new_state[0], fg=new_state[1])

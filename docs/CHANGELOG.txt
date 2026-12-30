@@ -5,6 +5,35 @@ Format: Newest changes at the top. EVERY code, firmware, script, or config
 change MUST be logged here briefly — even when VERSION is not bumped.
 ================================================================================
 
+[v7.1.1] - 2026-12-30
+- Dual-Theme Engine (Dark Slate Midnight / Light / Follow Windows System) & UI Visual Polish
+  (`bridge/gui/theme.py`, `bridge/main_gui.py`, `bridge/gui/settings_window.py`,
+  `bridge/gui/telemetry_graph.py`, `tests/test_ultimate_bridge_suite.py`):
+  - **Default Dark Theme (`Slate Midnight`) + Instant Live Switching:** Added full Dark (`#0f172a` /
+    `#1e293b` / `#0b1120` terminal panes), Light, and `Follow Windows System` (`AppsUseLightTheme`
+    registry detection) themes with instant live repaint across Main GUI, all 5 Settings tabs,
+    Live Latency Graph, popup menus, tooltips, dark `ttk.Scrollbar` log/traffic panes, and native
+    Windows 10/11 DWM immersive dark title bars (`DwmSetWindowAttribute`).
+  - **Header Quick Cycle Toggle & Quick Actions Theme Menu:** Added compact header theme button
+    cycling `Dark → Light → System` on click (plus a `Theme` submenu inside `Quick Actions`),
+    persisted in `gui_settings.json`, and pure-Python DPI-scaled anti-aliased `✓` checkbox and
+    circular radio button indicators in Dark Mode matching native Windows 11 Light Mode styling.
+  - **Global Disabled Accent Button Contrast Fix (`ThemedButton`):** Replaced plain `tk.Button` in
+    `make_styled_button` with a `ThemedButton` subclass that automatically transitions any disabled
+    colored button (such as `Re-apply Now` when Low-Latency Wi-Fi is OFF) to a neutral muted slate
+    surface with readable dimmed foreground text — eliminating low-contrast gray-on-blue text across
+    the entire app.
+  - **Visual, Tab Layout & HiDPI Audit Fixes:** Clamped Main GUI & Settings launch size/position to
+    the Windows work area (`SPI_GETWORKAREA`) so the bottom bar never clips behind the taskbar on
+    4K/HiDPI displays; moved `Wireless Firmware Update (OTA)` into `ESP Wi-Fi & OTA` (renaming Tab 4
+    to `Diagnostics & Logs`) and dropped the redundant Appearance card to cut >135 px of Settings
+    height; fixed Dark Mode `TNotebook.Tab` selected-padding shrink so tabs align cleanly with Light
+    Mode; widened `START BRIDGE` for stronger bottom-bar balance; fixed Live Latency Graph legend
+    clipping & dark contrast; modernized secondary buttons to flat 1px-bordered surfaces; and
+    color-coded the Data Traffic legend (`TX`, `RX`, `UART framing`).
+  - Added regression test `test_b57_dual_theme_engine_disabled_button_contrast_and_uniform_settings`
+    (`81/81` tests).
+
 [v7.1.0] - 2026-12-29
 - Fast PC Mobile Hotspot & Low-Latency Wi-Fi Architecture + 1-Click Mode Switcher (Option C):
   - **Build-Time Precompiled Shared Win32 C# Helper (`scripts/bridge_win_net.cs`, `build.bat`,

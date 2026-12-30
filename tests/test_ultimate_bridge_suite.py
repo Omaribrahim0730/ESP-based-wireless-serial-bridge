@@ -2480,6 +2480,8 @@ class TestUltimateBridgeSuite(unittest.TestCase):
                     "Strict Lossless Mode (ECU Flashing)",
                     "---",
                     "Find & Connect ESP (PC Host)",
+                    "---",
+                    "Theme",
                 ],
             )
             with patch.object(app1.settings_dialog, "query_esp_settings") as mock_q:
@@ -2487,7 +2489,10 @@ class TestUltimateBridgeSuite(unittest.TestCase):
                 mock_q.assert_called_once()
             self.assertEqual(app1.mode_switch_wifi_btn.cget("text"), "ESP Host")
             self.assertEqual(app1.mode_switch_hotspot_btn.cget("text"), "PC Host")
-            self.assertEqual(app1.mode_switch_hotspot_btn.cget("bg"), "#334155")
+            self.assertEqual(
+                app1.mode_switch_hotspot_btn.cget("bg"),
+                app1.get_active_theme_palette()["switch_unselected_bg"],
+            )
             self.assertEqual(app1.net_mode_action_btn.cget("text"), "Activate")
 
             # 2. Verify 5 Settings tabs
@@ -2499,7 +2504,7 @@ class TestUltimateBridgeSuite(unittest.TestCase):
             ]
             self.assertEqual(
                 tab_titles,
-                ["Connection", "Serial Framing", "ESP Wi-Fi & RF", "Diagnostics & Firmware", "Low-Latency Wi-Fi"],
+                ["Connection", "Serial Framing", "ESP Wi-Fi & OTA", "Diagnostics & Logs", "Low-Latency Wi-Fi"],
             )
 
             # 3. Verify 13 per-option switches default ON, VCC Check defaults OFF, and persist cleanly
@@ -6574,7 +6579,10 @@ try {
                 self.assertEqual(app.net_mode_action_btn.cget("text"), "Deactivate")
                 app.select_net_mode("softap")
                 self.assertEqual(app.mode_switch_hotspot_btn.cget("text"), "\u25cf PC Host")
-                self.assertEqual(app.mode_switch_hotspot_btn.cget("bg"), "#334155")
+                self.assertEqual(
+                    app.mode_switch_hotspot_btn.cget("bg"),
+                    app.get_active_theme_palette()["switch_unselected_bg"],
+                )
                 self.assertEqual(app.net_mode_action_btn.cget("text"), "Switch \u2192 ESP Host")
                 app.select_net_mode("hotspot")
                 self.assertEqual(app.net_mode_action_btn.cget("text"), "Deactivate")
@@ -6627,6 +6635,106 @@ try {
                 self.assertEqual(app2.sta_preset_rate_var.get(), "18M")
                 self.assertEqual(app2.sta_preset_power_var.get(), "68")
                 self.assertFalse(app2.mode_switch_auto_esp_var.get())
+                if getattr(app2, "_log_poll_after_id", None):
+                    try:
+                        root2.after_cancel(app2._log_poll_after_id)
+                    except Exception:
+                        pass
+            finally:
+                try:
+                    root2.destroy()
+                except Exception:
+                    pass
+                gc.collect()
+                logger.handlers[:] = orig_handlers
+
+    def test_b57_dual_theme_engine_disabled_button_contrast_and_uniform_settings(self):
+        """Verify Dark/Light/System dual-theme engine, ThemedButton high-contrast disabled state
+        (fixing gray-on-blue 'Re-apply Now'), live theme cycling & persistence, and uniform
+        Settings window height across all 5 tabs.
+        """
+        import gc
+        import logging
+        import tkinter as tk
+        from gui.theme import DARK_THEME, LIGHT_THEME, ThemedButton
+        from main_gui import TuningBridgeApp
+
+        with tempfile.TemporaryDirectory(prefix="wsb_theme_") as td:
+            cfg_path = os.path.join(td, "gui_settings.json")
+            logger = logging.getLogger("tuning_bridge")
+            orig_handlers = list(logger.handlers)
+            root = tk.Tk()
+            root.withdraw()
+            try:
+                app = TuningBridgeApp(root, settings_file=cfg_path)
+                app.settings_dialog.prebuild()
+
+                # 1. Default theme is Dark (Slate Midnight)
+                self.assertEqual(app.theme_mode_var.get(), "dark")
+                self.assertTrue(app.get_active_theme_palette()["is_dark"])
+                self.assertEqual(root.cget("bg"), DARK_THEME["bg_window"])
+                self.assertIn("Dark", app.theme_toggle_btn.cget("text"))
+
+                # 2. Disabled primary button ('Re-apply Now') uses neutral muted surface — NEVER vivid blue!
+                reapply = app.settings_dialog.wifi_reapply_btn
+                self.assertIsInstance(reapply, ThemedButton)
+                self.assertEqual(str(reapply.cget("state")), "disabled")
+                self.assertEqual(reapply.cget("bg"), DARK_THEME["btn_disabled_bg"])
+                self.assertEqual(reapply.cget("disabledforeground"), DARK_THEME["btn_disabled_fg"])
+                self.assertNotEqual(reapply.cget("bg"), DARK_THEME["accent_blue"])
+
+                # Re-enabling restores crisp primary accent blue + white text
+                reapply.config(state="normal")
+                self.assertEqual(reapply.cget("bg"), DARK_THEME["accent_blue"])
+                self.assertEqual(reapply.cget("fg"), "#ffffff")
+                reapply.config(state="disabled")
+                self.assertEqual(reapply.cget("bg"), DARK_THEME["btn_disabled_bg"])
+
+                # 3. Live cycle: Dark -> Light -> System -> Dark repaints without restart
+                app.cycle_theme_mode()
+                self.assertEqual(app.theme_mode_var.get(), "light")
+                self.assertFalse(app.get_active_theme_palette()["is_dark"])
+                self.assertEqual(root.cget("bg"), LIGHT_THEME["bg_window"])
+                self.assertEqual(reapply.cget("bg"), LIGHT_THEME["btn_disabled_bg"])
+                self.assertEqual(reapply.cget("disabledforeground"), LIGHT_THEME["btn_disabled_fg"])
+                self.assertIn("Light", app.theme_toggle_btn.cget("text"))
+
+                app.cycle_theme_mode()
+                self.assertEqual(app.theme_mode_var.get(), "system")
+                self.assertIn("System", app.theme_toggle_btn.cget("text"))
+
+                app.cycle_theme_mode()
+                self.assertEqual(app.theme_mode_var.get(), "dark")
+
+                # 4. Uniform Settings height across all 5 tabs (no jumping bottom bar)
+                nb = app.settings_dialog.notebook
+                tab_heights = set()
+                for tid in nb.tabs():
+                    nb.select(tid)
+                    tab_heights.add(app.settings_dialog._compute_active_height())
+                self.assertEqual(len(tab_heights), 1, f"Settings height varied across tabs: {tab_heights}")
+
+                # 5. Theme preference persists across restarts
+                app.set_theme_mode("light", persist=True)
+                if getattr(app, "_log_poll_after_id", None):
+                    try:
+                        root.after_cancel(app._log_poll_after_id)
+                    except Exception:
+                        pass
+            finally:
+                try:
+                    root.destroy()
+                except Exception:
+                    pass
+                gc.collect()
+                logger.handlers[:] = orig_handlers
+
+            root2 = tk.Tk()
+            root2.withdraw()
+            try:
+                app2 = TuningBridgeApp(root2, settings_file=cfg_path)
+                self.assertEqual(app2.theme_mode_var.get(), "light")
+                self.assertEqual(root2.cget("bg"), LIGHT_THEME["bg_window"])
                 if getattr(app2, "_log_poll_after_id", None):
                     try:
                         root2.after_cancel(app2._log_poll_after_id)

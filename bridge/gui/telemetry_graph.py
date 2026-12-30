@@ -21,6 +21,10 @@ from gui.theme import (
     FONT_SMALL,
     FONT_SMALL_BOLD,
     FONT_MONO_BOLD,
+    get_palette,
+    apply_theme_to_widget_tree,
+    apply_windows_titlebar_theme,
+    tag_widget_role,
     make_styled_button,
     get_dpi_scale,
     scale_px,
@@ -33,8 +37,8 @@ class TelemetryGraphWindow:
     Zero CPU when closed: the 500 ms (2 Hz) refresh timer only runs while the window is open.
     """
 
-    WINDOW_WIDTH = 720
-    WINDOW_HEIGHT = 360
+    WINDOW_WIDTH = 760
+    WINDOW_HEIGHT = 370
     WINDOW_SECONDS = 60.0
     BUCKET_SECONDS = 0.5
     REFRESH_MS = 500
@@ -79,9 +83,38 @@ class TelemetryGraphWindow:
                 self.win = None
 
         self._build_window()
+        self.apply_theme(get_palette())
         self._is_open = True
         self.redraw_now()
         self._schedule_refresh()
+
+    def apply_theme(self, palette: dict = None):
+        """Repaint the Live Latency Graph window and canvas colors to match the active theme."""
+        p = palette or get_palette()
+        self.COLOR_ESP_ARQ = p["graph_esp_arq"]
+        self.COLOR_JITTER_BAND = p["graph_jitter_band"]
+        self.COLOR_GRID = p["graph_grid"]
+        self.COLOR_AXIS = p["graph_axis"]
+        self.COLOR_WARN_40 = p["graph_warn_40"]
+        if self.win is None:
+            return
+        try:
+            if not tk.Toplevel.winfo_exists(self.win):
+                return
+            apply_theme_to_widget_tree(self.win, p)
+            apply_windows_titlebar_theme(self.win, p["is_dark"])
+            if self.canvas is not None and self.canvas.winfo_exists():
+                self.canvas.configure(
+                    bg=p["bg_terminal"],
+                    highlightbackground=p["border"],
+                )
+            for lbl, color_key in getattr(self, "_legend_items", []):
+                if lbl is not None and lbl.winfo_exists():
+                    lbl.configure(fg=p[color_key], bg=p["bg_window"])
+            if self._is_open:
+                self.redraw_now()
+        except Exception:
+            pass
 
     def close(self):
         """Hide the window and stop the refresh timer (0% CPU overhead when closed)."""
@@ -158,22 +191,27 @@ class TelemetryGraphWindow:
         self.win = win
 
         # Top stats bar
-        top_card = tk.Frame(win, bg=BG_CARD, bd=1, relief="groove", padx=scale_px(10, s), pady=scale_px(6, s))
-        top_card.pack(fill=tk.X, padx=scale_px(8, s), pady=(scale_px(8, s), scale_px(4, s)))
+        p = get_palette()
+        top_card = tag_widget_role(
+            tk.Frame(win, bg=p["bg_card"], bd=0 if p["is_dark"] else 1, relief="flat" if p["is_dark"] else "groove",
+                     highlightthickness=1, highlightbackground=p["border"], padx=scale_px(10, s), pady=scale_px(6, s)),
+            "bottom_card",
+        )
+        top_card.pack(side=tk.TOP, fill=tk.X, padx=scale_px(8, s), pady=(scale_px(8, s), scale_px(4, s)))
 
-        row1 = tk.Frame(top_card, bg=BG_CARD)
+        row1 = tag_widget_role(tk.Frame(top_card, bg=p["bg_card"]), "card")
         row1.pack(fill=tk.X)
 
-        self._lbl_curr = tk.Label(row1, text="RTT: -- ms", font=FONT_MONO_BOLD, fg=FG_PRIMARY, bg=BG_CARD)
+        self._lbl_curr = tag_widget_role(tk.Label(row1, text="RTT: -- ms", font=FONT_MONO_BOLD, fg=p["fg_primary"], bg=p["bg_card"]), "status_dynamic")
         self._lbl_curr.pack(side="left", padx=(0, scale_px(12, s)))
 
-        self._lbl_p99 = tk.Label(row1, text="1% Worst (60s): -- ms", font=FONT_MONO_BOLD, fg=ACCENT_AMBER, bg=BG_CARD)
+        self._lbl_p99 = tag_widget_role(tk.Label(row1, text="1% Worst (60s): -- ms", font=FONT_MONO_BOLD, fg=p["status_warn"], bg=p["bg_card"]), "status_dynamic")
         self._lbl_p99.pack(side="left", padx=(0, scale_px(12, s)))
 
-        self._lbl_avg = tk.Label(row1, text="Avg: -- ms", font=FONT_MONO_BOLD, fg=FG_SECONDARY, bg=BG_CARD)
+        self._lbl_avg = tag_widget_role(tk.Label(row1, text="Avg: -- ms", font=FONT_MONO_BOLD, fg=p["fg_secondary"], bg=p["bg_card"]), "status_dynamic")
         self._lbl_avg.pack(side="left", padx=(0, scale_px(12, s)))
 
-        self._lbl_max = tk.Label(row1, text="Peak: -- ms", font=FONT_MONO_BOLD, fg=FG_SECONDARY, bg=BG_CARD)
+        self._lbl_max = tag_widget_role(tk.Label(row1, text="Peak: -- ms", font=FONT_MONO_BOLD, fg=p["fg_secondary"], bg=p["bg_card"]), "status_dynamic")
         self._lbl_max.pack(side="left")
 
         btn_close = make_styled_button(row1, "Close", self.close, kind="secondary", font=FONT_SMALL_BOLD, padx=8, pady=1)
@@ -181,62 +219,75 @@ class TelemetryGraphWindow:
         btn_clear = make_styled_button(row1, "Clear", self._clear_history, kind="secondary", font=FONT_SMALL_BOLD, padx=8, pady=1)
         btn_clear.pack(side="right", padx=(0, scale_px(6, s)))
 
-        row2 = tk.Frame(top_card, bg=BG_CARD)
+        row2 = tag_widget_role(tk.Frame(top_card, bg=p["bg_card"]), "card")
         row2.pack(fill=tk.X, pady=(scale_px(3, s), 0))
 
-        self._lbl_counts = tk.Label(
-            row2,
-            text="FEC: 0 | PC-ARQ: 0 | ESP-ARQ: 0 | Dup: 0",
-            font=FONT_SMALL,
-            fg=FG_SECONDARY,
-            bg=BG_CARD,
-            anchor="w",
+        self._lbl_counts = tag_widget_role(
+            tk.Label(
+                row2,
+                text="FEC: 0 | PC-ARQ: 0 | ESP-ARQ: 0 | Dup: 0",
+                font=FONT_SMALL,
+                fg=p["fg_secondary"],
+                bg=p["bg_card"],
+                anchor="w",
+            ),
+            "fg_secondary",
         )
         self._lbl_counts.pack(side="left")
 
-        self._lbl_wlan = tk.Label(
-            row2,
-            text="Wi-Fi: --",
-            font=FONT_SMALL_BOLD,
-            fg=FG_ACCENT,
-            bg=BG_CARD,
-            anchor="e",
+        self._lbl_wlan = tag_widget_role(
+            tk.Label(
+                row2,
+                text="Wi-Fi: --",
+                font=FONT_SMALL_BOLD,
+                fg=p["fg_accent"],
+                bg=p["bg_card"],
+                anchor="e",
+            ),
+            "status_dynamic",
         )
         self._lbl_wlan.pack(side="right")
 
+        # Bottom legend strip — packed BEFORE plot_card(expand=True) so it is NEVER clipped!
+        legend = tag_widget_role(tk.Frame(win, bg=p["bg_window"], padx=scale_px(10, s), pady=scale_px(4, s)), "window")
+        legend.pack(side=tk.BOTTOM, fill=tk.X)
+        self._legend_items = []
+        legend_defs = [
+            ("\u2501 Median", "data_tx"),
+            ("\u2592 Min-Max Band", "fg_accent"),
+            ("\u2503 Spike \u226525ms", "status_err"),
+            ("\u2504 1% Worst (P99)", "status_warn"),
+            ("\u2504 40ms Warn", "graph_warn_40"),
+            ("\u25cf PC-ARQ", "status_err"),
+            ("\u25b2 Dup", "status_warn"),
+            ("\u25cf ESP-ARQ", "graph_esp_arq"),
+            ("\u25cf FEC", "status_teal"),
+            ("\u2506 WLAN/Drop/OS", "status_err"),
+        ]
+        for txt, color_key in legend_defs:
+            lbl = tag_widget_role(
+                tk.Label(legend, text=txt, font=FONT_SMALL_BOLD, fg=p[color_key], bg=p["bg_window"]),
+                "skip",
+            )
+            lbl.pack(side="left", padx=(0, scale_px(7, s)))
+            self._legend_items.append((lbl, color_key))
+
         # Main plot canvas card
-        plot_card = tk.Frame(win, bg=BG_CARD, bd=1, relief="groove", padx=scale_px(6, s), pady=scale_px(6, s))
-        plot_card.pack(fill=tk.BOTH, expand=True, padx=scale_px(8, s), pady=scale_px(2, s))
+        plot_card = tag_widget_role(
+            tk.Frame(win, bg=p["bg_card"], bd=0 if p["is_dark"] else 1, relief="flat" if p["is_dark"] else "groove",
+                     highlightthickness=1, highlightbackground=p["border"], padx=scale_px(6, s), pady=scale_px(6, s)),
+            "bottom_card",
+        )
+        plot_card.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=scale_px(8, s), pady=scale_px(2, s))
 
         self.canvas = tk.Canvas(
             plot_card,
-            bg=BG_INPUT,
+            bg=p["bg_terminal"],
             highlightthickness=1,
-            highlightbackground="#cbd5e1",
+            highlightbackground=p["border"],
         )
         self.canvas.pack(fill=tk.BOTH, expand=True)
         self.canvas.bind("<Configure>", lambda _e: self.redraw_now())
-
-        # Bottom legend strip
-        legend = tk.Frame(win, bg=BG_WINDOW, padx=scale_px(10, s), pady=scale_px(4, s))
-        legend.pack(fill=tk.X)
-
-        items = [
-            ("\u2501 Median", ACCENT_BLUE),
-            ("\u2592 Min-Max Band", "#60a5fa"),
-            ("\u2503 Spike \u226525ms", ACCENT_RED),
-            ("\u2504 1% Worst (P99)", ACCENT_AMBER),
-            ("\u2504 40ms Warn", self.COLOR_WARN_40),
-            ("\u25cf PC-ARQ", ACCENT_RED),
-            ("\u25b2 Dup", ACCENT_AMBER),
-            ("\u25cf ESP-ARQ", self.COLOR_ESP_ARQ),
-            ("\u25cf FEC", ACCENT_TEAL),
-            ("\u2506 WLAN/Drop/OS", ACCENT_RED),
-        ]
-        for txt, col in items:
-            tk.Label(legend, text=txt, font=FONT_SMALL_BOLD, fg=col, bg=BG_WINDOW).pack(
-                side="left", padx=(0, scale_px(10, s))
-            )
 
     @staticmethod
     def _pick_y_ceiling(peak_ms: float) -> float:
@@ -275,13 +326,14 @@ class TelemetryGraphWindow:
         self._draw_canvas(now_m, samples, events, telem, connected)
 
     def _update_header_labels(self, telem, connected: bool, sample_count: int):
+        p = get_palette()
         if not telem or not connected:
-            self._lbl_curr.config(text="RTT: Standby", fg=FG_SECONDARY)
-            self._lbl_p99.config(text="1% Worst (60s): --", fg=FG_SECONDARY)
-            self._lbl_avg.config(text="Avg (60s): --", fg=FG_SECONDARY)
-            self._lbl_max.config(text="Peak (60s): --", fg=FG_SECONDARY)
+            self._lbl_curr.config(text="RTT: Standby", fg=p["fg_secondary"], bg=p["bg_card"])
+            self._lbl_p99.config(text="1% Worst (60s): --", fg=p["fg_secondary"], bg=p["bg_card"])
+            self._lbl_avg.config(text="Avg (60s): --", fg=p["fg_secondary"], bg=p["bg_card"])
+            self._lbl_max.config(text="Peak (60s): --", fg=p["fg_secondary"], bg=p["bg_card"])
             self._lbl_counts.config(text="Start bridge and connect to ESP to plot real-time delivery latency.")
-            self._lbl_wlan.config(text="Wi-Fi: --", fg=FG_SECONDARY)
+            self._lbl_wlan.config(text="Wi-Fi: --", fg=p["fg_secondary"], bg=p["bg_card"])
             return
 
         last_ms = float(telem.get("last_rtt_ms", 0.0))
@@ -289,13 +341,13 @@ class TelemetryGraphWindow:
         avg_ms = float(telem.get("avg_60s_rtt_ms", telem.get("avg_rtt_ms", 0.0)))
         max_ms = float(telem.get("max_60s_rtt_ms", telem.get("max_rtt_ms", 0.0)))
 
-        curr_col = ACCENT_GREEN if last_ms < 20.0 else (ACCENT_AMBER if last_ms < 40.0 else ACCENT_RED)
-        p99_col = ACCENT_GREEN if p99_ms < 25.0 else (ACCENT_AMBER if p99_ms < 45.0 else ACCENT_RED)
+        curr_col = p["status_ok"] if last_ms < 20.0 else (p["status_warn"] if last_ms < 40.0 else p["status_err"])
+        p99_col = p["status_ok"] if p99_ms < 25.0 else (p["status_warn"] if p99_ms < 45.0 else p["status_err"])
 
-        self._lbl_curr.config(text=f"RTT: {last_ms:4.1f} ms", fg=curr_col)
-        self._lbl_p99.config(text=f"1% Worst (60s): {p99_ms:4.1f} ms", fg=p99_col)
-        self._lbl_avg.config(text=f"Avg: {avg_ms:4.1f} ms", fg=FG_PRIMARY)
-        self._lbl_max.config(text=f"Peak: {max_ms:4.1f} ms", fg=FG_PRIMARY)
+        self._lbl_curr.config(text=f"RTT: {last_ms:4.1f} ms", fg=curr_col, bg=p["bg_card"])
+        self._lbl_p99.config(text=f"1% Worst (60s): {p99_ms:4.1f} ms", fg=p99_col, bg=p["bg_card"])
+        self._lbl_avg.config(text=f"Avg: {avg_ms:4.1f} ms", fg=p["fg_primary"], bg=p["bg_card"])
+        self._lbl_max.config(text=f"Peak: {max_ms:4.1f} ms", fg=p["fg_primary"], bg=p["bg_card"])
 
         fec = int(telem.get("fec_recoveries", 0))
         pc_arq = int(telem.get("arq_retries", 0))
